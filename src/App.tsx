@@ -7,6 +7,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import Sidebar from './components/Sidebar';
+import TitleBar from './components/TitleBar';
 import LibraryScreen from './components/LibraryScreen';
 import EmptyState from './components/EmptyState';
 import TrashScreen from './components/TrashScreen';
@@ -25,10 +26,11 @@ import { ThemeContext, type ThemeContextValue } from './lib/theme-context';
 import { KIND_COLORS, tokensFor, type FamilyId, type PaletteMode } from './theme';
 import { stringsFor, type Lang, type Strings } from './i18n';
 import * as api from './lib/api';
-import { currentSchoolYear, formatCount } from './lib/format';
+import { currentSchoolYear, formatCount, formatRemaining } from './lib/format';
 import type {
   ImportReport,
   ActivityEntry,
+  LanInfo,
   LibraryFile,
   LibraryStats,
   LibrarySummary,
@@ -121,6 +123,11 @@ export default function App() {
   const [helpOpen, setHelpOpen] = useState(false);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
+  // LAN sharing status lives in the shell so the "sharing is on" banner
+  // stays visible (and countable) no matter which screen is showing.
+  const [lanInfo, setLanInfo] = useState<LanInfo | null>(null);
+  const [lanBusy, setLanBusy] = useState(false);
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
 
   const t: Strings = useMemo(() => stringsFor(lang), [lang]);
   const fa = lang === 'fa';
@@ -172,6 +179,45 @@ export default function App() {
       cancelled = true;
     };
   }, []);
+
+  const refreshLan = useCallback(async (): Promise<void> => {
+    try {
+      setLanInfo(await api.lanStatus());
+    } catch {
+      // status is informational; the banner simply stays as it was
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshLan();
+    const id = window.setInterval(() => void refreshLan(), 10000);
+    return () => window.clearInterval(id);
+  }, [refreshLan]);
+
+  const lanRunning = lanInfo?.running ?? false;
+  const lanExpiresAt = lanInfo?.expiresAt ?? null;
+
+  // One-second tick so the auto-off countdown visibly counts.
+  useEffect(() => {
+    if (!lanRunning) return undefined;
+    const id = window.setInterval(
+      () => setNowSec(Math.floor(Date.now() / 1000)),
+      1000,
+    );
+    return () => window.clearInterval(id);
+  }, [lanRunning]);
+
+  const handleLanStop = async (): Promise<void> => {
+    setLanBusy(true);
+    try {
+      setLanInfo(await api.lanStop());
+      pushToast(t.lanStopped);
+    } catch (e) {
+      pushToast(errMsg(e), 'error');
+    } finally {
+      setLanBusy(false);
+    }
+  };
 
   const handleDetectChange = async (value: boolean): Promise<void> => {
     setDetect(value);
@@ -517,7 +563,9 @@ export default function App() {
   return (
     <MotionConfig reducedMotion="user">
       <ThemeContext.Provider value={themeValue}>
-        <div className="app-shell">
+        <div className={`app-shell${lanRunning ? ' has-lan' : ''}`}>
+          <TitleBar t={t} fa={fa} />
+          <div className="app-body">
           <Sidebar
             t={t}
             fa={fa}
@@ -566,12 +614,13 @@ export default function App() {
               <span className="topbar-hint">{t.clickFileHint}</span>
               <button
                 type="button"
-                className="icon-btn"
+                className={`icon-btn${lanRunning ? ' lan-active' : ''}`}
                 onClick={() => setShareOpen(true)}
                 aria-label={t.shareTitle}
                 title={t.shareTitle}
               >
                 <Icon name="share-2" size={17} />
+                {lanRunning && <span className="lan-dot" aria-hidden="true" />}
               </button>
               <button
                 type="button"
@@ -590,6 +639,40 @@ export default function App() {
               <div className="preview-banner" role="note">
                 <Icon name="info" size={15} />
                 {t.browserPreview}
+              </div>
+            )}
+
+            {lanRunning && (
+              <div className="lan-banner" role="status">
+                <span className="lan-pulse" aria-hidden="true" />
+                <span className="lan-banner-text">
+                  <strong>{t.lanOnBanner}</strong>
+                  {lanExpiresAt != null && (
+                    <span>
+                      {t.lanAutoOff}{' '}
+                      <span className="mono">
+                        {formatRemaining(lanExpiresAt - nowSec, fa)}
+                      </span>
+                    </span>
+                  )}
+                </span>
+                <span className="lan-banner-spacer" />
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setShareOpen(true)}
+                >
+                  {t.lanView}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  disabled={lanBusy}
+                  onClick={() => void handleLanStop()}
+                >
+                  <Icon name="x" size={14} />
+                  {t.shareStop}
+                </button>
               </div>
             )}
 
@@ -701,6 +784,7 @@ export default function App() {
               </AnimatePresence>
             </main>
           </div>
+          </div>
 
           <AnimatePresence>
             {importState && (
@@ -754,7 +838,12 @@ export default function App() {
 
           <AnimatePresence>
             {shareOpen && (
-              <ShareModal t={t} fa={fa} onClose={() => setShareOpen(false)} />
+              <ShareModal
+                t={t}
+                fa={fa}
+                onClose={() => setShareOpen(false)}
+                onLanChange={(info) => setLanInfo(info)}
+              />
             )}
           </AnimatePresence>
 

@@ -1,10 +1,10 @@
 /* DarsPack Tauri — desktop design system.
  *
- * Fresh paper-and-ink for large screens (see theme.js for the palettes):
- * deep layered backgrounds, hairline-ruled file lists, one bookmark
- * accent per family. Colours come from CSS custom properties written by
- * App.jsx from the active theme tokens; surfaces transition their
- * colours so theme switches crossfade instead of snapping.
+ * Fresh paper-and-ink for large screens (see theme.ts for the palettes):
+ * deep layered backgrounds, softly rounded sheets and cards, one
+ * bookmark accent per family. Colours come from CSS custom properties
+ * written by App.tsx from the active theme tokens; surfaces transition
+ * their colours so theme switches crossfade instead of snapping.
  */
 
 @font-face {
@@ -57,7 +57,8 @@
   --success: #8fd0a0;
   --success-soft: #17331f;
   --warning-soft: rgba(229, 172, 59, 0.12);
-  --radius: 0.9rem;
+  --radius: 1.15rem;
+  --titlebar-h: 2.75rem;
   --shadow: 0 18px 48px -18px rgba(0, 0, 0, 0.55);
 }
 
@@ -77,10 +78,9 @@ body {
   font-size: 1rem;
   line-height: 1.65;
   color: var(--text);
-  /* Flat paper, never a gradient wash. A single hairline at the top
-     edge is the only decoration the shell needs. */
+  /* Flat paper, never a gradient wash. The themed title bar carries
+     the top edge (see .titlebar below). */
   background: var(--bg);
-  border-top: 3px solid var(--accent);
   overflow: hidden;
 }
 
@@ -2299,6 +2299,436 @@ kbd {
   color: var(--accent);
   font-size: 1.2rem;
   font-weight: 700;
+}
+
+/* ---------- rounded pass (soft notebook) ----------
+ *
+ * One radius language everywhere: pill buttons/chips, boxed inputs,
+ * generously rounded sheets and cards. Same palettes and type as
+ * before; the sharp ruled/stamped treatment is gone. This block sits
+ * last so these declarations win over the earlier square rules.
+ */
+
+/* shell: custom title bar on top, sidebar + main column below it */
+.app-shell {
+  flex-direction: column;
+}
+.app-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+.main-col {
+  min-height: 0;
+}
+.content {
+  min-height: 0;
+}
+.sidebar {
+  overflow-y: auto;
+}
+.sidebar::before {
+  display: none;
+}
+
+.titlebar {
+  position: relative;
+  height: var(--titlebar-h);
+  flex: none;
+  display: flex;
+  align-items: center;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  color: var(--text);
+  user-select: none;
+}
+.titlebar-drag {
+  position: absolute;
+  inset: 0;
+}
+.titlebar-content {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding-inline-start: 0.9rem;
+  pointer-events: none;
+}
+.titlebar-logo {
+  width: 1.35rem;
+  height: 1.35rem;
+  border-radius: 0.45rem;
+  display: block;
+}
+.titlebar-name {
+  font-weight: 700;
+  font-size: 0.95rem;
+}
+.titlebar-sub {
+  color: var(--faint);
+  font-size: 0.8rem;
+}
+.window-controls {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  display: flex;
+  z-index: 2;
+}
+.win-btn {
+  width: 2.9rem;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  background: transparent;
+  border: 0;
+  color: var(--muted);
+  cursor: pointer;
+}
+.win-btn:hover {
+  background: var(--surface2);
+  color: var(--text);
+}
+.win-btn.win-close:hover {
+  background: #e81123;
+  color: #fff;
+}
+
+/* LAN-on banner (mirrors the Python app's always-visible indicator) */
+.lan-banner {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  padding: 0.45rem 1.2rem;
+  background: var(--warning-soft);
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  color: var(--text);
+  font-size: 0.9rem;
+}
+.lan-pulse {
+  width: 0.6rem;
+  height: 0.6rem;
+  flex: none;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: lan-pulse 1.6s ease-in-out infinite;
+}
+@keyframes lan-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.75); }
+}
+.lan-banner-text {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+.lan-banner-text strong {
+  color: var(--accent);
+}
+.lan-banner-spacer {
+  flex: 1;
+}
+.icon-btn {
+  border-radius: 50%;
+}
+.icon-btn.lan-active {
+  position: relative;
+  color: var(--accent);
+}
+.lan-dot {
+  position: absolute;
+  top: 0.28rem;
+  inset-inline-end: 0.28rem;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: var(--accent);
+  border: 2px solid var(--bg);
+}
+
+/* buttons, inputs, search, dropdown trigger */
+.btn {
+  border-radius: 999px;
+}
+.btn-primary,
+.btn-ghost {
+  border-bottom-width: 1px;
+}
+input,
+select,
+textarea {
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  border-radius: 0.8rem;
+  padding: 0.55rem 0.85rem;
+}
+input:focus,
+select:focus,
+textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
+}
+.search-box {
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0.55rem 1rem;
+}
+.search-box:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
+}
+.search-bar {
+  display: none;
+}
+.search-box input {
+  background: transparent;
+  border: 0;
+}
+.search-box input:focus {
+  box-shadow: none;
+}
+.dropdown-btn {
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  border-radius: 0.8rem;
+  padding: 0.5rem 0.8rem;
+}
+.dropdown-pop {
+  border-radius: 1rem;
+  padding: 0.35rem;
+}
+.ctx-menu {
+  border-radius: 1rem;
+  border-top: 1px solid var(--border);
+  padding: 0.35rem;
+}
+.ctx-item {
+  border: 0;
+  border-radius: 0.65rem;
+}
+.ctx-item:hover {
+  background: var(--surface2);
+}
+
+/* navigation and filter chips become soft pills */
+.nav-item {
+  border-radius: 999px;
+}
+.nav-pill {
+  inset: 0;
+  width: auto;
+  border-radius: 999px;
+  background: var(--accent-soft);
+}
+.nav-item.active::after {
+  display: none;
+}
+.brand-logo {
+  border-radius: 0.9rem;
+}
+.mode-toggle {
+  border-radius: 50%;
+}
+.chip {
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  background: var(--surface);
+  padding: 0.3rem 0.75rem;
+}
+.chip.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+/* statistics strip and file list are rounded sheets */
+.stat-row {
+  border: 1px solid var(--border);
+  border-radius: 1.15rem;
+  overflow: hidden;
+  background: var(--surface);
+}
+.file-rows {
+  border: 1px solid var(--border);
+  border-radius: 1.15rem;
+  background: color-mix(in srgb, var(--surface) 55%, transparent);
+  overflow: hidden;
+  padding: 0;
+}
+.file-row.is-active {
+  background: color-mix(in srgb, var(--accent) 13%, transparent);
+  box-shadow: none;
+}
+.kind-tile {
+  border-radius: 0.8rem;
+  border: 1px solid;
+}
+.flag-pill,
+.kind-badge {
+  border-radius: 999px;
+  border: 1px solid;
+}
+.selection-dock {
+  border-radius: 999px;
+  border-top: 1px solid var(--border);
+}
+.toast {
+  border-radius: 1rem;
+  border: 1px solid var(--border);
+}
+.toast.error {
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+}
+
+/* cards and sheets */
+.settings-card {
+  border: 1px solid var(--border-soft);
+  border-radius: 1.25rem;
+  background: var(--surface);
+}
+.empty-box {
+  border: 1px solid var(--border-soft);
+  border-radius: 1.25rem;
+  background: var(--surface);
+}
+.family-card,
+.family-ring {
+  border-radius: 1.25rem;
+}
+.segmented {
+  gap: 0.3rem;
+  padding: 0.3rem;
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+.segmented-item {
+  border-radius: 999px;
+  padding: 0.4rem 1rem;
+}
+.segmented-pill {
+  inset: 0;
+  height: auto;
+  border-radius: 999px;
+  background: var(--surface3);
+}
+
+/* dialogs: rounded sheets, no folded corner */
+.modal-panel {
+  border-radius: 1.5rem;
+}
+.modal-panel::after {
+  display: none;
+}
+.review-row {
+  border: 1px solid var(--border-soft);
+  border-radius: 1rem;
+  background: color-mix(in srgb, var(--surface2) 45%, var(--surface));
+  padding: 0.85rem;
+}
+
+/* detail pane: rounded, clears the title bar (and the LAN banner),
+   and compact enough to fit a short window without scrolling */
+.detail-pane {
+  top: calc(var(--titlebar-h) + 1rem);
+  border-radius: 1.3rem;
+  border-inline-start: 1px solid var(--border);
+}
+.app-shell.has-lan .detail-pane {
+  top: calc(var(--titlebar-h) + 2.8rem + 1rem);
+}
+.detail-head {
+  padding: 0.8rem 1rem;
+}
+.detail-scroll {
+  padding: 0.85rem 1rem 1.1rem;
+}
+.detail-form {
+  gap: 0.65rem;
+  margin-top: 0.9rem;
+}
+.field {
+  gap: 0.3rem;
+}
+.flag-box {
+  margin-top: 0.7rem;
+  padding: 0.65rem 0.8rem;
+  border-radius: 1rem;
+}
+.kind-chips {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+}
+.kind-chip {
+  padding: 0.4rem 0.15rem;
+  font-size: 0.8rem;
+  text-align: center;
+}
+.detail-save {
+  margin-top: 0.2rem;
+  padding-block: 0.6rem;
+}
+.detail-delete {
+  margin-top: 0.8rem;
+  padding-top: 0.7rem;
+}
+.detail-facts {
+  margin-top: 0.9rem;
+}
+.detail-facts > div {
+  padding: 0.4rem 0;
+}
+
+/* share dialog: PIN + addresses beside a smaller QR, fits unsrolled */
+.share-body {
+  padding: 1rem 1.25rem;
+}
+.share-grid {
+  display: grid;
+  grid-template-columns: 1.2fr 0.8fr;
+  gap: 1.2rem;
+  align-items: start;
+}
+.share-pin {
+  font-size: 1.7rem;
+  padding: 0.55rem;
+}
+.share-remaining {
+  margin-top: 0.5rem;
+  text-align: center;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+.share-urls {
+  margin-top: 0.9rem;
+}
+.share-url-row {
+  background: var(--surface2);
+  border: 1px solid var(--border-soft);
+  border-radius: 0.7rem;
+  padding: 0.35rem 0.6rem;
+  margin-bottom: 0.45rem;
+}
+.share-qr-wrap {
+  text-align: center;
+}
+.share-qr {
+  width: 9rem;
+  height: 9rem;
+  margin: 0 auto;
+}
+.share-scan-hint {
+  margin-top: 0.5rem;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+@media (max-width: 480px) {
+  .share-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 /* ---------- reduced motion (CSS side; MotionConfig covers JS) ---------- */

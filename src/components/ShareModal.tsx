@@ -5,6 +5,7 @@ import { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
 import Icon from './Icon';
 import * as api from '../lib/api';
+import { formatRemaining } from '../lib/format';
 import type { Strings } from '../i18n';
 import type { LanInfo } from '../lib/types';
 
@@ -12,15 +13,19 @@ export default function ShareModal({
   t,
   fa,
   onClose,
+  onLanChange,
 }: {
   t: Strings;
   fa: boolean;
   onClose: () => void;
+  /** Mirrors every start/stop back into the shell banner. */
+  onLanChange?: (info: LanInfo) => void;
 }) {
   const [info, setInfo] = useState<LanInfo | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
 
   useEffect(() => {
     let cancelled = false;
@@ -37,11 +42,23 @@ export default function ShareModal({
     };
   }, []);
 
+  const runningNow = info?.running ?? false;
+  useEffect(() => {
+    if (!runningNow) return undefined;
+    const id = window.setInterval(
+      () => setNowSec(Math.floor(Date.now() / 1000)),
+      1000,
+    );
+    return () => window.clearInterval(id);
+  }, [runningNow]);
+
   const run = async (fn: () => Promise<LanInfo>): Promise<void> => {
     setBusy(true);
     setError('');
     try {
-      setInfo(await fn());
+      const next = await fn();
+      setInfo(next);
+      onLanChange?.(next);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -76,7 +93,7 @@ export default function ShareModal({
     >
       <motion.div
         className="modal-panel"
-        style={{ width: 'min(30rem, 94vw)' }}
+        style={{ width: 'min(34rem, 94vw)' }}
         initial={{ opacity: 0, y: 24, scale: 0.97 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         exit={{ opacity: 0, y: 12, scale: 0.98 }}
@@ -88,7 +105,7 @@ export default function ShareModal({
           <p className="modal-sub">{t.shareHint}</p>
         </div>
 
-        <div className="modal-body">
+        <div className="modal-body share-body">
           {!info ? (
             <p className="modal-sub">{t.loading}</p>
           ) : !running ? (
@@ -106,42 +123,54 @@ export default function ShareModal({
               </motion.button>
             </div>
           ) : (
-            <>
-              <div className="setting-label" style={{ textAlign: 'center' }}>
-                {t.sharePin}
-              </div>
-              <div className="share-pin mono" dir="ltr">
-                {info.pin}
-              </div>
-
-              <div style={{ marginTop: '1.1rem' }}>
-                {info.urls.map((url) => (
-                  <div key={url} className="share-url-row">
-                    <span className="mono" dir="ltr">
-                      {url}
+            <div className="share-grid">
+              <div className="share-side">
+                <div className="setting-label" style={{ textAlign: 'center' }}>
+                  {t.sharePin}
+                </div>
+                <div className="share-pin mono" dir="ltr">
+                  {info.pin}
+                </div>
+                {info.expiresAt != null && (
+                  <div className="share-remaining">
+                    {t.lanAutoOff}{' '}
+                    <span className="mono">
+                      {formatRemaining(info.expiresAt - nowSec, fa)}
                     </span>
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      onClick={() => copyUrl(url)}
-                      aria-label={t.copied}
-                      title={t.copied}
-                    >
-                      <Icon name={copiedUrl === url ? 'check' : 'copy'} size={16} />
-                    </button>
                   </div>
-                ))}
+                )}
+
+                <div className="share-urls">
+                  {info.urls.map((url) => (
+                    <div key={url} className="share-url-row">
+                      <span className="mono" dir="ltr">
+                        {url}
+                      </span>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        onClick={() => copyUrl(url)}
+                        aria-label={t.copied}
+                        title={t.copied}
+                      >
+                        <Icon name={copiedUrl === url ? 'check' : 'copy'} size={16} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
               </div>
 
               {info.qrSvg && (
-                <img
-                  className="share-qr"
-                  src={`data:image/svg+xml;utf8,${encodeURIComponent(info.qrSvg)}`}
-                  alt=""
-                  style={{ marginTop: '1.1rem' }}
-                />
+                <div className="share-qr-wrap">
+                  <img
+                    className="share-qr"
+                    src={`data:image/svg+xml;utf8,${encodeURIComponent(info.qrSvg)}`}
+                    alt=""
+                  />
+                  <div className="share-scan-hint">{t.shareScanHint}</div>
+                </div>
               )}
-            </>
+            </div>
           )}
           {error && (
             <p className="modal-sub" style={{ color: 'var(--danger)' }}>

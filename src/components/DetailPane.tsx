@@ -248,25 +248,27 @@ export default function DetailPane({
             </div>
           </div>
 
-          <label className="field">
-            <span className="field-label">{t.schoolYear}</span>
-            <input
-              value={schoolYear}
-              onChange={(e) => setSchoolYear(latinDigits(e.target.value))}
-              placeholder="1405-1406"
-              dir="ltr"
-              style={{ textAlign: 'left' }}
-            />
-          </label>
+          <div className="field-row">
+            <label className="field">
+              <span className="field-label">{t.schoolYear}</span>
+              <input
+                value={schoolYear}
+                onChange={(e) => setSchoolYear(latinDigits(e.target.value))}
+                placeholder="1405-1406"
+                dir="ltr"
+                style={{ textAlign: 'left' }}
+              />
+            </label>
 
-          <label className="field">
-            <span className="field-label">{t.tags}</span>
-            <input
-              value={tagsText}
-              onChange={(e) => setTagsText(e.target.value)}
-              placeholder={t.tagPlaceholder}
-            />
-          </label>
+            <label className="field">
+              <span className="field-label">{t.tags}</span>
+              <input
+                value={tagsText}
+                onChange={(e) => setTagsText(e.target.value)}
+                placeholder={t.tagPlaceholder}
+              />
+            </label>
+          </div>
 
           <label className="field">
             <span className="field-label">{t.note}</span>
@@ -274,7 +276,7 @@ export default function DetailPane({
               value={note}
               onChange={(e) => setNote(e.target.value)}
               placeholder={t.notePlaceholder}
-              rows={3}
+              rows={2}
             />
           </label>
 
