@@ -1,0 +1,185 @@
+name: Release
+
+# Tag push (v0.1.0, v0.2.0-beta.1, …): run the same checks and builds as
+# CI, then publish a GitHub Release for the tag with the Windows and
+# Linux assets attached and a combined SHA256SUMS.txt.
+#
+# Manual dispatch rehearses the whole pipeline without publishing
+# (dry_run, default true): builds run, artifacts are uploaded, and the
+# publish job is skipped.
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build only — do not publish a release'
+        type: boolean
+        default: true
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install frontend dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Test (frontend)
+        run: npm test
+
+      - name: Lint (frontend)
+        run: npm run lint
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Tauri Linux prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
+            libgtk-3-dev patchelf
+
+      - name: Test (Rust core)
+        working-directory: src-tauri
+        run: cargo test
+
+      - name: Check version against tag
+        if: startsWith(github.ref, 'refs/tags/')
+        run: python3 scripts/check_release_tag.py ${{ github.ref_name }}
+
+  build-windows:
+    needs: check
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install frontend dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build installers (NSIS + MSI)
+        run: npm run tauri -- build --bundles nsis,msi
+
+      - name: Stage release assets (installer + portable zip)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+          Copy-Item src-tauri/target/release/bundle/nsis/*.exe dist-release/
+          Copy-Item src-tauri/target/release/bundle/msi/*.msi dist-release/
+          Copy-Item src-tauri/target/release/darspack.exe dist-release/DarsPack.exe
+          Compress-Archive -Path dist-release/DarsPack.exe -DestinationPath dist-release/DarsPack-windows.zip -Force
+          Remove-Item dist-release/DarsPack.exe
+          Get-ChildItem dist-release | Select-Object Name, Length
+
+      - name: Upload Windows assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: darspack-windows
+          path: dist-release/*
+          if-no-files-found: error
+          retention-days: 30
+
+  build-linux:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Tauri Linux prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
+            libgtk-3-dev patchelf
+
+      - name: Install frontend dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build packages (deb + AppImage)
+        run: npm run tauri -- build --bundles deb,appimage
+
+      - name: Stage release assets (packages + portable tarball)
+        run: |
+          mkdir -p dist-release staging
+          cp src-tauri/target/release/bundle/deb/*.deb dist-release/
+          cp src-tauri/target/release/bundle/appimage/*.AppImage dist-release/
+          cp src-tauri/target/release/darspack staging/DarsPack
+          tar -czf dist-release/DarsPack-linux.tar.gz -C staging DarsPack
+          ls -lh dist-release
+
+      - name: Upload Linux assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: darspack-linux
+          path: dist-release/*
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download all build assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: darspack-*
+          path: dist-assets
+          merge-multiple: true
+
+      # One combined checksum list for the whole release.
+      - name: Write combined SHA256SUMS.txt
+        run: |
+          cd dist-assets
+          sha256sum *.exe *.msi *.zip *.deb *.AppImage *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish the GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist-assets/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          body: |
+            درس‌پک — نسخهٔ ${{ github.ref_name }}
+
+            DarsPack — ${{ github.ref_name }}
+
+            - `DarsPack-windows.zip` / Setup `.exe` / `.msi` — Windows (ویندوز)
+            - `.deb` / `.AppImage` / `DarsPack-linux.tar.gz` — Linux (لینوکس)
+            - `SHA256SUMS.txt` — checksums for every file above
+
+            Not code-signed yet: Windows SmartScreen may warn on first run.
