@@ -24,7 +24,10 @@ Honest list, updated whenever a real flaw is found.
   the filename heuristic, also like Python.
 - **MCP server is wired** (`darspack-mcp` sidecar binary, stdio JSON-RPC;
   see `docs/mcp.md`). It opens the configured library like the GUI;
-  run `--selftest` after install to verify the paths.
+  run `--selftest` after install to verify the paths. Every CI build
+  job also smoke-tests the actual binary over stdio
+  (`scripts/mcp_smoke.py`: version, selftest, both config formats,
+  initialize/tools-list/ping with all 16 tools).
 - **Feedback posts only when an endpoint is configured** (empty by
   default = local-only). The draft/entries live in the library folder;
   the optional POST runs on an async command with an 8-second timeout.
@@ -32,11 +35,6 @@ Honest list, updated whenever a real flaw is found.
   points settings at the new folder. It never deletes the old folder.
 - **Drag-and-drop import** uses the dropped paths in the installed app;
   in the browser preview it can only report an import attempt.
-- **No library relocation UI.** The catalog always opens at this app's
-  own default path (`DarsPackTauriLibrary` next to the Python app's
-  folder — deliberately separate so the two apps never interfere by
-  default; formats are identical, so copying a library folder by hand
-  works).
 - **Frontend preferences** (theme family/mode, language, font size) live
   in webview `localStorage`, not in the catalog's `settings.json` yet.
 - **No lockfiles committed.** CI installs with `npm install` (floating
