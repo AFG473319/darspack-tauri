@@ -132,7 +132,7 @@ jobs:
           cp src-tauri/target/release/bundle/appimage/*.AppImage dist-release/
           cp src-tauri/target/release/darspack staging/DarsPack
           tar -czf dist-release/DarsPack-linux.tar.gz -C staging DarsPack
-          cd dist-release && sha256sum *.deb *.AppImage *.tar.gz > SHA256SUMS.txt
+          (cd dist-release && sha256sum *.deb *.AppImage *.tar.gz > SHA256SUMS.txt)
           ls -lh dist-release
 
       - name: Upload Linux build artifact
