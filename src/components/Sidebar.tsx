@@ -8,6 +8,7 @@ import Icon from './Icon';
 import { persianDigits } from '../lib/normalize';
 import type { Strings } from '../i18n';
 import type { ViewId } from '../lib/types';
+import logoUrl from '../assets/logo.png';
 
 type NavMsgKey = 'navLibrary' | 'navUnclassified' | 'navTrash' | 'navSettings';
 
@@ -58,10 +59,7 @@ export default function Sidebar({
     <aside className="sidebar">
       <div className="brand">
         <div className="brand-mark" aria-hidden="true">
-          <span className="brand-tile">
-            <Icon name="bookmark" size={20} />
-          </span>
-          <span className="brand-ribbon" />
+          <img className="brand-logo" src={logoUrl} alt="" />
         </div>
         <div className="brand-text">
           <div className="brand-name">{t.appName}</div>

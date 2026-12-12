@@ -52,6 +52,7 @@ export type LibrarySummary = {
 };
 
 export type TrashEntry = {
+  trashName: string;
   storedName: string;
   originalName: string;
   subjectName: string | null;
@@ -64,6 +65,26 @@ export type AppInfo = {
   version: string;
   libraryPath: string;
   platform: string;
+};
+
+/** One imported file's pre-fill suggestions (classification review). */
+export type ImportSuggestion = {
+  fileId: number;
+  subject: string | null;
+  chapter: number | null;
+  lesson: number | null;
+  kind: FileKind | null;
+};
+
+export type SkippedDuplicate = {
+  name: string;
+  duplicateOf: string;
+};
+
+export type ImportReport = {
+  imported: ImportSuggestion[];
+  skipped: SkippedDuplicate[];
+  failed: string[];
 };
 
 /** Full-replace metadata edit payload for `update_file_meta`. */

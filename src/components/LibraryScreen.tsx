@@ -1,10 +1,12 @@
 // The library: stat cards, search + filters, the ruled file list,
-// selection dock, and the detail inspector.
-import { useEffect, useMemo, useState } from 'react';
+// selection dock, context menu, and the detail inspector.
+import { useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import Icon from './Icon';
 import FileRow from './FileRow';
 import DetailPane from './DetailPane';
+import SubjectSelect from './SubjectSelect';
+import ContextMenu from './ContextMenu';
 import { AnimatedNumber } from './ui';
 import { useTheme } from '../lib/theme-context';
 import { KINDS } from '../theme';
@@ -67,6 +69,8 @@ function StatCard({
   );
 }
 
+type MenuState = { x: number; y: number; fileId: number };
+
 export default function LibraryScreen({
   t,
   fa,
@@ -78,6 +82,9 @@ export default function LibraryScreen({
   onCloseDetail,
   onSaveMeta,
   onJumpToFile,
+  onDeleteFiles,
+  onBulkEdit,
+  onNotify,
   onNavigate,
   query,
   setQuery,
@@ -92,6 +99,9 @@ export default function LibraryScreen({
   onCloseDetail: () => void;
   onSaveMeta: (payload: UpdateFileMetaPayload) => Promise<LibraryFile>;
   onJumpToFile: (id: number) => void;
+  onDeleteFiles: (ids: number[]) => Promise<void>;
+  onBulkEdit: (ids: number[]) => void;
+  onNotify: (message: string) => void;
   onNavigate: (v: ViewId) => void;
   query: string;
   setQuery: (q: string) => void;
@@ -101,6 +111,7 @@ export default function LibraryScreen({
   const [subjectFilter, setSubjectFilter] = useState<string>('all');
   const [checked, setChecked] = useState<Set<number>>(() => new Set());
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const [menu, setMenu] = useState<MenuState | null>(null);
 
   useEffect(() => {
     setVisibleCount(PAGE_SIZE);
@@ -147,12 +158,57 @@ export default function LibraryScreen({
     });
   };
 
+  const uncheck = (ids: number[]): void => {
+    setChecked((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) next.delete(id);
+      return next;
+    });
+  };
+
   const selectDuplicates = (): void => {
     const ids = files
       .filter((f) => f.issue.duplicateIds.length > 0)
       .map((f) => f.id);
     setChecked(new Set(ids));
   };
+
+  const handleDockDelete = async (): Promise<void> => {
+    const ids = [...checked];
+    setChecked(new Set());
+    await onDeleteFiles(ids);
+  };
+
+  const openMenu = (file: LibraryFile, e: ReactMouseEvent): void => {
+    e.preventDefault();
+    const x = Math.min(e.clientX, window.innerWidth - 260);
+    const y = Math.min(e.clientY, window.innerHeight - 290);
+    setMenu({ x: Math.max(8, x), y: Math.max(8, y), fileId: file.id });
+  };
+
+  const menuFile = menu ? files.find((f) => f.id === menu.fileId) ?? null : null;
+
+  const copyStoredPath = (file: LibraryFile): void => {
+    const base = (summary?.libraryPath ?? '').replace(/[/\\]+$/, '');
+    const path = base ? `${base}/files/${file.storedName}` : `files/${file.storedName}`;
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard
+        .writeText(path)
+        .then(() => onNotify(t.copied))
+        .catch(() => onNotify(path));
+    } else {
+      onNotify(path);
+    }
+  };
+
+  const subjectOptions = [
+    { value: 'all', label: t.allFiles },
+    { value: 'unclassified', label: t.noSubject },
+    ...(summary?.subjects ?? []).map((s) => ({
+      value: String(s.id),
+      label: `${s.name} (${fa ? persianDigits(s.count) : s.count})`,
+    })),
+  ];
 
   const title = view === 'unclassified' ? t.navUnclassified : t.allFiles;
 
@@ -240,23 +296,12 @@ export default function LibraryScreen({
             ))}
           </div>
 
-          <label className="subject-select">
-            <span className="sr-only">{t.subject}</span>
-            <select
-              value={subjectFilter}
-              onChange={(e) => setSubjectFilter(e.target.value)}
-              aria-label={t.subject}
-            >
-              <option value="all">{t.allFiles}</option>
-              <option value="unclassified">{t.noSubject}</option>
-              {(summary?.subjects ?? []).map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.name} ({fa ? persianDigits(s.count) : s.count})
-                </option>
-              ))}
-            </select>
-            <Icon name="chevron-down" size={15} />
-          </label>
+          <SubjectSelect
+            options={subjectOptions}
+            value={subjectFilter}
+            onChange={setSubjectFilter}
+            ariaLabel={t.subject}
+          />
         </div>
       </div>
 
@@ -291,6 +336,7 @@ export default function LibraryScreen({
                   active={detailFile?.id === file.id}
                   onToggleCheck={toggleCheck}
                   onOpen={onOpenFile}
+                  onContextMenu={openMenu}
                 />
               ))}
             </AnimatePresence>
@@ -333,6 +379,22 @@ export default function LibraryScreen({
             <button
               type="button"
               className="dock-btn"
+              onClick={() => onBulkEdit([...checked])}
+            >
+              <Icon name="grid" size={15} />
+              {t.bulkClassify}
+            </button>
+            <button
+              type="button"
+              className="dock-btn danger"
+              onClick={() => void handleDockDelete()}
+            >
+              <Icon name="trash-2" size={15} />
+              {t.deleteToTrash}
+            </button>
+            <button
+              type="button"
+              className="dock-btn"
               onClick={() => setChecked(new Set())}
             >
               <Icon name="x" size={15} />
@@ -354,8 +416,80 @@ export default function LibraryScreen({
             onClose={onCloseDetail}
             onSave={onSaveMeta}
             onJump={onJumpToFile}
+            onDelete={(f) => {
+              uncheck([f.id]);
+              return onDeleteFiles([f.id]);
+            }}
             allFiles={files}
           />
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {menu && menuFile && (
+          <ContextMenu
+            x={menu.x}
+            y={menu.y}
+            onClose={() => setMenu(null)}
+          >
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                onOpenFile(menuFile);
+                setMenu(null);
+              }}
+            >
+              <Icon name="file-text" size={15} />
+              {t.menuDetails}
+            </button>
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                toggleCheck(menuFile.id);
+                setMenu(null);
+              }}
+            >
+              <Icon name={checked.has(menuFile.id) ? 'x' : 'check'} size={15} />
+              {checked.has(menuFile.id) ? t.menuDeselect : t.menuSelect}
+            </button>
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                setChecked(new Set([menuFile.id, ...menuFile.issue.duplicateIds]));
+                setMenu(null);
+              }}
+            >
+              <Icon name="copy" size={15} />
+              {t.menuSelectDuplicates}
+            </button>
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                copyStoredPath(menuFile);
+                setMenu(null);
+              }}
+            >
+              <Icon name="link" size={15} />
+              {t.menuCopyPath}
+            </button>
+            <div className="ctx-sep" />
+            <button
+              type="button"
+              className="ctx-item danger"
+              onClick={() => {
+                uncheck([menuFile.id]);
+                setMenu(null);
+                void onDeleteFiles([menuFile.id]);
+              }}
+            >
+              <Icon name="trash-2" size={15} />
+              {t.deleteToTrash}
+            </button>
+          </ContextMenu>
         )}
       </AnimatePresence>
     </div>

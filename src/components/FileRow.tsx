@@ -4,6 +4,7 @@
 // sorting glide instead of jumping. Entrance is staggered by the parent
 // list (variants). The whole row is a button-like surface; the checkbox
 // is the only nested interactive element and stops propagation.
+import type { MouseEvent as ReactMouseEvent } from 'react';
 import { motion, type Variants } from 'motion/react';
 import Icon from './Icon';
 import { KindTile, FlagBadges } from './ui';
@@ -30,6 +31,7 @@ export default function FileRow({
   active,
   onToggleCheck,
   onOpen,
+  onContextMenu,
 }: {
   file: LibraryFile;
   t: Strings;
@@ -38,6 +40,7 @@ export default function FileRow({
   active: boolean;
   onToggleCheck: (id: number) => void;
   onOpen: (file: LibraryFile) => void;
+  onContextMenu?: (file: LibraryFile, e: ReactMouseEvent) => void;
 }) {
   const metaParts: string[] = [];
   metaParts.push(file.subjectName ?? t.noSubject);
@@ -55,6 +58,7 @@ export default function FileRow({
     <motion.li
       layout
       variants={rowVariants}
+      onContextMenu={(e) => onContextMenu?.(file, e)}
       className={`file-row ${checked ? 'is-checked' : ''} ${active ? 'is-active' : ''} ${file.available ? '' : 'is-missing'}`}
     >
       <button
