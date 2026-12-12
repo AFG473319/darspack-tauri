@@ -170,7 +170,9 @@ const STRINGS_FA = {
   relocationSame: 'همان پوشه انتخاب شد',
 };
 
-export type Strings = Record<keyof typeof STRINGS_FA, string>;
+export type Strings = {
+  [K in keyof typeof STRINGS_FA]: K extends 'feedbackCategories' ? string[] : string;
+};
 
 const STRINGS_EN: Strings = {
   appName: 'DarsPack',
