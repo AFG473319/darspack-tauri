@@ -123,6 +123,12 @@ const STRINGS_FA = {
   verifyOk: 'بسته سالم است؛ همه‌ی فایل‌ها سر جایشان هستند.',
   verifyProblems: 'مشکل‌های بسته',
   restoreBackupDone: 'بازیابی پشتیبان تمام شد',
+  shareTitle: 'اشتراک‌گذاری در شبکه',
+  shareStart: 'روشن کردن اشتراک‌گذاری',
+  shareStop: 'خاموش کردن اشتراک‌گذاری',
+  sharePin: 'رمز ورود گوشی‌ها',
+  shareHint:
+    'گوشی و کامپیوتر باید روی یک وای‌فای باشند. اشتراک‌گذاری بعد از ۳۰ دقیقه خودکار خاموش می‌شود.',
 };
 
 export type Strings = Record<keyof typeof STRINGS_FA, string>;
@@ -246,6 +252,12 @@ const STRINGS_EN: Strings = {
   verifyOk: 'Package is intact; every file matches its manifest entry.',
   verifyProblems: 'Package problems',
   restoreBackupDone: 'Backup restored',
+  shareTitle: 'LAN sharing',
+  shareStart: 'Start sharing',
+  shareStop: 'Stop sharing',
+  sharePin: 'Phone PIN',
+  shareHint:
+    'Phone and computer must be on the same Wi-Fi. Sharing stops automatically after 30 minutes.',
 };
 
 export const STRINGS: Record<Lang, Strings> = {

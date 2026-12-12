@@ -61,6 +61,14 @@ export type TrashEntry = {
   deletedAt: string | null;
 };
 
+export type LanInfo = {
+  running: boolean;
+  pin: string;
+  port: number;
+  urls: string[];
+  qrSvg: string;
+};
+
 export type AppInfo = {
   version: string;
   libraryPath: string;

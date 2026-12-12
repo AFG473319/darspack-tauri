@@ -16,6 +16,7 @@ import type {
   ExportInfo,
   FileKind,
   ImportReport,
+  LanInfo,
   LibraryFile,
   LibrarySummary,
   SubjectCount,
@@ -458,6 +459,35 @@ export async function exportBackup(): Promise<ExportInfo | null> {
   const dest = await saveDialog({ defaultPath: backupFileName(), filters: ZIP_FILTER });
   if (!dest) return null;
   return invoke<ExportInfo>('export_backup', { dest });
+}
+
+const MOCK_LAN_OFF: LanInfo = {
+  running: false,
+  pin: '',
+  port: 0,
+  urls: [],
+  qrSvg: '',
+};
+
+export async function lanStatus(): Promise<LanInfo> {
+  if (IS_TAURI) return invoke<LanInfo>('lan_status');
+  return MOCK_LAN_OFF;
+}
+
+export async function lanStart(): Promise<LanInfo> {
+  if (IS_TAURI) return invoke<LanInfo>('lan_start');
+  return {
+    running: true,
+    pin: '000000',
+    port: 0,
+    urls: ['(browser preview)'],
+    qrSvg: '',
+  };
+}
+
+export async function lanStop(): Promise<LanInfo> {
+  if (IS_TAURI) return invoke<LanInfo>('lan_stop');
+  return MOCK_LAN_OFF;
 }
 
 /** Restore a backup into an empty folder and switch the library to it. */

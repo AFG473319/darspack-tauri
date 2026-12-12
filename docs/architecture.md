@@ -86,5 +86,12 @@ tests (Rust)          inline #[cfg(test)] modules, mirroring Python test names
    snapshot + stored-name package + restore guide) and restore into an
    empty folder (verify-first, zip-slip guarded) which then becomes the
    configured library via `core/settings.rs`.
-4. LAN server + phone sync (protocol §6 of the Python spec), content
-   detection, MCP server — in the Python order of value.
+4. **LAN + sync:** `lan.rs` — tiny_http server bound
+   only while sharing is on, per-session 6-digit PIN with rolling
+   lockout, 30-minute auto-stop; the embedded single-page phone client;
+   the Python §6 browser endpoints (`/api/search`, `/api/subjects`,
+   `/api/file/<id>` with Range resume, `/api/upload`) plus the mobile
+   sync family (`/api/sync-manifest`, `/api/sync-upload`,
+   `/api/sync-meta`) with fill-blanks-only merging in `core/sync.rs`;
+   search itself ported to `core/search.rs`.
+5. Content detection, MCP server — next, in that order.

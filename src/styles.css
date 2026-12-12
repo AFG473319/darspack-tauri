@@ -2007,6 +2007,45 @@ input[type='checkbox'].bulk-check {
   cursor: default;
 }
 
+/* ---------- share window ---------- */
+
+.share-pin {
+  font-size: 2.1rem;
+  font-weight: 700;
+  letter-spacing: 0.35em;
+  text-align: center;
+  padding: 0.7rem 0.7rem 0.7rem 1.05rem;
+  border: 1px dashed var(--border);
+  border-radius: 1rem;
+  background: var(--surface2);
+  color: var(--accent);
+}
+
+.share-url-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.45rem 0.2rem;
+  border-bottom: 1px solid var(--border-soft);
+}
+.share-url-row .mono {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.share-qr {
+  width: 180px;
+  height: 180px;
+  border-radius: 1rem;
+  background: #fff;
+  padding: 0.5rem;
+  display: block;
+  margin-inline: auto;
+}
+
 /* ---------- reduced motion (CSS side; MotionConfig covers JS) ---------- */
 
 @media (prefers-reduced-motion: reduce) {

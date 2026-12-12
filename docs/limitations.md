@@ -14,6 +14,10 @@ Honest list, updated whenever a real flaw is found.
 - **Packages and backup are wired** (export/verify/import, exam packs,
   backup + restore-to-empty-folder). Exports run synchronously on a
   worker — very large exports show no progress bar yet.
+- **LAN sharing is wired** (phone page + mobile sync, PIN + lockout,
+  30-minute auto-stop). Plain HTTP on the LAN without TLS, like the
+  Python app. Phone-browser uploads land without a school year;
+  mobile sync-uploads carry the sender's school year as metadata.
 - **No library relocation UI.** The catalog always opens at this app's
   own default path (`DarsPackTauriLibrary` next to the Python app's
   folder — deliberately separate so the two apps never interfere by

@@ -15,6 +15,7 @@ import ImportReviewModal, { type ImportReviewItem } from './components/ImportRev
 import BulkEditModal, { type BulkFields } from './components/BulkEditModal';
 import PackageModal from './components/PackageModal';
 import VerifyModal from './components/VerifyModal';
+import ShareModal from './components/ShareModal';
 import Icon from './components/Icon';
 import { ThemeContext, type ThemeContextValue } from './lib/theme-context';
 import { KIND_COLORS, tokensFor, type FamilyId, type PaletteMode } from './theme';
@@ -105,6 +106,7 @@ export default function App() {
   const [bulkIds, setBulkIds] = useState<number[] | null>(null);
   const [packageOpen, setPackageOpen] = useState(false);
   const [verifyReport, setVerifyReport] = useState<VerifyReport | null>(null);
+  const [shareOpen, setShareOpen] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
 
   const t: Strings = useMemo(() => stringsFor(lang), [lang]);
@@ -466,6 +468,15 @@ export default function App() {
               <button
                 type="button"
                 className="icon-btn"
+                onClick={() => setShareOpen(true)}
+                aria-label={t.shareTitle}
+                title={t.shareTitle}
+              >
+                <Icon name="share-2" size={17} />
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
                 onClick={() => void boot()}
                 aria-label="reload"
                 title={t.retry}
@@ -620,6 +631,12 @@ export default function App() {
                 report={verifyReport}
                 onClose={() => setVerifyReport(null)}
               />
+            )}
+          </AnimatePresence>
+
+          <AnimatePresence>
+            {shareOpen && (
+              <ShareModal t={t} fa={fa} onClose={() => setShareOpen(false)} />
             )}
           </AnimatePresence>
 
