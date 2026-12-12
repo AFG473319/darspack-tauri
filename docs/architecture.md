@@ -46,9 +46,12 @@ tests (Rust)          inline #[cfg(test)] modules, mirroring Python test names
 - **The catalog is the same SQLite database.** Same tables
   (`subjects`, `teachers`, `files`, `tags`, `file_tags`, `activity_log`,
   `hint_rules`, `hint_votes`, `import_skips`), same `files/000NNN.<ext>`
-  storage, same `.trash/` + `.trash_meta/` sidecars, same default
-  library location (`~/Documents/DarsPackLibrary`; Linux XDG rules ported
-  from the Python app). Subjects are **not** preset-seeded — the Python
+  storage, same `.trash/` + `.trash_meta/` sidecars. The **default
+  folder is deliberately separate** — `DarsPackTauriLibrary` next to the
+  Python app's folder (same Documents/XDG parent rules) — so running this
+  app never opens or touches the Python app's library by default. Formats
+  stay identical, so a library folder can be copied over deliberately and
+  will open unchanged. Subjects are **not** preset-seeded — the Python
   app dropped that; subjects appear once used.
 - **Flag, never touch.** `dedup.rs` computes per-file issue flags
   (exact-duplicate groups R1, same-name conflicts R2, same-content
@@ -70,8 +73,12 @@ tests (Rust)          inline #[cfg(test)] modules, mirroring Python test names
 1. **Shell + skeleton:** full animated UI, real catalog
    open/create/migrate, file listing/editing metadata, sample library
    seeding, trash listing, CI installers for Windows + Linux.
-2. Import (file/folder pickers, copy-in + hash + classification review),
-   trash restore/empty, statistics.
+2. **Import + trash:** native file/folder pickers,
+   copy-in + SHA-256 + duplicate skip at import, filename suggestions
+   (`core/suggest.rs`, learned token→subject votes recorded on confirmed
+   edits), classification review dialog — the subject is only ever
+   applied from that review, never at import. Trash: delete-to-trash
+   with metadata sidecars, restore, empty.
 3. درس‌پک packages (export/verify/import), backup/restore.
 4. LAN server + phone sync (protocol §6 of the Python spec), content
    detection, MCP server — in the Python order of value.

@@ -2,17 +2,22 @@
 
 Honest list, updated whenever a real flaw is found.
 
-## Milestone 1 (shell + skeleton) — not yet implemented
+## Milestone 2 (import + trash) — status
 
-- **Import is not wired yet.** Files enter the library only through the
-  built-in sample seeding. Native pickers, copy-in + hash on import, and
-  the classification review dialog arrive in milestone 2.
-- **No trash restore/empty yet.** The trash screen lists sidecars from
-  `files/.trash_meta/`; restoring and purging are milestone 2.
-- **No packages, backup, LAN sync, content detection, or MCP server
-  yet** (milestones 3–4, in that order).
-- **No library relocation UI.** The catalog always opens at the default
-  path (`~/Documents/DarsPackLibrary`, Linux XDG rules).
+- **Import is wired:** native multi-file and folder pickers, copy-in +
+  SHA-256 at import, duplicates skipped (recorded in `import_skips`),
+  filename suggestions, and a classification review dialog. Not yet:
+  the Python app's «keep anyway» override for a skipped duplicate, and
+  opt-in content detection (reading the file's first pages).
+- **The school year stamped at a desktop import is computed by the
+  frontend** (webview Persian calendar) and passed to the core.
+- **Packages, backup, LAN sync, content detection, and MCP server** are
+  still to come (milestones 3–4, in that order).
+- **No library relocation UI.** The catalog always opens at this app's
+  own default path (`DarsPackTauriLibrary` next to the Python app's
+  folder — deliberately separate so the two apps never interfere by
+  default; formats are identical, so copying a library folder by hand
+  works).
 - **Frontend preferences** (theme family/mode, language, font size) live
   in webview `localStorage`, not in the catalog's `settings.json` yet.
 - **No lockfiles committed.** CI installs with `npm install` (floating

@@ -19,6 +19,7 @@ installed in CI.
 | `rusqlite` + `bundled` | SQLite catalog, byte-compatible with the Python app's `catalog.db`; `bundled` compiles SQLite from source so the build needs no system library | MIT | measured in CI |
 | `chrono` | ISO timestamps for `imported_at` / activity log | MIT / Apache-2.0 | measured in CI |
 | `sha2` | SHA-256 content hashing — the dedup key, same as the Python app | MIT / Apache-2.0 | measured in CI |
+| `tauri-plugin-dialog` 2.x | Native open-file/open-folder pickers for import (milestone 2) | MIT / Apache-2.0 | measured in CI |
 
 ## npm packages (`package.json`, installed in CI only)
 
@@ -27,6 +28,7 @@ installed in CI.
 | `react`, `react-dom` | The frontend UI | MIT | measured in CI |
 | `motion` (Motion for React) | Component/page animation: springs, layout transitions, staggered entrances — the «alive» feel | MIT | measured in CI |
 | `@tauri-apps/api` | Frontend ↔ Rust command bridge | MIT / Apache-2.0 | measured in CI |
+| `@tauri-apps/plugin-dialog` | Native open-file/open-folder pickers for import (milestone 2) | MIT / Apache-2.0 | measured in CI |
 | `@tauri-apps/cli` (dev) | `tauri build` / `tauri dev` in CI | MIT / Apache-2.0 | measured in CI |
 | `vite` + `@vitejs/plugin-react` (dev) | Frontend dev server and production build | MIT | measured in CI |
 | `vitest` (dev) | Frontend unit tests (normalize/format ports) | MIT | measured in CI |
@@ -46,5 +48,4 @@ Copied from the DarsPack repository.
 
 | Package | Why | Licence |
 |---|---|---|
-| `@tauri-apps/plugin-dialog` + matching Rust crate | Native file/folder pickers for import (milestone 2) | MIT / Apache-2.0 |
 | `zip` crate | درس‌پک package export/verify and backup ZIPs | MIT |

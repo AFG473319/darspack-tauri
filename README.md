@@ -10,7 +10,7 @@
 
 DarsPack is a desktop app for Windows and Linux, made for Iranian middle-school students. It organises class notes (جزوه), sample exams (نمونه‌سوال) and worksheets (کاربرگ) by subject, chapter and kind in a library the app itself manages. This repository is the Tauri rewrite (Rust core + React frontend); it reads the exact same library format as the original Python app, so existing libraries open unchanged.
 
-> **Status:** first milestone — the animated UI shell over a real catalog core (open/create/migrate, file listing and metadata editing, sample library). Import, packages and phone sync land in the following milestones; see [`docs/limitations.md`](docs/limitations.md) for the honest list.
+> **Status:** import is in — native file/folder pickers, copy-in with duplicate detection, classification review, trash with restore — over a real catalog core that shares the original app's library format (in its own separate folder by default). Packages and phone sync land in the following milestones; see [`docs/limitations.md`](docs/limitations.md) for the honest list.
 
 ## Highlights
 
