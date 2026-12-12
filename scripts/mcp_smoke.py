@@ -44,7 +44,11 @@ def fail(message):
 
 def run_text(binary, *args):
     proc = subprocess.run(
-        [binary, *args], capture_output=True, text=True, timeout=60
+        [binary, *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
     )
     if proc.returncode != 0:
         fail(
@@ -117,6 +121,7 @@ def main():
             input=payload,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=60,
         )
         if proc.returncode != 0:
