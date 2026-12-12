@@ -8,6 +8,47 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// Tauri bundle identifier (must match `tauri.conf.json`).
+pub const APP_IDENTIFIER: &str = "io.github.afg473319.darspack";
+
+/// The OS config directory for this app, resolved without Tauri so
+/// standalone binaries (the MCP server) find the same settings file
+/// the desktop app writes.
+pub fn platform_config_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            if !appdata.is_empty() {
+                return PathBuf::from(appdata).join(APP_IDENTIFIER);
+            }
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            if !home.is_empty() {
+                return PathBuf::from(home)
+                    .join("AppData")
+                    .join("Roaming")
+                    .join(APP_IDENTIFIER);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            if !xdg.is_empty() {
+                return PathBuf::from(xdg).join(APP_IDENTIFIER);
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            if !home.is_empty() {
+                return PathBuf::from(home)
+                    .join(".config")
+                    .join(APP_IDENTIFIER);
+            }
+        }
+    }
+    PathBuf::from(".")
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {

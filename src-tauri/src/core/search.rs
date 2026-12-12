@@ -49,6 +49,9 @@ pub struct SearchRow {
     pub kind: Option<String>,
     pub size: i64,
     pub available: bool,
+    pub school_year: Option<String>,
+    pub note: String,
+    pub imported_at: String,
 }
 
 fn is_arabic_script(ch: char) -> bool {
@@ -219,7 +222,7 @@ pub fn search(
 
     let sql = format!(
         "SELECT f.id, f.original_name, s.name, f.chapter, f.lesson, f.kind, \
-         f.size_bytes, f.available, {rank} AS rank \
+         f.size_bytes, f.available, f.school_year, f.note, f.imported_at, {rank} AS rank \
          FROM files f LEFT JOIN subjects s ON s.id = f.subject_id \
          WHERE {where_sql} \
          ORDER BY rank, f.imported_at DESC \
@@ -237,6 +240,9 @@ pub fn search(
                 kind: r.get(5)?,
                 size: r.get(6)?,
                 available: r.get::<_, i64>(7)? != 0,
+                school_year: r.get(8)?,
+                note: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                imported_at: r.get(10)?,
             })
         })
         .map_err(|e| e.to_string())?

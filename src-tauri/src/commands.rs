@@ -114,7 +114,7 @@ pub async fn import_files(
     let lib = lib_for(&app)?;
     let mut conn = lib.connect()?;
     let detect = AppSettings::load(&config_dir(&app)?).detect_from_content;
-    lib.import_paths(&mut conn, &paths, school_year, detect)
+    lib.import_paths(&mut conn, &paths, school_year, detect, false)
 }
 
 #[tauri::command]

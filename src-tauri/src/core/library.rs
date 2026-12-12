@@ -591,6 +591,7 @@ impl Library {
         paths: &[String],
         school_year: Option<String>,
         detect: bool,
+        keep_duplicate: bool,
     ) -> Result<ImportReport, String> {
         let sources = collect_import_files(paths);
 
@@ -653,18 +654,20 @@ impl Library {
                 .optional()
                 .map_err(err_text)?;
             if let Some(duplicate_of) = existing {
-                let _ = std::fs::remove_file(&tmp_path);
-                tx.execute(
-                    "INSERT INTO import_skips(ts, sha256, size_bytes, original_name) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![now_iso(), sha, tmp_len as i64, original_name],
-                )
-                .map_err(err_text)?;
-                report.skipped.push(SkippedDuplicate {
-                    name: original_name,
-                    duplicate_of,
-                });
-                continue;
+                if !keep_duplicate {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    tx.execute(
+                        "INSERT INTO import_skips(ts, sha256, size_bytes, original_name) \
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![now_iso(), sha, tmp_len as i64, original_name],
+                    )
+                    .map_err(err_text)?;
+                    report.skipped.push(SkippedDuplicate {
+                        name: original_name,
+                        duplicate_of,
+                    });
+                    continue;
+                }
             }
 
             let id: i64 = tx
@@ -1305,7 +1308,7 @@ mod tests {
         let mut conn = lib.connect().unwrap();
         let paths = vec![src_dir.to_string_lossy().into_owned()];
         let report = lib
-            .import_paths(&mut conn, &paths, Some("1405-1406".to_string()), false)
+            .import_paths(&mut conn, &paths, Some("1405-1406".to_string()), false, false)
             .unwrap();
 
         // two distinct contents imported, the exact copy skipped
@@ -1363,6 +1366,7 @@ mod tests {
                 &[src_dir.join("سند.txt").to_string_lossy().into_owned()],
                 None,
                 true,
+                false,
             )
             .unwrap();
         assert_eq!(report.imported.len(), 1);

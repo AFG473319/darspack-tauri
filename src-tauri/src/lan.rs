@@ -997,6 +997,7 @@ fn handle_browser_upload(
         &[tmp_path.to_string_lossy().into_owned()],
         None,
         false,
+        false,
     );
     let _ = std::fs::remove_file(&tmp_path);
     let report = match report {
@@ -1109,6 +1110,7 @@ fn handle_sync_upload(
             &mut conn,
             &[tmp_path.to_string_lossy().into_owned()],
             None,
+            false,
             false,
         );
         let _ = std::fs::remove_file(&tmp_path);
