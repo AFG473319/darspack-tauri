@@ -84,6 +84,41 @@ body {
   overflow: hidden;
 }
 
+/* Type scale — one family, no display/body split, no all-caps labels.
+   13 / 15 / 18 / 24 / 34 with intentional weights and tight leading
+   on headings, generous leading on prose. */
+.screen-title {
+  font-size: 2rem;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+}
+.brand-name {
+  font-size: 1.45rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.modal-title {
+  font-size: 1.25rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.settings-heading {
+  font-size: 0.95rem;
+  font-weight: 700;
+}
+.empty-title {
+  font-size: 2.1rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+.field-label,
+.setting-label {
+  font-size: 0.82rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
 body,
 .sidebar,
 .topbar,
@@ -200,8 +235,8 @@ a:focus-visible {
   align-items: center;
   gap: 0.8rem;
   padding-inline: 1.2rem;
-  border-bottom: 1px solid var(--border-soft);
-  background: color-mix(in srgb, var(--surface) 55%, transparent);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
 }
 
 .topbar-path {
@@ -314,8 +349,6 @@ a:focus-visible {
 }
 
 .brand-name {
-  font-size: 1.35rem;
-  font-weight: 700;
   line-height: 1.2;
 }
 
@@ -453,8 +486,8 @@ a:focus-visible {
   align-items: center;
   justify-content: center;
   gap: 0.5rem;
-  padding: 0.6rem 1.15rem;
-  border-radius: 0.8rem;
+  padding: 0.55rem 1.1rem;
+  border-radius: 0.25rem;
   border: 1px solid transparent;
   font-size: 0.95rem;
   font-weight: 600;
@@ -469,19 +502,22 @@ a:focus-visible {
 .btn-primary {
   background: var(--accent);
   color: var(--on-accent);
-  box-shadow: 0 10px 24px -10px var(--accent);
+  border-bottom-width: 3px;
+  border-bottom-color: color-mix(in srgb, var(--accent) 70%, #000);
 }
 .btn-primary:hover:not(:disabled) {
-  filter: brightness(1.06);
+  background: color-mix(in srgb, var(--accent) 88%, #fff);
 }
 
 .btn-ghost {
-  background: var(--surface2);
+  background: transparent;
   border-color: var(--border);
+  border-bottom-width: 2px;
   color: var(--text);
 }
 .btn-ghost:hover {
   border-color: var(--accent);
+  color: var(--accent);
 }
 
 input,
@@ -490,10 +526,11 @@ textarea {
   font-family: inherit;
   font-size: 0.95rem;
   color: var(--text);
-  background: var(--surface2);
-  border: 1px solid var(--border-soft);
-  border-radius: 0.7rem;
-  padding: 0.55rem 0.8rem;
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid var(--border);
+  border-radius: 0;
+  padding: 0.45rem 0.2rem;
 }
 input::placeholder,
 textarea::placeholder {
@@ -504,7 +541,7 @@ select:focus,
 textarea:focus {
   border-color: var(--accent);
   outline: none;
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+  box-shadow: none;
 }
 
 select {
@@ -524,8 +561,6 @@ select {
 
 .screen-title {
   margin: 0 0 0.25rem;
-  font-size: 1.7rem;
-  font-weight: 700;
 }
 
 .screen-sub {
@@ -692,10 +727,11 @@ select {
   justify-content: space-between;
   gap: 0.6rem;
   min-width: 11rem;
-  padding: 0.5rem 0.95rem;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--surface);
+  padding: 0.4rem 0.7rem;
+  border-radius: 0;
+  border: 0;
+  border-bottom: 2px solid var(--border);
+  background: transparent;
   color: var(--text);
   font-size: 0.88rem;
   font-weight: 600;
@@ -713,12 +749,12 @@ select {
   max-height: 15rem;
   overflow-y: auto;
   margin: 0;
-  padding: 0.35rem;
+  padding: 0.25rem;
   list-style: none;
-  background: var(--surface3);
+  background: var(--surface2);
   border: 1px solid var(--border);
-  border-radius: 0.9rem;
-  box-shadow: var(--shadow);
+  border-radius: 0.2rem;
+  box-shadow: 0 18px 40px -24px rgba(0, 0, 0, 0.9);
   z-index: 95;
 }
 
@@ -859,12 +895,14 @@ select {
   color: inherit;
 }
 
+/* Kind = an ink stamp on the ruled page, not a coloured tile. */
 .kind-tile {
   flex: none;
   display: grid;
   place-items: center;
-  border-radius: 0.8rem;
-  border: 1px solid;
+  border-radius: 0.2rem;
+  border: 0;
+  border-bottom: 2px solid;
 }
 
 .row-text {
@@ -908,11 +946,12 @@ select {
   display: inline-flex;
   align-items: center;
   gap: 0.3rem;
-  padding: 0.22rem 0.6rem;
-  border-radius: 999px;
+  padding: 0.1rem 0.45rem;
+  border-radius: 0;
   font-size: 0.75rem;
   font-weight: 700;
-  border: 1px solid;
+  border: 0;
+  border-bottom: 2px solid;
   white-space: nowrap;
 }
 .flag-dup {
@@ -928,9 +967,10 @@ select {
 
 .kind-badge {
   display: inline-flex;
-  padding: 0.15rem 0.55rem;
-  border-radius: 999px;
-  border: 1px solid;
+  padding: 0.1rem 0.4rem;
+  border-radius: 0;
+  border: 0;
+  border-bottom: 2px solid;
   font-size: 0.78rem;
   font-weight: 600;
 }
@@ -981,11 +1021,12 @@ select {
   display: flex;
   align-items: center;
   gap: 0.7rem;
-  padding: 0.6rem 0.9rem;
-  border-radius: 1.1rem;
-  background: var(--surface3);
+  padding: 0.55rem 0.8rem;
+  border-radius: 0.2rem;
+  background: var(--surface2);
   border: 1px solid var(--border);
-  box-shadow: var(--shadow);
+  border-top: 3px solid var(--accent);
+  box-shadow: 0 16px 40px -20px rgba(0, 0, 0, 0.8);
   z-index: 40;
 }
 
@@ -1149,8 +1190,6 @@ select {
 }
 
 .field-label {
-  font-size: 0.85rem;
-  font-weight: 600;
   color: var(--muted);
 }
 
@@ -1313,8 +1352,6 @@ select {
 }
 
 .empty-title {
-  font-size: 2rem;
-  font-weight: 700;
   margin: 0.4rem 0 0.6rem;
 }
 
@@ -1353,9 +1390,10 @@ select {
   margin-top: 2.5rem;
   padding: 2.6rem 2rem;
   text-align: center;
-  border: 1px dashed var(--border);
-  border-radius: 1.3rem;
-  background: color-mix(in srgb, var(--surface) 60%, transparent);
+  border: 0;
+  border-top: 2px solid var(--border);
+  border-radius: 0;
+  background: color-mix(in srgb, var(--surface) 50%, transparent);
   color: var(--muted);
 }
 .empty-box h2 {
@@ -1435,7 +1473,6 @@ select {
   align-items: center;
   gap: 0.55rem;
   margin: 0 0 1.2rem;
-  font-size: 1.15rem;
   color: var(--accent);
 }
 
@@ -1444,10 +1481,8 @@ select {
 }
 
 .setting-label {
-  font-weight: 600;
   margin-bottom: 0.7rem;
   color: var(--muted);
-  font-size: 0.92rem;
 }
 
 .family-grid {
@@ -1530,17 +1565,17 @@ select {
 
 .segmented {
   display: inline-flex;
-  gap: 0.25rem;
-  padding: 0.3rem;
-  border-radius: 0.95rem;
-  background: var(--surface2);
-  border: 1px solid var(--border-soft);
+  gap: 0;
+  padding: 0;
+  border: 0;
+  border-bottom: 2px solid var(--border);
+  background: transparent;
 }
 
 .segmented-item {
   position: relative;
-  padding: 0.5rem 1.05rem;
-  border-radius: 0.7rem;
+  padding: 0.45rem 1rem;
+  border-radius: 0;
   border: 0;
   background: transparent;
   color: var(--muted);
@@ -1554,10 +1589,10 @@ select {
 
 .segmented-pill {
   position: absolute;
-  inset: 0;
-  border-radius: 0.7rem;
-  background: var(--surface3);
-  box-shadow: 0 4px 12px -6px rgba(0, 0, 0, 0.5);
+  inset-inline: 0;
+  bottom: -2px;
+  height: 2px;
+  background: var(--accent);
 }
 
 .segmented-label {
@@ -1685,15 +1720,17 @@ select {
   align-items: center;
   gap: 0.55rem;
   max-width: 26rem;
-  padding: 0.75rem 1.05rem;
-  border-radius: 0.95rem;
-  background: var(--surface3);
-  border: 1px solid var(--border);
+  padding: 0.6rem 0.9rem;
+  border-radius: 0.2rem;
+  background: var(--surface2);
+  border: 0;
+  border-inline-start: 3px solid var(--success);
   color: var(--text);
-  box-shadow: var(--shadow);
+  box-shadow: 0 12px 30px -20px rgba(0, 0, 0, 0.8);
   font-size: 0.9rem;
   font-weight: 600;
 }
+.toast.error { border-inline-start-color: var(--danger); }
 .toast .icon {
   color: var(--success);
   flex: none;
@@ -1765,11 +1802,12 @@ select {
   position: fixed;
   z-index: 91;
   min-width: 13.5rem;
-  padding: 0.35rem;
-  background: var(--surface3);
+  padding: 0.3rem;
+  background: var(--surface2);
   border: 1px solid var(--border);
-  border-radius: 0.95rem;
-  box-shadow: var(--shadow);
+  border-top: 3px solid var(--accent);
+  border-radius: 0.2rem;
+  box-shadow: 0 18px 40px -24px rgba(0, 0, 0, 0.9);
 }
 
 .ctx-item {
@@ -1777,9 +1815,10 @@ select {
   align-items: center;
   gap: 0.55rem;
   width: 100%;
-  padding: 0.55rem 0.7rem;
+  padding: 0.5rem 0.6rem;
   border: 0;
-  border-radius: 0.65rem;
+  border-inline-start: 3px solid transparent;
+  border-radius: 0;
   background: transparent;
   color: var(--text);
   font-size: 0.9rem;
@@ -1788,7 +1827,8 @@ select {
   cursor: pointer;
 }
 .ctx-item:hover {
-  background: var(--surface2);
+  border-inline-start-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
 }
 .ctx-item.danger {
   color: var(--danger);
@@ -1894,7 +1934,6 @@ select {
 
 .modal-title {
   margin: 0;
-  font-size: 1.25rem;
 }
 
 .modal-sub {
@@ -1931,10 +1970,12 @@ select {
   display: flex;
   flex-direction: column;
   gap: 0.6rem;
-  padding: 0.9rem;
-  border: 1px solid var(--border-soft);
-  border-radius: 1rem;
-  background: color-mix(in srgb, var(--surface2) 45%, var(--surface));
+  padding: 0.8rem 0.4rem 0.8rem 0.9rem;
+  border: 0;
+  border-inline-start: 3px solid var(--border-soft);
+  border-bottom: 1px solid var(--border-soft);
+  border-radius: 0;
+  background: transparent;
 }
 
 .review-row-head {

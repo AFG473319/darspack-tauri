@@ -114,4 +114,9 @@ tests (Rust)          inline #[cfg(test)] modules, mirroring Python test names
    an async command), keyboard shortcuts (Ctrl+F/O/E, Delete, F1, F5,
    Esc), sortable list, drag-and-drop import, and library relocation
    (copy + SHA-256 verification before switching the configured path).
-8. Visual redesign pass of the shell.
+8. **Visual redesign:** the shell reads as a student's
+   notebook rather than a dashboard — a bookmark spine for navigation,
+   a ruled file page, ink kind-stamps, a ledger strip for statistics,
+   paper sheets for dialogs, and a single Vazirmatn type scale. Motion
+   only answers actions; the four colour families remain, but every
+   gradient wash and identical rounded card is gone.
