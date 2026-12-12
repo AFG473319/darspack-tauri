@@ -33,6 +33,10 @@ installed in CI.
 | `vite` + `@vitejs/plugin-react` (dev) | Frontend dev server and production build | MIT | measured in CI |
 | `vitest` (dev) | Frontend unit tests (normalize/format ports) | MIT | measured in CI |
 | `eslint` + `@eslint/js` + `eslint-plugin-react-hooks` + `globals` (dev) | Lint gate in CI | MIT | measured in CI |
+| `typescript` (dev) | Strict typechecking for the frontend (`tsc --noEmit` gate in CI) | Apache-2.0 | measured in CI |
+| `@types/react` + `@types/react-dom` (dev) | React 19 type definitions | MIT | measured in CI |
+| `@types/node` (dev) | Node types for `vite.config.ts` | MIT | measured in CI |
+| `typescript-eslint` (dev) | TypeScript-aware linting of `.ts`/`.tsx` files | MIT | measured in CI |
 
 ## Bundled assets (files in this repo, not packages)
 

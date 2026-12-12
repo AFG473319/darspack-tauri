@@ -14,7 +14,7 @@ migration path.
 ## Layout
 
 ```
-src/                  React frontend (JavaScript)
+src/                  React frontend (TypeScript, strict)
   components/         screens and shared widgets
   lib/                Tauri command wrappers (+ browser-preview fallback),
                       text formatting, i18n strings

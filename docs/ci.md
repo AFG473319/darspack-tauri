@@ -8,7 +8,8 @@ builds the Windows and Linux bundles.
 
 - **`ci.yml`** — on every push and pull request.
   - `check` (Ubuntu): `npm install`, frontend tests (`vitest`), lint
-    (`eslint`), frontend production build, then `cargo test` in
+    (`eslint`), strict typecheck (`tsc --noEmit`), frontend production
+    build, then `cargo test` in
     `src-tauri/` (runs after the frontend build so `dist/` exists for the
     Tauri build script), then `scripts/check_release_tag.py` in
     consistency mode (no tag): `tauri.conf.json` and `Cargo.toml` versions
