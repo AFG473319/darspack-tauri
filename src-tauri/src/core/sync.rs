@@ -1,0 +1,531 @@
+//! LAN sync manifest + metadata merge (همگام‌سازی).
+//!
+//! The manifest is the unit of exchange between this desktop and the
+//! mobile app: every catalog row keyed by content hash, plus trashed
+//! hashes. The merge rule is fill-blanks-only in both directions: a
+//! blank field takes the other side's value, two different non-blank
+//! values are a conflict (each side keeps its own), and deletions
+//! never propagate. Pure catalog logic — the HTTP transport lives in
+//! `crate::lan`.
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
+
+use super::db;
+use super::library::{hash_file, Library};
+use super::normalize::match_key;
+
+/// One device's metadata record for a content hash (sync-meta body).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SyncMeta {
+    #[serde(default)]
+    pub subject: Option<String>,
+    #[serde(default)]
+    pub chapter: Option<i64>,
+    #[serde(default)]
+    pub lesson: Option<i64>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub school_year: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+fn err_text(e: impl std::fmt::Display) -> String {
+    format!("خطا در همگام‌سازی: {e}")
+}
+
+/// `{sha256: {name, size}}` — the simple catalog manifest (browser API).
+pub fn catalog_manifest(conn: &Connection) -> Result<serde_json::Value, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT sha256, original_name, size_bytes FROM files \
+             GROUP BY sha256",
+        )
+        .map_err(err_text)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(err_text)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(err_text)?;
+    let mut map = serde_json::Map::new();
+    for (sha, name, size) in rows {
+        map.insert(
+            sha,
+            serde_json::json!({ "name": name, "size": size }),
+        );
+    }
+    Ok(serde_json::Value::Object(map))
+}
+
+/// The full sync manifest for the mobile app: `{files: [...], trashed: [...]}`.
+/// Every catalog row is listed (the client dedups by hash, first wins),
+/// trashed entries carry the hash of the file waiting in the trash.
+pub fn sync_manifest(conn: &Connection, lib: &Library) -> Result<serde_json::Value, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT f.id, f.sha256, f.original_name, f.size_bytes, f.available, \
+             s.name, f.chapter, f.lesson, f.kind, f.school_year, f.note, f.imported_at \
+             FROM files f LEFT JOIN subjects s ON s.id = f.subject_id \
+             ORDER BY f.id",
+        )
+        .map_err(err_text)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+                r.get::<_, Option<i64>>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<String>>(10)?,
+                r.get::<_, String>(11)?,
+            ))
+        })
+        .map_err(err_text)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(err_text)?;
+    drop(stmt);
+
+    let mut tag_map: HashMap<i64, Vec<String>> = HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT ft.file_id, t.name FROM tags t \
+                 JOIN file_tags ft ON ft.tag_id = t.id ORDER BY t.name",
+            )
+            .map_err(err_text)?;
+        let tag_rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(err_text)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(err_text)?;
+        for (file_id, tag) in tag_rows {
+            tag_map.entry(file_id).or_default().push(tag);
+        }
+    }
+
+    let files: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(
+            |(
+                id,
+                sha,
+                name,
+                size,
+                available,
+                subject,
+                chapter,
+                lesson,
+                kind,
+                school_year,
+                note,
+                imported_at,
+            )| {
+                serde_json::json!({
+                    "id": id,
+                    "sha256": sha,
+                    "name": name,
+                    "size": size,
+                    "available": available != 0,
+                    "subject": subject,
+                    "chapter": chapter,
+                    "lesson": lesson,
+                    "kind": kind,
+                    "school_year": school_year,
+                    "note": note.unwrap_or_default(),
+                    "tags": tag_map.get(&id).cloned().unwrap_or_default(),
+                    "imported_at": imported_at,
+                })
+            },
+        )
+        .collect();
+
+    let trash_dir = lib.root().join("files").join(".trash");
+    let mut trashed = Vec::new();
+    for entry in lib.list_trash() {
+        let trash_path = trash_dir.join(&entry.trash_name);
+        let Ok(sha) = hash_file(&trash_path) else {
+            continue;
+        };
+        trashed.push(serde_json::json!({
+            "sha256": sha,
+            "name": entry.original_name,
+            "size": entry.size_bytes,
+            "deleted_at": entry.deleted_at.clone().unwrap_or_default(),
+        }));
+    }
+
+    Ok(serde_json::json!({ "files": files, "trashed": trashed }))
+}
+
+const FIELD_ORDER: [&str; 7] = [
+    "subject",
+    "chapter",
+    "lesson",
+    "kind",
+    "school_year",
+    "note",
+    "tags",
+];
+
+fn clean_chapter_lesson(value: Option<i64>) -> Option<i64> {
+    value.filter(|n| (1..=40).contains(n))
+}
+
+fn clean_tags(tags: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for tag in tags {
+        let trimmed = tag.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(match_key(trimmed)) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// Apply one device's metadata record to every local row with this hash,
+/// fill-blanks-only. Returns (changed rows, applied fields, conflict
+/// fields) — field names in the canonical order above.
+pub fn apply_meta_fill_blanks(
+    conn: &mut Connection,
+    sha: &str,
+    meta: &SyncMeta,
+) -> Result<(usize, Vec<String>, Vec<String>), String> {
+    let clean_subject = meta
+        .subject
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let clean_chapter = clean_chapter_lesson(meta.chapter);
+    let clean_lesson = clean_chapter_lesson(meta.lesson);
+    let clean_kind = meta
+        .kind
+        .as_deref()
+        .and_then(db::resolve_kind)
+        .map(str::to_string);
+    let clean_year = meta
+        .school_year
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let clean_note = meta
+        .note
+        .clone()
+        .filter(|n| !n.trim().is_empty());
+    let clean_tags = clean_tags(&meta.tags);
+
+    // Snapshot current rows + tags before mutating anything.
+    let mut stmt = conn
+        .prepare(
+            "SELECT f.id, f.subject_id, s.name, f.chapter, f.lesson, f.kind, \
+             f.school_year, f.note \
+             FROM files f LEFT JOIN subjects s ON s.id = f.subject_id \
+             WHERE f.sha256 = ?1 ORDER BY f.id",
+        )
+        .map_err(err_text)?;
+    let rows = stmt
+        .query_map(params![sha], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+            ))
+        })
+        .map_err(err_text)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(err_text)?;
+    drop(stmt);
+
+    let mut tag_map: HashMap<i64, Vec<String>> = HashMap::new();
+    for (id, ..) in &rows {
+        let mut stmt = conn
+            .prepare(
+                "SELECT t.name FROM tags t JOIN file_tags ft ON ft.tag_id = t.id \
+                 WHERE ft.file_id = ?1 ORDER BY t.name",
+            )
+            .map_err(err_text)?;
+        let tags = stmt
+            .query_map(params![id], |r| r.get::<_, String>(0))
+            .map_err(err_text)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(err_text)?;
+        tag_map.insert(*id, tags);
+    }
+
+    let tx = conn.transaction().map_err(err_text)?;
+    let mut applied: HashSet<String> = HashSet::new();
+    let mut conflicts: HashSet<String> = HashSet::new();
+    let mut changed_rows = 0usize;
+
+    for (id, subject_id, subject_name, chapter, lesson, kind, school_year, note) in &rows {
+        let current_note = note.clone().unwrap_or_default();
+        let current_tags = tag_map.get(id).cloned().unwrap_or_default();
+        let mut new_subject_id = *subject_id;
+        let mut new_chapter = *chapter;
+        let mut new_lesson = *lesson;
+        let mut new_kind = kind.clone();
+        let mut new_year = school_year.clone();
+        let mut new_note = current_note.clone();
+        let mut changed = false;
+
+        if let Some(subject) = &clean_subject {
+            match subject_name {
+                None => {
+                    new_subject_id =
+                        db::get_or_create(&tx, "subjects", subject).map_err(err_text)?;
+                    applied.insert("subject".to_string());
+                    changed = true;
+                }
+                Some(current) => {
+                    if match_key(current) != match_key(subject) {
+                        conflicts.insert("subject".to_string());
+                    }
+                }
+            }
+        }
+        if let Some(n) = clean_chapter {
+            match chapter {
+                None => {
+                    new_chapter = Some(n);
+                    applied.insert("chapter".to_string());
+                    changed = true;
+                }
+                Some(cur) if cur != &n => {
+                    conflicts.insert("chapter".to_string());
+                }
+                _ => {}
+            }
+        }
+        if let Some(n) = clean_lesson {
+            match lesson {
+                None => {
+                    new_lesson = Some(n);
+                    applied.insert("lesson".to_string());
+                    changed = true;
+                }
+                Some(cur) if cur != &n => {
+                    conflicts.insert("lesson".to_string());
+                }
+                _ => {}
+            }
+        }
+        if let Some(k) = &clean_kind {
+            match kind {
+                None => {
+                    new_kind = Some(k.clone());
+                    applied.insert("kind".to_string());
+                    changed = true;
+                }
+                Some(cur) if cur != k => {
+                    conflicts.insert("kind".to_string());
+                }
+                _ => {}
+            }
+        }
+        if let Some(y) = &clean_year {
+            match school_year {
+                None => {
+                    new_year = Some(y.clone());
+                    applied.insert("school_year".to_string());
+                    changed = true;
+                }
+                Some(cur) if cur != y => {
+                    conflicts.insert("school_year".to_string());
+                }
+                _ => {}
+            }
+        }
+        if let Some(n) = &clean_note {
+            if current_note.is_empty() {
+                new_note = n.clone();
+                applied.insert("note".to_string());
+                changed = true;
+            } else if current_note != *n {
+                conflicts.insert("note".to_string());
+            }
+        }
+        if !clean_tags.is_empty() {
+            if current_tags.is_empty() {
+                tx.execute(
+                    "DELETE FROM file_tags WHERE file_id = ?1",
+                    params![id],
+                )
+                .map_err(err_text)?;
+                for tag in &clean_tags {
+                    if let Some(tag_id) =
+                        db::get_or_create(&tx, "tags", tag).map_err(err_text)?
+                    {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO file_tags(file_id, tag_id) VALUES (?1, ?2)",
+                            params![id, tag_id],
+                        )
+                        .map_err(err_text)?;
+                    }
+                }
+                applied.insert("tags".to_string());
+                changed = true;
+            } else {
+                let current_keys: HashSet<String> =
+                    current_tags.iter().map(|t| match_key(t)).collect();
+                let incoming_keys: HashSet<String> =
+                    clean_tags.iter().map(|t| match_key(t)).collect();
+                if current_keys != incoming_keys {
+                    conflicts.insert("tags".to_string());
+                }
+            }
+        }
+
+        if changed {
+            tx.execute(
+                "UPDATE files SET subject_id = ?1, chapter = ?2, lesson = ?3, \
+                 kind = ?4, school_year = ?5, note = ?6 WHERE id = ?7",
+                params![
+                    new_subject_id,
+                    new_chapter,
+                    new_lesson,
+                    new_kind,
+                    new_year,
+                    new_note,
+                    id
+                ],
+            )
+            .map_err(err_text)?;
+            changed_rows += 1;
+        }
+    }
+
+    if changed_rows > 0 {
+        db::log(
+            &tx,
+            "sync_meta",
+            &format!("{}…", &sha[..sha.len().min(12)]),
+        )
+        .map_err(err_text)?;
+    }
+    tx.commit().map_err(err_text)?;
+
+    let ordered = |set: &HashSet<String>| -> Vec<String> {
+        FIELD_ORDER
+            .iter()
+            .filter(|f| set.contains(**f))
+            .map(|f| f.to_string())
+            .collect()
+    };
+    Ok((changed_rows, ordered(&applied), ordered(&conflicts)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::library::Library;
+    use std::path::PathBuf;
+
+    fn setup(label: &str) -> (PathBuf, Library, rusqlite::Connection) {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-synctest-{label}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = Library::new(base.join("library"));
+        let mut conn = lib.connect().unwrap();
+        lib.seed_sample(&mut conn).unwrap();
+        (base, lib, conn)
+    }
+
+    #[test]
+    fn sync_manifest_lists_files_and_trash() {
+        let (base, lib, conn) = setup("manifest");
+        let manifest = sync_manifest(&conn, &lib).unwrap();
+        let files = manifest["files"].as_array().unwrap();
+        assert_eq!(files.len(), 9);
+        assert!(files.iter().all(|f| f["sha256"].as_str().unwrap().len() == 64));
+        assert!(manifest["trashed"].as_array().unwrap().is_empty());
+
+        let basic = catalog_manifest(&conn).unwrap();
+        // 9 rows, one exact-duplicate pair → 8 distinct hashes
+        assert_eq!(basic.as_object().unwrap().len(), 8);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn meta_fill_blanks_only_never_overwrites() {
+        let (base, _lib, mut conn) = setup("merge");
+        // The unclassified sample file:
+        let (sha, id): (String, i64) = conn
+            .query_row(
+                "SELECT sha256, id FROM files WHERE subject_id IS NULL",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+
+        let meta = SyncMeta {
+            subject: Some("مطالعات اجتماعی".to_string()),
+            chapter: Some(2),
+            kind: Some("جزوه".to_string()),
+            school_year: Some("1405-1406".to_string()),
+            note: Some("از گوشی".to_string()),
+            tags: vec!["مهم".to_string()],
+            ..Default::default()
+        };
+        let (rows, applied, conflicts) = apply_meta_fill_blanks(&mut conn, &sha, &meta).unwrap();
+        assert_eq!(rows, 1);
+        assert!(applied.contains(&"subject".to_string()));
+        assert!(applied.contains(&"tags".to_string()));
+        assert!(conflicts.is_empty());
+
+        // A second, different record must conflict, never overwrite.
+        let meta2 = SyncMeta {
+            subject: Some("هنر".to_string()),
+            chapter: Some(7),
+            kind: Some("کاربرگ".to_string()),
+            ..Default::default()
+        };
+        let (rows2, applied2, conflicts2) =
+            apply_meta_fill_blanks(&mut conn, &sha, &meta2).unwrap();
+        assert_eq!(rows2, 0);
+        assert!(applied2.is_empty());
+        assert!(conflicts2.contains(&"subject".to_string()));
+        assert!(conflicts2.contains(&"chapter".to_string()));
+
+        let subject: String = conn
+            .query_row(
+                "SELECT s.name FROM files f JOIN subjects s ON s.id = f.subject_id \
+                 WHERE f.id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(subject, "مطالعات اجتماعی");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

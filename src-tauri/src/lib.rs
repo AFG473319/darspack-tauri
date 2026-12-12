@@ -1,9 +1,11 @@
 pub mod commands;
 pub mod core;
+pub mod lan;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(lan::LanShared::default())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
@@ -24,6 +26,9 @@ pub fn run() {
             commands::restore_backup,
             commands::get_library_path,
             commands::set_library_path,
+            commands::lan_start,
+            commands::lan_stop,
+            commands::lan_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running DarsPack");

@@ -14,6 +14,7 @@ use tauri::Manager;
 use crate::core::library::{FileRow, ImportReport, Library, LibrarySummary, TrashEntry, UpdateMeta};
 use crate::core::package::{self, ExportInfo, VerifyReport};
 use crate::core::settings::AppSettings;
+use crate::lan::{self, LanInfo, LanShared};
 
 fn config_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     app.path().app_config_dir().map_err(|e| e.to_string())
@@ -222,6 +223,26 @@ pub async fn restore_backup(
 pub fn get_library_path(app: tauri::AppHandle) -> Result<String, String> {
     let lib = lib_for(&app)?;
     Ok(lib.root().to_string_lossy().into_owned())
+}
+
+/// Start LAN sharing on the configured library (fresh PIN, 30-minute TTL).
+#[tauri::command]
+pub fn lan_start(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, LanShared>,
+) -> Result<LanInfo, String> {
+    let lib = lib_for(&app)?;
+    lan::start(&state, lib.root().to_path_buf())
+}
+
+#[tauri::command]
+pub fn lan_stop(state: tauri::State<'_, LanShared>) -> LanInfo {
+    lan::stop(&state)
+}
+
+#[tauri::command]
+pub fn lan_status(state: tauri::State<'_, LanShared>) -> LanInfo {
+    lan::status(&state)
 }
 
 /// Set (or clear, with null) the configured library folder override.
