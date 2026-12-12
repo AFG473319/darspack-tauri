@@ -24,6 +24,8 @@ installed in CI.
 | `tiny_http` 0.12 | The opt-in LAN HTTP server (phone browser client + mobile sync endpoints, milestone 4) | MIT / Apache-2.0 | measured in CI |
 | `qrcode` 0.14 | QR code in the LAN share window (phone address, no PIN inside) | MIT / Apache-2.0 | measured in CI |
 | `flate2` 1.x | Inflating PDF content streams for the zero-dependency text scanner (content detection, milestone 5) | MIT / Apache-2.0 | measured in CI |
+| `reqwest` 0.12 | Optional online feedback POST, only from an async command with an 8-second timeout (polish milestone) | MIT / Apache-2.0 | measured in CI |
+| `tokio` 1.x (`macros`, `rt`) | Runtime for the async feedback command (Tauri's own async runtime) | MIT | measured in CI |
 
 ## npm packages (`package.json`, installed in CI only)
 

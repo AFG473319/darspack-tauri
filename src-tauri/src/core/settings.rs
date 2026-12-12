@@ -56,8 +56,10 @@ pub struct AppSettings {
     pub library_path: Option<String>,
     /// Opt-in content detection at import.
     pub detect_from_content: bool,
-    /// Optional online feedback endpoint URL.
+    /// Optional online feedback endpoint URL (empty = local-only).
     pub feedback_endpoint: Option<String>,
+    /// Optional web form used as the «open in browser» fallback.
+    pub feedback_form_url: Option<String>,
 }
 
 impl AppSettings {

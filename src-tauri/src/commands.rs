@@ -229,6 +229,53 @@ pub fn get_library_path(app: tauri::AppHandle) -> Result<String, String> {
 }
 
 /// Start LAN sharing on the configured library (fresh PIN, 30-minute TTL).
+#[tauri::command]
+pub fn get_stats(app: tauri::AppHandle) -> Result<crate::core::stats::Stats, String> {
+    let lib = lib_for(&app)?;
+    let conn = lib.connect()?;
+    crate::core::stats::library_stats(&conn)
+}
+
+#[tauri::command]
+pub fn get_history(app: tauri::AppHandle, limit: Option<i64>) -> Result<Vec<crate::core::stats::ActivityEntry>, String> {
+    let lib = lib_for(&app)?;
+    let conn = lib.connect()?;
+    crate::core::stats::activity_history(&conn, limit.unwrap_or(200).clamp(1, 2000))
+}
+
+#[tauri::command]
+pub async fn submit_feedback(
+    app: tauri::AppHandle,
+    payload: crate::core::feedback::FeedbackPayload,
+) -> Result<crate::core::feedback::FeedbackResult, String> {
+    let lib = lib_for(&app)?;
+    let conn = lib.connect()?;
+    let settings = AppSettings::load(&config_dir(&app)?);
+    crate::core::feedback::submit_feedback(
+        &lib,
+        &conn,
+        &payload,
+        settings.feedback_endpoint,
+        settings.feedback_form_url,
+    )
+    .await
+}
+
+#[tauri::command]
+pub fn get_feedback_draft(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    Ok(crate::core::feedback::load_draft(lib_for(&app)?.root()))
+}
+
+#[tauri::command]
+pub fn save_feedback_draft(app: tauri::AppHandle, draft: serde_json::Value) -> Result<(), String> {
+    crate::core::feedback::save_draft(lib_for(&app)?.root(), &draft)
+}
+
+#[tauri::command]
+pub fn clear_feedback_draft(app: tauri::AppHandle) {
+    crate::core::feedback::clear_draft(lib_for(&app).map(|l| l.root().to_path_buf()).unwrap_or_default());
+}
+
 /// The opt-in content-detection setting (off by default).
 #[tauri::command]
 pub fn get_detect_from_content(app: tauri::AppHandle) -> bool {

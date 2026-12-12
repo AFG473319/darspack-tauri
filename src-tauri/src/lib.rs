@@ -31,6 +31,12 @@ pub fn run() {
             commands::lan_status,
             commands::get_detect_from_content,
             commands::set_detect_from_content,
+            commands::get_stats,
+            commands::get_history,
+            commands::submit_feedback,
+            commands::get_feedback_draft,
+            commands::save_feedback_draft,
+            commands::clear_feedback_draft,
         ])
         .run(tauri::generate_context!())
         .expect("error while running DarsPack");

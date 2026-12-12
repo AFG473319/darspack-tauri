@@ -7,6 +7,7 @@
 pub mod db;
 pub mod dedup;
 pub mod detect;
+pub mod feedback;
 pub mod library;
 pub mod normalize;
 pub mod pdftext;
@@ -14,5 +15,6 @@ pub mod package;
 pub mod schoolyear;
 pub mod search;
 pub mod settings;
+pub mod stats;
 pub mod suggest;
 pub mod sync;
