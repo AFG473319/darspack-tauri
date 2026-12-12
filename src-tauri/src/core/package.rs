@@ -639,10 +639,25 @@ pub fn import_package(
     conn: &mut Connection,
     files_dir: &Path,
     zip_path: &Path,
+    detect: bool,
 ) -> Result<ImportReport, String> {
     let entries = read_manifest_entries(zip_path)?;
     let file = std::fs::File::open(zip_path).map_err(err_text)?;
     let mut archive = zip::ZipArchive::new(file).map_err(err_text)?;
+
+    let active = {
+        let mut stmt = conn
+            .prepare("SELECT name FROM subjects ORDER BY name")
+            .map_err(err_text)?;
+        let names = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(err_text)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(err_text)?;
+        drop(stmt);
+        crate::core::suggest::active_subjects(&names)
+    };
+    let learned = crate::core::suggest::load_learned_hints(conn).map_err(err_text)?;
 
     let tx = conn.transaction().map_err(err_text)?;
     let mut report = ImportReport::default();
@@ -735,11 +750,55 @@ pub fn import_package(
             continue;
         }
 
-        let kind = entry
+        let entry_kind = entry
             .kind
             .as_deref()
             .and_then(db::resolve_kind)
             .map(str::to_string);
+        // Merge order (like the Python app): manifest values win, then
+        // confident content detection, then the filename heuristic.
+        let stem = super::suggest::stem_of(&original_name);
+        let base = super::suggest::suggest_from_filename(stem, &active, &learned);
+        let det = if detect {
+            let sample = super::detect::sample_text(&files_dir.join(&stored_name));
+            super::detect::detect(&sample, stem, &active)
+        } else {
+            super::detect::Detection::default()
+        };
+        let det_chapter = det.chapter.filter(|_| {
+            det.field_confidence.get("chapter").copied().unwrap_or(0.0) >= 0.75
+        });
+        let det_lesson = det.lesson.filter(|_| {
+            det.field_confidence.get("lesson").copied().unwrap_or(0.0) >= 0.75
+        });
+        let det_kind = det.kind.clone().filter(|_| {
+            det.field_confidence.get("kind").copied().unwrap_or(0.0) >= 0.65
+        });
+        let final_chapter = entry.chapter.or(det_chapter).or(base.chapter);
+        let final_lesson = entry.lesson.or(det_lesson).or(base.lesson);
+        let final_kind = entry_kind
+            .clone()
+            .or(det_kind)
+            .or_else(|| base.kind.clone());
+        let (suggestion_subject, suggestion_confidence, suggestion_source) =
+            if entry.subject.is_some() {
+                (entry.subject.clone(), None, None)
+            } else if let Some(ds) = &det.subject {
+                let source = if det.source == "content" || det.source == "filename" {
+                    Some(det.source.clone())
+                } else {
+                    None
+                };
+                let conf = source.as_ref().map(|_| {
+                    super::detect::confidence_band(
+                        det.field_confidence.get("subject").copied().unwrap_or(0.0),
+                    )
+                    .to_string()
+                });
+                (Some(ds.clone()), conf, source)
+            } else {
+                (base.subject.clone(), None, None)
+            };
         let inserted = tx.execute(
             "INSERT INTO files(id, stored_name, original_name, name_norm, size_bytes, \
              sha256, imported_at, subject_id, chapter, lesson, school_year, kind, \
@@ -753,10 +812,10 @@ pub fn import_package(
                 written,
                 sha,
                 now_iso(),
-                entry.chapter,
-                entry.lesson,
+                final_chapter,
+                final_lesson,
                 entry.school_year,
-                kind,
+                final_kind,
             ],
         );
         if inserted.is_err() {
@@ -767,11 +826,13 @@ pub fn import_package(
 
         report.imported.push(ImportSuggestion {
             file_id: id,
-            subject: entry.subject.clone(),
-            chapter: entry.chapter,
-            lesson: entry.lesson,
-            kind: kind.clone(),
+            subject: suggestion_subject,
+            chapter: final_chapter,
+            lesson: final_lesson,
+            kind: final_kind,
             tags: entry.tags.clone(),
+            subject_confidence: suggestion_confidence,
+            source: suggestion_source,
         });
     }
 
@@ -1032,7 +1093,7 @@ mod tests {
 
         let lib2 = Library::new(base.join("library2"));
         let mut conn2 = lib2.connect().unwrap();
-        let report = import_package(&mut conn2, &lib2.root().join("files"), &zip_path).unwrap();
+        let report = import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false).unwrap();
         // The sample library holds one exact-duplicate pair, so the
         // second copy is dedup-skipped at import (like the Python app).
         assert_eq!(report.imported.len(), ids.len() - 1);
@@ -1050,7 +1111,7 @@ mod tests {
         assert!(!math.tags.is_empty());
 
         // importing again skips everything as duplicates
-        let again = import_package(&mut conn2, &lib2.root().join("files"), &zip_path).unwrap();
+        let again = import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false).unwrap();
         assert_eq!(again.imported.len(), 0);
         assert_eq!(again.skipped.len(), ids.len());
         let _ = std::fs::remove_dir_all(&base);

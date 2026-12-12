@@ -29,6 +29,8 @@ pub fn run() {
             commands::lan_start,
             commands::lan_stop,
             commands::lan_status,
+            commands::get_detect_from_content,
+            commands::set_detect_from_content,
         ])
         .run(tauri::generate_context!())
         .expect("error while running DarsPack");

@@ -113,7 +113,8 @@ pub async fn import_files(
 ) -> Result<ImportReport, String> {
     let lib = lib_for(&app)?;
     let mut conn = lib.connect()?;
-    lib.import_paths(&mut conn, &paths, school_year)
+    let detect = AppSettings::load(&config_dir(&app)?).detect_from_content;
+    lib.import_paths(&mut conn, &paths, school_year, detect)
 }
 
 #[tauri::command]
@@ -188,10 +189,12 @@ pub async fn import_package(
 ) -> Result<ImportReport, String> {
     let lib = lib_for(&app)?;
     let mut conn = lib.connect()?;
+    let detect = AppSettings::load(&config_dir(&app)?).detect_from_content;
     package::import_package(
         &mut conn,
         &lib.root().join("files"),
         std::path::Path::new(&zip_path),
+        detect,
     )
 }
 
@@ -226,6 +229,24 @@ pub fn get_library_path(app: tauri::AppHandle) -> Result<String, String> {
 }
 
 /// Start LAN sharing on the configured library (fresh PIN, 30-minute TTL).
+/// The opt-in content-detection setting (off by default).
+#[tauri::command]
+pub fn get_detect_from_content(app: tauri::AppHandle) -> bool {
+    match config_dir(&app) {
+        Ok(dir) => AppSettings::load(&dir).detect_from_content,
+        Err(_) => false,
+    }
+}
+
+#[tauri::command]
+pub fn set_detect_from_content(app: tauri::AppHandle, value: bool) -> Result<bool, String> {
+    let dir = config_dir(&app)?;
+    let mut settings = AppSettings::load(&dir);
+    settings.detect_from_content = value;
+    settings.save(&dir)?;
+    Ok(value)
+}
+
 #[tauri::command]
 pub fn lan_start(
     app: tauri::AppHandle,

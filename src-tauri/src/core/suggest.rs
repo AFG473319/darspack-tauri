@@ -41,7 +41,7 @@ pub const DEFAULT_SUBJECTS: [&str; 17] = [
 
 /// Short forms students actually type. An alias only counts when its
 /// canonical name is in the active subject list.
-const SUBJECT_ALIASES: [(&str, &str); 6] = [
+pub(crate) const SUBJECT_ALIASES: [(&str, &str); 6] = [
     ("ریاضیات", "ریاضی"),
     ("علوم", "علوم تجربی"),
     ("اجتماعی", "مطالعات اجتماعی"),
@@ -52,7 +52,7 @@ const SUBJECT_ALIASES: [(&str, &str); 6] = [
 
 /// Keyword → file kind. Keys are matched after normalization; insertion
 /// order matters — the first matching hint wins.
-const KIND_HINTS: [(&str, &str); 18] = [
+pub(crate) const KIND_HINTS: [(&str, &str); 18] = [
     ("نمونه سوال", "نمونه\u{200C}سوال"),
     ("نمونه سوالات", "نمونه\u{200C}سوال"),
     ("امتحان", "نمونه\u{200C}سوال"),
@@ -74,7 +74,7 @@ const KIND_HINTS: [(&str, &str); 18] = [
 ];
 
 /// Cardinals + ordinals («فصل سه», «فصل سوم» next to «فصل ۳»).
-const NUMBER_WORDS: [(&str, i64); 23] = [
+pub(crate) const NUMBER_WORDS: [(&str, i64); 23] = [
     ("یک", 1),
     ("دو", 2),
     ("سه", 3),
@@ -158,6 +158,34 @@ pub fn has_phrase(haystack: &str, phrase: &str) -> bool {
     false
 }
 
+/// Byte offsets of every whole-phrase occurrence (see `has_phrase`).
+pub(crate) fn find_phrase_positions(haystack: &str, phrase: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if haystack.is_empty() || phrase.is_empty() {
+        return out;
+    }
+    let mut from = 0;
+    while let Some(rel) = haystack[from..].find(phrase) {
+        let idx = from + rel;
+        let before_ok = haystack[..idx].chars().last().map_or(true, |c| !is_word_char(c));
+        let after_idx = idx + phrase.len();
+        let after_ok = haystack[after_idx..]
+            .chars()
+            .next()
+            .map_or(true, |c| !is_word_char(c));
+        if before_ok && after_ok {
+            out.push((idx, after_idx));
+        }
+        from = idx + phrase.len();
+    }
+    out
+}
+
+/// How many whole-phrase occurrences a match-keyed text holds.
+pub(crate) fn count_phrase(haystack: &str, phrase: &str) -> usize {
+    find_phrase_positions(haystack, phrase).len()
+}
+
 /// All whole-word «فصل N» / «درس N» digit hits (1–2 digits; a number
 /// that runs to 3+ digits, or a label glued to a letter, is no hit).
 fn scan_digit_numbers(key: &str, label: &str) -> Vec<i64> {
@@ -183,7 +211,7 @@ fn scan_digit_numbers(key: &str, label: &str) -> Vec<i64> {
 
 /// «فصل ۳» / «فصل سه» / «فصل سوم» in match-keyed text → 1..=MAX_CHAPTER.
 /// A digit hit decides alone (out-of-range digit → None, no word fallback).
-fn parse_number(key: &str, label: &str) -> Option<i64> {
+pub(crate) fn parse_number(key: &str, label: &str) -> Option<i64> {
     if key.is_empty() {
         return None;
     }

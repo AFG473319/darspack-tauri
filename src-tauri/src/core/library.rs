@@ -471,6 +471,10 @@ pub struct ImportSuggestion {
     pub lesson: Option<i64>,
     pub kind: Option<String>,
     pub tags: Vec<String>,
+    /// Confidence band of a content-detected subject: high/medium/low.
+    pub subject_confidence: Option<String>,
+    /// Where the subject suggestion came from: content / filename.
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -586,6 +590,7 @@ impl Library {
         conn: &mut Connection,
         paths: &[String],
         school_year: Option<String>,
+        detect: bool,
     ) -> Result<ImportReport, String> {
         let sources = collect_import_files(paths);
 
@@ -600,6 +605,9 @@ impl Library {
         drop(stmt);
         let active = super::suggest::active_subjects(&subject_names);
         let learned = super::suggest::load_learned_hints(conn).map_err(err_text)?;
+        // Stamp the school year like the Python importer (caller may
+        // override; LAN uploads pass None and get today's label here).
+        let stamp_year = school_year.unwrap_or_else(super::schoolyear::current_school_year);
 
         let files_dir = self.root.join("files");
         let tx = conn.transaction().map_err(err_text)?;
@@ -673,8 +681,47 @@ impl Library {
                 continue;
             }
 
-            let suggestion =
-                super::suggest::suggest_from_filename(super::suggest::stem_of(&original_name), &active, &learned);
+            let stem = super::suggest::stem_of(&original_name);
+            let base_suggestion =
+                super::suggest::suggest_from_filename(stem, &active, &learned);
+            let mut stored_chapter = base_suggestion.chapter;
+            let mut stored_lesson = base_suggestion.lesson;
+            let mut stored_kind = base_suggestion.kind.clone();
+            let mut suggestion_subject = base_suggestion.subject.clone();
+            let mut suggestion_confidence: Option<String> = None;
+            let mut suggestion_source: Option<String> = None;
+            if detect {
+                // Content evidence (opt-in): confident text chapter/
+                // lesson/kind are stored over the filename hints; the
+                // subject only ever travels as a review suggestion.
+                let sample = super::detect::sample_text(src);
+                let det = super::detect::detect(&sample, stem, &active);
+                if let Some(dc) = det.chapter {
+                    if det.field_confidence.get("chapter").copied().unwrap_or(0.0) >= 0.75 {
+                        stored_chapter = Some(dc);
+                    }
+                }
+                if let Some(dl) = det.lesson {
+                    if det.field_confidence.get("lesson").copied().unwrap_or(0.0) >= 0.75 {
+                        stored_lesson = Some(dl);
+                    }
+                }
+                if let Some(dk) = &det.kind {
+                    if det.field_confidence.get("kind").copied().unwrap_or(0.0) >= 0.65 {
+                        stored_kind = Some(dk.clone());
+                    }
+                }
+                if let Some(ds) = &det.subject {
+                    suggestion_subject = Some(ds.clone());
+                    if det.source == "content" || det.source == "filename" {
+                        suggestion_source = Some(det.source.clone());
+                        let band = super::detect::confidence_band(
+                            det.field_confidence.get("subject").copied().unwrap_or(0.0),
+                        );
+                        suggestion_confidence = Some(band.to_string());
+                    }
+                }
+            }
             let inserted = tx.execute(
                 "INSERT INTO files(id, stored_name, original_name, name_norm, size_bytes, \
                  sha256, imported_at, subject_id, chapter, lesson, school_year, kind, \
@@ -688,10 +735,10 @@ impl Library {
                     tmp_len as i64,
                     sha,
                     now_iso(),
-                    suggestion.chapter,
-                    suggestion.lesson,
-                    school_year,
-                    suggestion.kind,
+                    stored_chapter,
+                    stored_lesson,
+                    stamp_year,
+                    stored_kind,
                 ],
             );
             if inserted.is_err() {
@@ -702,11 +749,13 @@ impl Library {
 
             report.imported.push(ImportSuggestion {
                 file_id: id,
-                subject: suggestion.subject,
-                chapter: suggestion.chapter,
-                lesson: suggestion.lesson,
-                kind: suggestion.kind,
+                subject: suggestion_subject,
+                chapter: stored_chapter,
+                lesson: stored_lesson,
+                kind: stored_kind,
                 tags: Vec::new(),
+                subject_confidence: suggestion_confidence,
+                source: suggestion_source,
             });
         }
 
@@ -1256,7 +1305,7 @@ mod tests {
         let mut conn = lib.connect().unwrap();
         let paths = vec![src_dir.to_string_lossy().into_owned()];
         let report = lib
-            .import_paths(&mut conn, &paths, Some("1405-1406".to_string()))
+            .import_paths(&mut conn, &paths, Some("1405-1406".to_string()), false)
             .unwrap();
 
         // two distinct contents imported, the exact copy skipped
@@ -1288,6 +1337,56 @@ mod tests {
         assert_eq!(science.subject.as_deref(), Some("علوم تجربی"));
         assert_eq!(science.chapter, Some(3));
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_with_detection_uses_text_evidence() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-detectimport-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("incoming");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(
+            src_dir.join("سند.txt"),
+            "علوم تجربی فصل ۳؛ مقدمه‌ای درباره‌ی علوم تجربی و زندگی گیاهان. علوم تجربی فصل ۳ را با آزمایش یاد می‌گیریم.",
+        )
+        .unwrap();
+
+        let lib = Library::new(base.join("library"));
+        let mut conn = lib.connect().unwrap();
+        let report = lib
+            .import_paths(
+                &mut conn,
+                &[src_dir.join("سند.txt").to_string_lossy().into_owned()],
+                None,
+                true,
+            )
+            .unwrap();
+        assert_eq!(report.imported.len(), 1);
+        let sug = &report.imported[0];
+        assert_eq!(sug.subject.as_deref(), Some("علوم تجربی"));
+        assert_eq!(sug.source.as_deref(), Some("content"));
+        assert_eq!(sug.subject_confidence.as_deref(), Some("high"));
+        assert_eq!(sug.chapter, Some(3));
+
+        // Stored: chapter from content, subject still NULL (review-only),
+        // and the school year stamped by the Rust Jalali conversion.
+        let (chapter, subject_id, school_year): (Option<i64>, Option<i64>, Option<String>) =
+            conn.query_row(
+                "SELECT chapter, subject_id, school_year FROM files WHERE id = ?1",
+                rusqlite::params![sug.file_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(chapter, Some(3));
+        assert_eq!(subject_id, None);
+        assert_eq!(
+            school_year.as_deref(),
+            Some(crate::core::schoolyear::current_school_year().as_str())
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
