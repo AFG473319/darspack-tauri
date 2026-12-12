@@ -21,6 +21,8 @@ installed in CI.
 | `sha2` | SHA-256 content hashing — the dedup key, same as the Python app | MIT / Apache-2.0 | measured in CI |
 | `tauri-plugin-dialog` 2.x | Native open-file/open-folder pickers for import (milestone 2) | MIT / Apache-2.0 | measured in CI |
 | `zip` 2.x | درس‌پک package export/verify/import and full-library backup ZIPs (milestone 3); format-compatible with the Python app's `zipfile` archives | MIT | measured in CI |
+| `tiny_http` 0.12 | The opt-in LAN HTTP server (phone browser client + mobile sync endpoints, milestone 4) | MIT / Apache-2.0 | measured in CI |
+| `qrcode` 0.14 | QR code in the LAN share window (phone address, no PIN inside) | MIT / Apache-2.0 | measured in CI |
 
 ## npm packages (`package.json`, installed in CI only)
 
@@ -53,6 +55,4 @@ Copied from the DarsPack repository.
 
 | Package | Why | Licence |
 |---|---|---|
-| `tiny_http` crate | LAN phone server | MIT / Apache-2.0 |
-| `qrcode` crate | QR code in the LAN share window | MIT / Apache-2.0 |
 | `flate2` crate | PDF text extraction for content detection | MIT / Apache-2.0 |
