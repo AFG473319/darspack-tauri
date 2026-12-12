@@ -1,5 +1,37 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<div align="center">
 
-# DarsPack Tauri
+# درس‌پک | DarsPack (Tauri)
 
-Created in [T3 Code](https://t3.codes).
+**All your school files in one place where you can find them. Offline, Persian-first, no account needed.**
+
+همه‌ی فایل‌های درسی (جزوه، نمونه‌سوال، کاربرگ) در یک جای مرتب و قابل جستو‌جو — آفلاین، فارسی و بدون حساب کاربری.
+
+</div>
+
+DarsPack is a desktop app for Windows and Linux, made for Iranian middle-school students. It organises class notes (جزوه), sample exams (نمونه‌سوال) and worksheets (کاربرگ) by subject, chapter and kind in a library the app itself manages. This repository is the Tauri rewrite (Rust core + React frontend); it reads the exact same library format as the original Python app, so existing libraries open unchanged.
+
+> **Status:** first milestone — the animated UI shell over a real catalog core (open/create/migrate, file listing and metadata editing, sample library). Import, packages and phone sync land in the following milestones; see [`docs/limitations.md`](docs/limitations.md) for the honest list.
+
+## Highlights
+
+- **Organised by you:** after every import a review step confirms each file's subject, chapter and kind — suggestions are pre-filled, never applied silently.
+- **Persian-aware search:** «فصل ۳» finds the same files as «فصل 3», Arabic ي / ك match Persian ی / ک, and half-spaces (ZWNJ) are handled correctly.
+- **Flagged, never deleted:** exact duplicates and same-name different-content pairs are marked for you to decide. Deletions wait in an in-app trash.
+- **Offline-first:** no account, no telemetry, no network by default.
+
+## Development
+
+CI is the source of truth for checks — every push and pull request is verified automatically. CI installs the Rust and Node toolchains and runs the frontend tests and lint, `cargo test`, the version-consistency check, and full Windows and Linux builds whose installers are uploaded as workflow artifacts.
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [`docs/architecture.md`](docs/architecture.md) | Module map and how the Tauri app fits together |
+| [`docs/dependencies.md`](docs/dependencies.md) | Every dependency: what, why, licence, size |
+| [`docs/limitations.md`](docs/limitations.md) | Known limitations and what's not built yet |
+| [`docs/ci.md`](docs/ci.md) | CI jobs and the tag-based release process |
+
+## License
+
+DarsPack is released under the [GNU General Public License v3.0 or later](LICENSE) — matching the original app. Bundled assets keep their own licences: the Vazirmatn font (SIL Open Font License 1.1, see `src/assets/fonts/OFL.txt`) and the Lucide icons (ISC, see `src/assets/icons/LICENSE`).

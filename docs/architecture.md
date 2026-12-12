@@ -1,0 +1,77 @@
+# DarsPack Tauri — Architecture
+
+A Tauri rewrite of the DarsPack desktop app (Windows + Linux): a Rust core
+with a Vite + React frontend in a system webview. Offline-first,
+Persian-first, no account, no telemetry.
+
+**Compatibility is the contract.** This app opens the Python app's
+libraries unchanged, and vice versa. The format specification lives in
+the Python repo (`DarsPack/docs/architecture.md` §3–6 and its test suite);
+this document records only what is specific to the Tauri implementation.
+Any deviation is deliberate and recorded here together with its
+migration path.
+
+## Layout
+
+```
+src/                  React frontend (JavaScript)
+  components/         screens and shared widgets
+  lib/                Tauri command wrappers (+ browser-preview fallback),
+                      text formatting, i18n strings
+  assets/fonts/       Vazirmatn (bundled, OFL)
+  assets/icons/       Lucide SVGs (bundled, ISC)
+src-tauri/
+  src/lib.rs          app entry: commands registration, plugins
+  src/commands.rs     Tauri command handlers (thin: parse, call core, return)
+  src/core/
+    normalize.rs      Persian match-key normalization (port of Python)
+    schoolyear.rs     Jalali school-year label + leap-year cycle
+    db.rs             SQLite schema (exact port), migrations, helpers
+    dedup.rs          duplicate/conflict flagging (R1–R3)
+    library.rs        paths, open/create, file queries, sample seeding
+  icons/              bundle icons (from the DarsPack repo)
+docs/                 this file, dependencies.md, limitations.md, ci.md
+scripts/              check_release_tag.py
+tests (frontend)      vitest specs for the JS ports (normalize, format)
+tests (Rust)          inline #[cfg(test)] modules, mirroring Python test names
+```
+
+## How it fits together
+
+- **Commands are stateless per call.** Each command opens the catalog at
+  the default library path, ensures the schema (create-if-missing +
+  ordered migrations via `PRAGMA user_version`, currently v2), runs its
+  query, and closes. A library is tens of thousands of rows at most;
+  correctness and simplicity beat connection pooling here.
+- **The catalog is the same SQLite database.** Same tables
+  (`subjects`, `teachers`, `files`, `tags`, `file_tags`, `activity_log`,
+  `hint_rules`, `hint_votes`, `import_skips`), same `files/000NNN.<ext>`
+  storage, same `.trash/` + `.trash_meta/` sidecars, same default
+  library location (`~/Documents/DarsPackLibrary`; Linux XDG rules ported
+  from the Python app). Subjects are **not** preset-seeded — the Python
+  app dropped that; subjects appear once used.
+- **Flag, never touch.** `dedup.rs` computes per-file issue flags
+  (exact-duplicate groups R1, same-name conflicts R2, same-content
+  different-name R3) for display. Nothing is deleted or overwritten
+  automatically, in the core or the UI.
+- **Frontend state is the library snapshot.** `open_library` +
+  `list_files` return the whole catalog (snippets: subjects with counts,
+  files with tags and flags). Filtering/search happen in the frontend
+  with the same normalization rules (`src/lib/normalize.js`, a port of
+  the mobile/Python match-key rules) so the UI stays instant; the Rust
+  port exists so stored `name_norm` keys match either implementation.
+- **Browser preview fallback.** When the app runs outside Tauri (plain
+  `vite dev`), `src/lib/api.js` serves the same shapes from an in-memory
+  sample dataset and says so in a visible banner. It exists for
+  development and screenshots; the shipped app always talks to Rust.
+
+## Milestones
+
+1. **Shell + skeleton:** full animated UI, real catalog
+   open/create/migrate, file listing/editing metadata, sample library
+   seeding, trash listing, CI installers for Windows + Linux.
+2. Import (file/folder pickers, copy-in + hash + classification review),
+   trash restore/empty, statistics.
+3. درس‌پک packages (export/verify/import), backup/restore.
+4. LAN server + phone sync (protocol §6 of the Python spec), content
+   detection, MCP server — in the Python order of value.

@@ -1,0 +1,14 @@
+# Frontend & Rust build output
+node_modules/
+dist/
+src-tauri/target/
+
+# Local environment files
+.env
+.env.*
+!.env.example
+
+# Logs & OS noise
+*.log
+Thumbs.db
+desktop.ini
