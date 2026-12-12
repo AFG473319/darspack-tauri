@@ -55,10 +55,12 @@ builds the Windows and Linux bundles.
 
 ## Notes for future maintainers
 
-- `cargo test` needs an (empty) `src-tauri/binaries/darspack-mcp-<host-triple>`
-  file present, because tauri-build validates `bundle.externalBin` at
-  build-script time. CI stubs it in the check job; the build jobs stage
-  the real sidecar binary before `tauri build`.
+- The MCP sidecar (`darspack-mcp`) is a second binary target in the
+  same Cargo package: the bundler includes it beside the main app
+  automatically (`default-run` names the main binary). Build jobs
+  pre-build it with `cargo build --release --bin darspack-mcp`; the
+  check job stubs its `binaries/` path so tauri-build's resource
+  validation passes during `cargo test`.
 - No lockfiles are committed yet, so CI uses `npm install`. Committing
   `package-lock.json` + `Cargo.lock` and switching to frozen installs is a
   planned hardening step.
