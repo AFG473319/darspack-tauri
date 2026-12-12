@@ -6,18 +6,25 @@
 // switches crossfade through ordinary CSS transitions.
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
-import Sidebar from './components/Sidebar.jsx';
-import LibraryScreen from './components/LibraryScreen.jsx';
-import EmptyState from './components/EmptyState.jsx';
-import TrashScreen from './components/TrashScreen.jsx';
-import SettingsScreen from './components/SettingsScreen.jsx';
-import Icon from './components/Icon.jsx';
-import { ThemeContext } from './lib/theme-context.js';
-import { KIND_COLORS, tokensFor } from './theme.js';
-import { stringsFor } from './i18n.js';
-import * as api from './lib/api.js';
+import Sidebar from './components/Sidebar';
+import LibraryScreen from './components/LibraryScreen';
+import EmptyState from './components/EmptyState';
+import TrashScreen from './components/TrashScreen';
+import SettingsScreen from './components/SettingsScreen';
+import Icon from './components/Icon';
+import { ThemeContext, type ThemeContextValue } from './lib/theme-context';
+import { KIND_COLORS, tokensFor, type FamilyId, type PaletteMode } from './theme';
+import { stringsFor, type Lang, type Strings } from './i18n';
+import * as api from './lib/api';
+import type {
+  LibraryFile,
+  LibrarySummary,
+  ModeSetting,
+  UpdateFileMetaPayload,
+  ViewId,
+} from './lib/types';
 
-function loadPref(key, fallback) {
+function loadPref(key: string, fallback: string): string {
   try {
     const v = localStorage.getItem(key);
     return v == null ? fallback : v;
@@ -26,7 +33,7 @@ function loadPref(key, fallback) {
   }
 }
 
-function savePref(key, value) {
+function savePref(key: string, value: string | number): void {
   try {
     localStorage.setItem(key, String(value));
   } catch {
@@ -34,7 +41,7 @@ function savePref(key, value) {
   }
 }
 
-function kebab(name) {
+function kebab(name: string): string {
   return name.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
 }
 
@@ -48,40 +55,47 @@ function SkeletonList() {
   );
 }
 
+type Toast = { id: number; message: string; kind: 'ok' | 'error' };
+
 export default function App() {
-  const [lang, setLang] = useState(() => loadPref('dp-lang', 'fa'));
-  const [family, setFamily] = useState(() => loadPref('dp-family', 'classic'));
-  const [mode, setMode] = useState(() => loadPref('dp-mode', 'dark'));
-  const [fontSize, setFontSize] = useState(() => {
+  const [lang, setLang] = useState<Lang>(() => loadPref('dp-lang', 'fa') as Lang);
+  const [family, setFamily] = useState<FamilyId>(
+    () => loadPref('dp-family', 'classic') as FamilyId,
+  );
+  const [mode, setMode] = useState<ModeSetting>(
+    () => loadPref('dp-mode', 'dark') as ModeSetting,
+  );
+  const [fontSize, setFontSize] = useState<number>(() => {
     const n = Number(loadPref('dp-font-size', '15'));
     return Number.isFinite(n) ? n : 15;
   });
-  const [systemDark, setSystemDark] = useState(
-    () => window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? true,
+  const [systemDark, setSystemDark] = useState<boolean>(
+    () => window.matchMedia('(prefers-color-scheme: dark)').matches,
   );
 
-  const [view, setView] = useState('library');
+  const [view, setView] = useState<ViewId>('library');
   const [query, setQuery] = useState('');
-  const [files, setFiles] = useState([]);
-  const [summary, setSummary] = useState(null);
+  const [files, setFiles] = useState<LibraryFile[]>([]);
+  const [summary, setSummary] = useState<LibrarySummary | null>(null);
   const [version, setVersion] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [seeding, setSeeding] = useState(false);
-  const [detailId, setDetailId] = useState(null);
-  const [trashEntries, setTrashEntries] = useState(null);
-  const [toasts, setToasts] = useState([]);
+  const [detailId, setDetailId] = useState<number | null>(null);
+  const [trashEntries, setTrashEntries] = useState<import('./lib/types').TrashEntry[] | null>(null);
+  const [toasts, setToasts] = useState<Toast[]>([]);
 
-  const t = useMemo(() => stringsFor(lang), [lang]);
+  const t: Strings = useMemo(() => stringsFor(lang), [lang]);
   const fa = lang === 'fa';
-  const effectiveMode = mode === 'system' ? (systemDark ? 'dark' : 'light') : mode;
+  const effectiveMode: PaletteMode =
+    mode === 'system' ? (systemDark ? 'dark' : 'light') : mode;
   const tokens = useMemo(
     () => tokensFor(family, effectiveMode),
     [family, effectiveMode],
   );
   const kindColors = KIND_COLORS[effectiveMode] ?? KIND_COLORS.dark;
 
-  const pushToast = useCallback((message, kind = 'ok') => {
+  const pushToast = useCallback((message: string, kind: 'ok' | 'error' = 'ok'): void => {
     const id = Date.now() + Math.random();
     setToasts((prev) => [...prev, { id, message, kind }]);
     setTimeout(() => {
@@ -89,7 +103,7 @@ export default function App() {
     }, 3600);
   }, []);
 
-  const boot = useCallback(async () => {
+  const boot = useCallback(async (): Promise<void> => {
     setLoading(true);
     setError('');
     try {
@@ -99,14 +113,14 @@ export default function App() {
       const list = await api.listFiles();
       setFiles(list);
     } catch (e) {
-      setError(e?.message ?? String(e));
+      setError(e instanceof Error ? e.message : String(e));
     } finally {
       setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    boot();
+    void boot();
   }, [boot]);
 
   // Persist preferences.
@@ -135,12 +149,11 @@ export default function App() {
 
   // Track the system light/dark preference while mode === 'system'.
   useEffect(() => {
-    const mq = window.matchMedia?.('(prefers-color-scheme: dark)');
-    if (!mq) return undefined;
-    const onChange = (e) => setSystemDark(e.matches);
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (e: MediaQueryListEvent): void => setSystemDark(e.matches);
     setSystemDark(mq.matches);
-    mq.addEventListener?.('change', onChange);
-    return () => mq.removeEventListener?.('change', onChange);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
   }, []);
 
   // Trash loads every time its screen is visited.
@@ -162,29 +175,31 @@ export default function App() {
   }, [view]);
 
   useEffect(() => {
-    const onKey = (e) => {
+    const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') setDetailId(null);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  const handleSeed = async () => {
+  const handleSeed = async (): Promise<void> => {
     setSeeding(true);
     try {
       await api.seedSampleLibrary();
       const [sum, list] = await Promise.all([api.openLibrary(), api.listFiles()]);
       setSummary(sum);
       setFiles(list);
-      pushToast(t.saved);
+      pushToast(t.seedDone);
     } catch (e) {
-      pushToast(e?.message ?? String(e), 'error');
+      pushToast(e instanceof Error ? e.message : String(e), 'error');
     } finally {
       setSeeding(false);
     }
   };
 
-  const handleSaveMeta = async (payload) => {
+  const handleSaveMeta = async (
+    payload: UpdateFileMetaPayload,
+  ): Promise<LibraryFile> => {
     const updated = await api.updateFileMeta(payload);
     setFiles((prev) =>
       prev.map((f) => (f.id === updated.id ? { ...f, ...updated } : f)),
@@ -197,11 +212,12 @@ export default function App() {
     return updated;
   };
 
-  const detailFile = detailId != null ? files.find((f) => f.id === detailId) ?? null : null;
+  const detailFile: LibraryFile | null =
+    detailId != null ? files.find((f) => f.id === detailId) ?? null : null;
   const isLibraryView = view === 'library' || view === 'unclassified';
-  const libraryEmpty = !loading && summary && summary.total === 0;
+  const libraryEmpty = !loading && summary != null && summary.total === 0;
 
-  const themeValue = useMemo(
+  const themeValue: ThemeContextValue = useMemo(
     () => ({ tokens, mode: effectiveMode, kindColors }),
     [tokens, effectiveMode, kindColors],
   );
@@ -214,7 +230,7 @@ export default function App() {
             t={t}
             fa={fa}
             view={view}
-            onNavigate={(v) => {
+            onNavigate={(v: ViewId) => {
               setView(v);
               setDetailId(null);
             }}
@@ -237,7 +253,7 @@ export default function App() {
               <button
                 type="button"
                 className="icon-btn"
-                onClick={boot}
+                onClick={() => void boot()}
                 aria-label="reload"
                 title={t.retry}
               >
@@ -274,7 +290,7 @@ export default function App() {
                         <p className="mono" dir="auto">
                           {error}
                         </p>
-                        <button type="button" className="btn btn-primary" onClick={boot}>
+                        <button type="button" className="btn btn-primary" onClick={() => void boot()}>
                           <Icon name="refresh-cw" size={16} />
                           {t.retry}
                         </button>
@@ -283,7 +299,7 @@ export default function App() {
                   ) : loading ? (
                     <SkeletonList />
                   ) : isLibraryView && libraryEmpty ? (
-                    <EmptyState t={t} onSeed={handleSeed} seeding={seeding} />
+                    <EmptyState t={t} onSeed={() => void handleSeed()} seeding={seeding} />
                   ) : view === 'trash' ? (
                     <TrashScreen t={t} fa={fa} entries={trashEntries} />
                   ) : view === 'settings' ? (
@@ -309,10 +325,10 @@ export default function App() {
                       files={files}
                       summary={summary}
                       detailFile={detailFile}
-                      onOpenFile={(file) => setDetailId(file.id)}
+                      onOpenFile={(file: LibraryFile) => setDetailId(file.id)}
                       onCloseDetail={() => setDetailId(null)}
                       onSaveMeta={handleSaveMeta}
-                      onJumpToFile={(id) => setDetailId(id)}
+                      onJumpToFile={(id: number) => setDetailId(id)}
                       onNavigate={setView}
                       query={query}
                       setQuery={setQuery}
