@@ -17,6 +17,7 @@ import type {
   LibraryFile,
   LibrarySummary,
   UpdateFileMetaPayload,
+  SortKey,
   ViewId,
 } from '../lib/types';
 
@@ -93,6 +94,9 @@ export default function LibraryScreen({
   onNavigate,
   query,
   setQuery,
+  sortKey,
+  setSortKey,
+  onDropFiles,
 }: {
   t: Strings;
   fa: boolean;
@@ -115,6 +119,9 @@ export default function LibraryScreen({
   onNavigate: (v: ViewId) => void;
   query: string;
   setQuery: (q: string) => void;
+  sortKey: SortKey;
+  setSortKey: (s: SortKey) => void;
+  onDropFiles: (files: File[]) => Promise<void>;
 }) {
   const { kindColors } = useTheme();
   const [kindFilter, setKindFilter] = useState<string>('all');
@@ -122,10 +129,11 @@ export default function LibraryScreen({
   const [checked, setChecked] = useState<Set<number>>(() => new Set());
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [menu, setMenu] = useState<MenuState | null>(null);
+  const [dragOver, setDragOver] = useState(false);
 
   useEffect(() => {
     setVisibleCount(PAGE_SIZE);
-  }, [query, kindFilter, subjectFilter, view]);
+  }, [query, kindFilter, subjectFilter, view, sortKey]);
 
   const filtered = useMemo<LibraryFile[]>(() => {
     let rows: LibraryFile[] =
@@ -154,8 +162,24 @@ export default function LibraryScreen({
         return tokens.every((tok) => haystack.includes(tok));
       });
     }
-    return rows;
-  }, [files, view, kindFilter, subjectFilter, query, t]);
+    const sorted = [...rows];
+    switch (sortKey) {
+      case 'name':
+        sorted.sort((a, b) => a.originalName.localeCompare(b.originalName, fa ? 'fa' : 'en'));
+        break;
+      case 'size':
+        sorted.sort((a, b) => b.sizeBytes - a.sizeBytes);
+        break;
+      case 'subject':
+        sorted.sort((a, b) =>
+          (a.subjectName ?? '').localeCompare(b.subjectName ?? '', fa ? 'fa' : 'en')
+          || a.originalName.localeCompare(b.originalName, fa ? 'fa' : 'en'));
+        break;
+      default:
+        break; // recent: already newest-first from the core
+    }
+    return sorted;
+  }, [files, view, kindFilter, subjectFilter, query, t, sortKey, fa]);
 
   const visible = filtered.slice(0, visibleCount);
 
@@ -223,7 +247,38 @@ export default function LibraryScreen({
   const title = view === 'unclassified' ? t.navUnclassified : t.allFiles;
 
   return (
-    <div className="library-wrap">
+    <div
+      className={`library-wrap ${dragOver ? 'is-dragover' : ''}`}
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragOver(true);
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragOver(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragOver(false);
+        const dropped = Array.from(e.dataTransfer.files);
+        if (dropped.length) void onDropFiles(dropped);
+      }}
+    >
+      {dragOver && (
+        <motion.div
+          className="drop-overlay"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+        >
+          <motion.div
+            animate={{ y: [0, -8, 0] }}
+            transition={{ duration: 1.2, repeat: Infinity, ease: 'easeInOut' }}
+          >
+            <Icon name="upload" size={40} />
+            <p>{t.dropToImport}</p>
+          </motion.div>
+        </motion.div>
+      )}
       <div className="library-head">
         <div>
           <h1 className="screen-title">{title}</h1>
@@ -306,6 +361,17 @@ export default function LibraryScreen({
             ))}
           </div>
 
+          <SubjectSelect
+            options={[
+              { value: 'recent', label: t.sortRecent },
+              { value: 'name', label: t.sortName },
+              { value: 'size', label: t.sortSize },
+              { value: 'subject', label: t.sortSubject },
+            ]}
+            value={sortKey}
+            onChange={(v: string) => setSortKey(v as SortKey)}
+            ariaLabel={t.sortLabel}
+          />
           <SubjectSelect
             options={subjectOptions}
             value={subjectFilter}

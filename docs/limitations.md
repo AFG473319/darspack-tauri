@@ -25,6 +25,13 @@ Honest list, updated whenever a real flaw is found.
 - **MCP server is wired** (`darspack-mcp` sidecar binary, stdio JSON-RPC;
   see `docs/mcp.md`). It opens the configured library like the GUI;
   run `--selftest` after install to verify the paths.
+- **Feedback posts only when an endpoint is configured** (empty by
+  default = local-only). The draft/entries live in the library folder;
+  the optional POST runs on an async command with an 8-second timeout.
+- **Library relocation** copies and verifies catalogued files, then
+  points settings at the new folder. It never deletes the old folder.
+- **Drag-and-drop import** uses the dropped paths in the installed app;
+  in the browser preview it can only report an import attempt.
 - **No library relocation UI.** The catalog always opens at this app's
   own default path (`DarsPackTauriLibrary` next to the Python app's
   folder — deliberately separate so the two apps never interfere by

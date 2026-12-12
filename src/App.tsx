@@ -16,6 +16,10 @@ import BulkEditModal, { type BulkFields } from './components/BulkEditModal';
 import PackageModal from './components/PackageModal';
 import VerifyModal from './components/VerifyModal';
 import ShareModal from './components/ShareModal';
+import StatsScreen from './components/StatsScreen';
+import HistoryScreen from './components/HistoryScreen';
+import HelpModal from './components/HelpModal';
+import FeedbackModal from './components/FeedbackModal';
 import Icon from './components/Icon';
 import { ThemeContext, type ThemeContextValue } from './lib/theme-context';
 import { KIND_COLORS, tokensFor, type FamilyId, type PaletteMode } from './theme';
@@ -24,10 +28,13 @@ import * as api from './lib/api';
 import { currentSchoolYear, formatCount } from './lib/format';
 import type {
   ImportReport,
+  ActivityEntry,
   LibraryFile,
+  LibraryStats,
   LibrarySummary,
   ModeSetting,
   SkippedDuplicate,
+  SortKey,
   TrashEntry,
   UpdateFileMetaPayload,
   VerifyReport,
@@ -108,6 +115,11 @@ export default function App() {
   const [verifyReport, setVerifyReport] = useState<VerifyReport | null>(null);
   const [shareOpen, setShareOpen] = useState(false);
   const [detect, setDetect] = useState(false);
+  const [sortKey, setSortKey] = useState<SortKey>('recent');
+  const [stats, setStats] = useState<LibraryStats | null>(null);
+  const [history, setHistory] = useState<ActivityEntry[] | null>(null);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
 
   const t: Strings = useMemo(() => stringsFor(lang), [lang]);
@@ -233,11 +245,37 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') setDetailId(null);
+      if (e.key === 'Escape') {
+        setDetailId(null);
+        setBulkIds(null);
+        setPackageOpen(false);
+        setHelpOpen(false);
+        setFeedbackOpen(false);
+        return;
+      }
+      if (e.key === 'F1') { e.preventDefault(); setHelpOpen(true); return; }
+      if (e.key === 'F5') { e.preventDefault(); void boot(); return; }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        setView('library');
+        window.setTimeout(() => {
+          document.querySelector<HTMLInputElement>('.search-box input')?.focus();
+        }, 50);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') {
+        e.preventDefault();
+        void handleImport('files');
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'e' && detailFile) {
+        e.preventDefault();
+        setBulkIds([detailFile.id]);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  });
 
   const handleSeed = async (): Promise<void> => {
     setSeeding(true);
@@ -435,6 +473,40 @@ export default function App() {
   const detailFile: LibraryFile | null =
     detailId != null ? files.find((f) => f.id === detailId) ?? null : null;
   const isLibraryView = view === 'library' || view === 'unclassified';
+
+  const loadExtras = useCallback(async (): Promise<void> => {
+    try {
+      const [s, h] = await Promise.all([api.getStats(), api.getHistory()]);
+      setStats(s);
+      setHistory(h);
+    } catch {
+      // stats are informational; never block the library on them
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadExtras();
+  }, [loadExtras, view]);
+
+  const handleDropFiles = async (files: File[]): Promise<void> => {
+    try {
+      let report: import('./lib/types').ImportReport | null = null;
+      if (api.IS_TAURI) {
+        const paths = files
+          .map((f) => (f as File & { path?: string }).path)
+          .filter((p): p is string => !!p);
+        if (paths.length) report = await api.importPaths(paths);
+      }
+      if (!report) {
+        // Browser preview: import the dropped bytes in memory.
+        report = { imported: [], skipped: [], failed: files.map((f) => f.name) };
+      }
+      const opened = await openReviewForReport(report);
+      if (!opened) pushToast(t.noResults, 'error');
+    } catch (e) {
+      pushToast(errMsg(e), 'error');
+    }
+  };
   const libraryEmpty = !loading && summary != null && summary.total === 0;
 
   const themeValue: ThemeContextValue = useMemo(
@@ -461,6 +533,8 @@ export default function App() {
             onToggleMode={() =>
               setMode(effectiveMode === 'dark' ? 'light' : 'dark')
             }
+            onOpenHelp={() => setHelpOpen(true)}
+            onOpenFeedback={() => setFeedbackOpen(true)}
           />
 
           <div className="main-col">
@@ -554,6 +628,10 @@ export default function App() {
                       seeding={seeding}
                       onAddFiles={() => void handleImport('files')}
                     />
+                  ) : view === 'stats' ? (
+                    <StatsScreen t={t} fa={fa} stats={stats} />
+                  ) : view === 'history' ? (
+                    <HistoryScreen t={t} fa={fa} entries={history} />
                   ) : view === 'trash' ? (
                     <TrashScreen
                       t={t}
@@ -580,6 +658,16 @@ export default function App() {
                       onRestoreBackup={() => void handleRestoreBackup()}
                       detect={detect}
                       onDetectChange={(b: boolean) => void handleDetectChange(b)}
+                      onRelocate={async (dest: string) => {
+                        try {
+                          const path = await api.relocateLibrary(dest);
+                          await boot();
+                          await loadExtras();
+                          pushToast(path ? t.relocationDone : t.relocationSame);
+                        } catch (e) {
+                          pushToast(errMsg(e), 'error');
+                        }
+                      }}
                     />
                   ) : (
                     <LibraryScreen
@@ -604,6 +692,9 @@ export default function App() {
                       onNavigate={setView}
                       query={query}
                       setQuery={setQuery}
+                      sortKey={sortKey}
+                      setSortKey={setSortKey}
+                      onDropFiles={handleDropFiles}
                     />
                   )}
                 </motion.div>
@@ -664,6 +755,21 @@ export default function App() {
           <AnimatePresence>
             {shareOpen && (
               <ShareModal t={t} fa={fa} onClose={() => setShareOpen(false)} />
+            )}
+          </AnimatePresence>
+
+          <AnimatePresence>
+            {helpOpen && <HelpModal t={t} onClose={() => setHelpOpen(false)} />}
+          </AnimatePresence>
+
+          <AnimatePresence>
+            {feedbackOpen && (
+              <FeedbackModal
+                t={t}
+                version={version}
+                onClose={() => setFeedbackOpen(false)}
+                onDone={(msg: string) => pushToast(msg)}
+              />
             )}
           </AnimatePresence>
 

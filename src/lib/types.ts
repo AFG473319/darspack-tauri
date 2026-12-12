@@ -7,7 +7,42 @@
 
 export type FileKind = 'جزوه' | 'نمونه‌سوال' | 'کاربرگ' | 'تکلیف' | 'سایر';
 
-export type ViewId = 'library' | 'unclassified' | 'trash' | 'settings';
+export type ViewId = 'library' | 'unclassified' | 'trash' | 'settings' | 'stats' | 'history';
+
+export type LibraryStats = {
+  fileCount: number;
+  totalBytes: number;
+  dedupBytesSaved: number;
+  unclassifiedCount: number;
+  perSubject: [string, number][];
+  perKind: [string, number][];
+};
+
+export type ActivityEntry = {
+  id: number;
+  ts: string;
+  action: string;
+  detail: string;
+};
+
+export type FeedbackPayload = {
+  app: string;
+  version: string;
+  rating: number | null;
+  category: string;
+  message: string;
+  contact: string;
+  sentAt: string;
+};
+
+export type FeedbackResult = {
+  savedLocally: boolean;
+  posted: boolean;
+  queued: boolean;
+  message: string;
+};
+
+export type SortKey = 'recent' | 'name' | 'size' | 'subject';
 
 export type ModeSetting = 'dark' | 'light' | 'system';
 

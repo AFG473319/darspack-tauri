@@ -10,11 +10,13 @@ import type { Strings } from '../i18n';
 import type { ViewId } from '../lib/types';
 import logoUrl from '../assets/logo.png';
 
-type NavMsgKey = 'navLibrary' | 'navUnclassified' | 'navTrash' | 'navSettings';
+type NavMsgKey = 'navLibrary' | 'navUnclassified' | 'navTrash' | 'statsTitle' | 'historyTitle' | 'navSettings';
 
 const NAV: { id: ViewId; icon: string; msgKey: NavMsgKey }[] = [
   { id: 'library', icon: 'list', msgKey: 'navLibrary' },
   { id: 'unclassified', icon: 'circle-help', msgKey: 'navUnclassified' },
+  { id: 'stats', icon: 'chart-column', msgKey: 'statsTitle' },
+  { id: 'history', icon: 'history', msgKey: 'historyTitle' },
   { id: 'trash', icon: 'trash-2', msgKey: 'navTrash' },
   { id: 'settings', icon: 'settings', msgKey: 'navSettings' },
 ];
@@ -44,6 +46,8 @@ export default function Sidebar({
   version,
   modeIsDark,
   onToggleMode,
+  onOpenHelp,
+  onOpenFeedback,
 }: {
   t: Strings;
   fa: boolean;
@@ -54,6 +58,8 @@ export default function Sidebar({
   version: string;
   modeIsDark: boolean;
   onToggleMode: () => void;
+  onOpenHelp: () => void;
+  onOpenFeedback: () => void;
 }) {
   return (
     <aside className="sidebar">
@@ -102,6 +108,24 @@ export default function Sidebar({
       </nav>
 
       <div className="sidebar-foot">
+        <button
+          type="button"
+          className="mode-toggle"
+          onClick={onOpenHelp}
+          aria-label={t.helpTitle}
+          title={t.helpTitle}
+        >
+          <Icon name="circle-help" size={17} />
+        </button>
+        <button
+          type="button"
+          className="mode-toggle"
+          onClick={onOpenFeedback}
+          aria-label={t.feedbackTitle}
+          title={t.feedbackTitle}
+        >
+          <Icon name="message-square" size={17} />
+        </button>
         <button
           type="button"
           className="mode-toggle"

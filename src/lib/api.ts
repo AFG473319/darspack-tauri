@@ -12,12 +12,16 @@ import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialo
 import { latinDigits, matchKey } from './normalize';
 import { SAMPLE_FILES, type SampleFile } from './sample';
 import type {
+  ActivityEntry,
   AppInfo,
   ExportInfo,
+  FeedbackPayload,
+  FeedbackResult,
   FileKind,
   ImportReport,
   LanInfo,
   LibraryFile,
+  LibraryStats,
   LibrarySummary,
   SubjectCount,
   TrashEntry,
@@ -474,6 +478,69 @@ export async function setDetectFromContent(value: boolean): Promise<boolean> {
   if (IS_TAURI) return invoke<boolean>('set_detect_from_content', { value });
   mockDetect = value;
   return value;
+}
+
+/** Import an explicit list of paths (used by drag-drop in the webview). */
+export async function importPaths(paths: string[]): Promise<ImportReport> {
+  if (!IS_TAURI) return { imported: [], skipped: [], failed: paths.map((p) => p.split(/[\\/]/).pop() ?? p) };
+  const schoolYear = new Intl.DateTimeFormat('en-u-ca-persian', {
+    year: 'numeric', month: 'numeric',
+  }).formatToParts(new Date());
+  const y = Number(schoolYear.find((p) => p.type === 'year')?.value ?? 0);
+  const m = Number(schoolYear.find((p) => p.type === 'month')?.value ?? 0);
+  const yearLabel = y && m ? `${m >= 7 ? y : y - 1}-${m >= 7 ? y + 1 : y}` : '';
+  return invoke<ImportReport>('import_files', { paths, schoolYear: yearLabel || null });
+}
+
+/** Copy+import the library to another folder and switch to it. */
+export async function relocateLibrary(dest: string): Promise<string> {
+  if (!IS_TAURI) throw new Error('جابهجایی کتابخانه فقط در نسخه نصبشده ممکن است.');
+  return invoke<string>('relocate_library', { dest });
+}
+
+export async function getStats(): Promise<LibraryStats> {
+  if (!IS_TAURI) {
+    return {
+      fileCount: mockFiles.length,
+      totalBytes: mockFiles.reduce((sum, f) => sum + f.sizeBytes, 0),
+      dedupBytesSaved: 0,
+      unclassifiedCount: mockFiles.filter((f) => f.subjectId == null).length,
+      perSubject: [],
+      perKind: [],
+    };
+  }
+  return invoke<LibraryStats>('get_stats');
+}
+
+export async function getHistory(): Promise<ActivityEntry[]> {
+  if (!IS_TAURI) return [];
+  return invoke<ActivityEntry[]>('get_history');
+}
+
+export async function submitFeedback(payload: FeedbackPayload): Promise<FeedbackResult> {
+  if (!IS_TAURI) {
+    return {
+      savedLocally: true,
+      posted: false,
+      queued: false,
+      message: '(browser preview)',
+    };
+  }
+  return invoke<FeedbackResult>('submit_feedback', { payload });
+}
+
+export async function getFeedbackDraft(): Promise<Record<string, unknown>> {
+  if (!IS_TAURI) return {};
+  const value = await invoke<unknown>('get_feedback_draft');
+  return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+}
+
+export async function saveFeedbackDraft(draft: Record<string, unknown>): Promise<void> {
+  if (IS_TAURI) await invoke('save_feedback_draft', { draft });
+}
+
+export async function clearFeedbackDraft(): Promise<void> {
+  if (IS_TAURI) await invoke('clear_feedback_draft');
 }
 
 const MOCK_LAN_OFF: LanInfo = {

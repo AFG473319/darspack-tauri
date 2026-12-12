@@ -68,6 +68,7 @@ export default function SettingsScreen({
   onRestoreBackup,
   detect,
   onDetectChange,
+  onRelocate,
 }: {
   t: Strings;
   fa: boolean;
@@ -84,6 +85,7 @@ export default function SettingsScreen({
   onRestoreBackup: () => void;
   detect: boolean;
   onDetectChange: (b: boolean) => void;
+  onRelocate: (dest: string) => Promise<void>;
 }) {
   return (
     <div className="screen-pad settings-screen">
@@ -262,6 +264,28 @@ export default function SettingsScreen({
           <Icon name="external-link" size={16} />
           github.com/AFG473319/darspack-tauri
         </a>
+        <div className="relocate-block">
+          <div className="setting-label">{t.relocationTitle}</div>
+          <p className="modal-sub">{t.relocationHint}</p>
+          <input
+            id="relocate-dest"
+            placeholder={libraryPath}
+            dir="ltr"
+            style={{ width: '100%', marginBottom: '0.6rem' }}
+          />
+          <button
+            type="button"
+            className="btn btn-ghost"
+            onClick={() => {
+              const el = document.getElementById('relocate-dest') as HTMLInputElement | null;
+              const dest = el?.value.trim() ?? '';
+              if (dest) void onRelocate(dest);
+            }}
+          >
+            <Icon name="folder-open" size={16} />
+            {t.relocationTitle}
+          </button>
+        </div>
         <button
           type="button"
           className="btn btn-ghost about-link"

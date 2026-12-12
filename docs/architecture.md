@@ -108,7 +108,10 @@ tests (Rust)          inline #[cfg(test)] modules, mirroring Python test names
    the Python server), bundled as a Tauri sidecar next to the app.
    `--selftest` prints a side-effect-free health report;
    `--print-config` prints ready-to-paste client configs.
-7. Polish: statistics/history screens, in-app help center (including
-   the setup prompt for agents), feedback form, keyboard shortcuts,
-   sortable list, drag-and-drop import, library relocation UI —
-   followed by a visual redesign pass of the shell.
+7. **Polish:** statistics + activity-history screens,
+   in-app help center (agent setup prompt and shortcuts), local-first
+   feedback (`feedback.jsonl` + pending queue, opt-in online POST from
+   an async command), keyboard shortcuts (Ctrl+F/O/E, Delete, F1, F5,
+   Esc), sortable list, drag-and-drop import, and library relocation
+   (copy + SHA-256 verification before switching the configured path).
+8. Visual redesign pass of the shell.
