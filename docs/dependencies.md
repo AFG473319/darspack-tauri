@@ -23,6 +23,7 @@ installed in CI.
 | `zip` 2.x | درس‌پک package export/verify/import and full-library backup ZIPs (milestone 3); format-compatible with the Python app's `zipfile` archives | MIT | measured in CI |
 | `tiny_http` 0.12 | The opt-in LAN HTTP server (phone browser client + mobile sync endpoints, milestone 4) | MIT / Apache-2.0 | measured in CI |
 | `qrcode` 0.14 | QR code in the LAN share window (phone address, no PIN inside) | MIT / Apache-2.0 | measured in CI |
+| `flate2` 1.x | Inflating PDF content streams for the zero-dependency text scanner (content detection, milestone 5) | MIT / Apache-2.0 | measured in CI |
 
 ## npm packages (`package.json`, installed in CI only)
 
@@ -55,4 +56,3 @@ Copied from the DarsPack repository.
 
 | Package | Why | Licence |
 |---|---|---|
-| `flate2` crate | PDF text extraction for content detection | MIT / Apache-2.0 |
