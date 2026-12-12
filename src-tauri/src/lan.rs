@@ -1272,13 +1272,13 @@ fn handle_sync_meta(mut req: Request, root: &Path) {
 
 const FAVICON_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='#e0a83c'/></svg>";
 
-const WEBMANIFEST: &str = r#"{"name":"درس‌پک","short_name":"درس‌پک","display":"standalone","start_url":"/","background_color":"#0b0f1c","theme_color":"#e5ac3b","icons":[{"src":"/favicon.ico","sizes":"64x64","type":"image/svg+xml"}]}"#;
+const WEBMANIFEST: &str = r##"{"name":"درس‌پک","short_name":"درس‌پک","display":"standalone","start_url":"/","background_color":"#0b0f1c","theme_color":"#e5ac3b","icons":[{"src":"/favicon.ico","sizes":"64x64","type":"image/svg+xml"}]}"##;
 
 /// The phone browser client: one embedded RTL page (PIN, search with
 /// subject chips, inline view/download, multi-file upload). Names are
 /// rendered with textContent — never innerHTML — so library filenames
 /// cannot inject markup into the phone page.
-const CLIENT_HTML: &str = r##"<!doctype html>
+const CLIENT_HTML: &str = r###"<!doctype html>
 <html lang="fa" dir="rtl">
 <head>
 <meta charset="utf-8">
@@ -1479,7 +1479,7 @@ if (pin()) { enter().catch(() => {}); }
 </script>
 </body>
 </html>
-"##;
+"###;
 
 #[cfg(test)]
 mod tests {
