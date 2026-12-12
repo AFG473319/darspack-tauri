@@ -85,6 +85,11 @@ export default function LibraryScreen({
   onDeleteFiles,
   onBulkEdit,
   onNotify,
+  onOpenPackageModal,
+  onVerifyPackage,
+  onImportPackage,
+  onExportBackup,
+  onExportPackage,
   onNavigate,
   query,
   setQuery,
@@ -102,6 +107,11 @@ export default function LibraryScreen({
   onDeleteFiles: (ids: number[]) => Promise<void>;
   onBulkEdit: (ids: number[]) => void;
   onNotify: (message: string) => void;
+  onOpenPackageModal: () => void;
+  onVerifyPackage: () => void;
+  onImportPackage: () => void;
+  onExportBackup: () => void;
+  onExportPackage: (ids: number[]) => Promise<void>;
   onNavigate: (v: ViewId) => void;
   query: string;
   setQuery: (q: string) => void;
@@ -303,6 +313,25 @@ export default function LibraryScreen({
             ariaLabel={t.subject}
           />
         </div>
+
+        <div className="package-actions">
+          <button type="button" className="btn btn-ghost btn-sm" onClick={onOpenPackageModal}>
+            <Icon name="package" size={15} />
+            {t.makePackage}
+          </button>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={onVerifyPackage}>
+            <Icon name="circle-check" size={15} />
+            {t.verifyPackage}
+          </button>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={onImportPackage}>
+            <Icon name="download" size={15} />
+            {t.importPackage}
+          </button>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={onExportBackup}>
+            <Icon name="archive" size={15} />
+            {t.backupLibrary}
+          </button>
+        </div>
       </div>
 
       {filtered.length === 0 ? (
@@ -375,6 +404,14 @@ export default function LibraryScreen({
             <button type="button" className="dock-btn" onClick={selectDuplicates}>
               <Icon name="copy" size={15} />
               {t.selectDuplicates}
+            </button>
+            <button
+              type="button"
+              className="dock-btn"
+              onClick={() => void onExportPackage([...checked])}
+            >
+              <Icon name="package" size={15} />
+              {t.makePackage}
             </button>
             <button
               type="button"

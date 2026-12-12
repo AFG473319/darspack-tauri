@@ -114,6 +114,15 @@ const STRINGS_FA = {
   seedDone: 'کتابخانه‌ی نمونه ساخته شد',
   bulkClassify: 'دسته‌بندی گروهی',
   applyToSelected: 'اعمال روی انتخاب‌شده‌ها',
+  makePackage: 'ساخت بسته',
+  verifyPackage: 'بررسی بسته',
+  importPackage: 'وارد کردن بسته',
+  backupLibrary: 'پشتیبان‌گیری',
+  restoreBackup: 'بازیابی پشتیبان',
+  examPack: 'بسته‌ی شب امتحان',
+  verifyOk: 'بسته سالم است؛ همه‌ی فایل‌ها سر جایشان هستند.',
+  verifyProblems: 'مشکل‌های بسته',
+  restoreBackupDone: 'بازیابی پشتیبان تمام شد',
 };
 
 export type Strings = Record<keyof typeof STRINGS_FA, string>;
@@ -228,6 +237,15 @@ const STRINGS_EN: Strings = {
   seedDone: 'Sample library created',
   bulkClassify: 'Bulk classify',
   applyToSelected: 'Apply to selected',
+  makePackage: 'Make package',
+  verifyPackage: 'Verify package',
+  importPackage: 'Import package',
+  backupLibrary: 'Backup library',
+  restoreBackup: 'Restore backup',
+  examPack: 'Exam revision pack',
+  verifyOk: 'Package is intact; every file matches its manifest entry.',
+  verifyProblems: 'Package problems',
+  restoreBackupDone: 'Backup restored',
 };
 
 export const STRINGS: Record<Lang, Strings> = {

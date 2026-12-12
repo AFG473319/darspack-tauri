@@ -74,6 +74,20 @@ export type ImportSuggestion = {
   chapter: number | null;
   lesson: number | null;
   kind: FileKind | null;
+  tags: string[];
+};
+
+export type ExportInfo = {
+  path: string;
+  count: number;
+  manifestSha256: string;
+  missing: string[];
+  missingCount: number;
+};
+
+export type VerifyReport = {
+  ok: boolean;
+  problems: string[];
 };
 
 export type SkippedDuplicate = {

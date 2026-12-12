@@ -8,11 +8,12 @@
 // it never touches a real catalog.
 
 import { invoke } from '@tauri-apps/api/core';
-import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { latinDigits, matchKey } from './normalize';
 import { SAMPLE_FILES, type SampleFile } from './sample';
 import type {
   AppInfo,
+  ExportInfo,
   FileKind,
   ImportReport,
   LibraryFile,
@@ -20,6 +21,7 @@ import type {
   SubjectCount,
   TrashEntry,
   UpdateFileMetaPayload,
+  VerifyReport,
 } from './types';
 
 export const IS_TAURI: boolean =
@@ -367,4 +369,104 @@ export async function importPickedFiles(
     }
   }
   return report;
+}
+
+// --- packages & backup ---------------------------------------------------------
+
+function backupFileName(): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-u-ca-persian', {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(new Date());
+    const get = (type: string): string =>
+      parts.find((p) => p.type === type)?.value ?? '';
+    const y = get('year');
+    const m = get('month').padStart(2, '0');
+    const d = get('day').padStart(2, '0');
+    if (y && m && d) return `darspack-backup-${y}-${m}-${d}.zip`;
+  } catch {
+    // fall through to the plain name
+  }
+  return 'darspack-backup.zip';
+}
+
+const ZIP_FILTER = [{ name: 'DarsPack package', extensions: ['zip'] }];
+
+function firstPicked(picked: string | string[] | null): string | null {
+  if (!picked) return null;
+  const value = Array.isArray(picked) ? picked[0] : picked;
+  return value ?? null;
+}
+
+/** Export a درس‌پک package (empty ids = whole library). */
+export async function exportPackage(fileIds: number[]): Promise<ExportInfo | null> {
+  if (!IS_TAURI) {
+    return {
+      path: '(browser preview)',
+      count: fileIds.length || mockFiles.length,
+      manifestSha256: 'mock-manifest-sha',
+      missing: [],
+      missingCount: 0,
+    };
+  }
+  const dest = await saveDialog({
+    defaultPath: 'darspack-package.zip',
+    filters: ZIP_FILTER,
+  });
+  if (!dest) return null;
+  return invoke<ExportInfo>('export_package', { dest, fileIds });
+}
+
+/** Pick a package ZIP and verify it against its manifest. */
+export async function verifyPackagePicked(): Promise<VerifyReport | null> {
+  if (!IS_TAURI) {
+    const files = await pickBrowserFiles('files');
+    if (!files.length) return null;
+    return { ok: true, problems: [] };
+  }
+  const zipPath = firstPicked(await openDialog({ multiple: false, filters: ZIP_FILTER }));
+  if (!zipPath) return null;
+  return invoke<VerifyReport>('verify_package', { zipPath });
+}
+
+/** Pick a package ZIP and import it (classification review follows). */
+export async function importPackagePicked(): Promise<ImportReport | null> {
+  if (!IS_TAURI) {
+    const files = await pickBrowserFiles('files');
+    if (!files.length) return null;
+    return { imported: [], skipped: [], failed: [files[0].name] };
+  }
+  const zipPath = firstPicked(await openDialog({ multiple: false, filters: ZIP_FILTER }));
+  if (!zipPath) return null;
+  return invoke<ImportReport>('import_package', { zipPath });
+}
+
+/** Export a full-library backup ZIP (catalog snapshot included). */
+export async function exportBackup(): Promise<ExportInfo | null> {
+  if (!IS_TAURI) {
+    return {
+      path: '(browser preview)',
+      count: mockFiles.length,
+      manifestSha256: 'mock-manifest-sha',
+      missing: [],
+      missingCount: 0,
+    };
+  }
+  const dest = await saveDialog({ defaultPath: backupFileName(), filters: ZIP_FILTER });
+  if (!dest) return null;
+  return invoke<ExportInfo>('export_backup', { dest });
+}
+
+/** Restore a backup into an empty folder and switch the library to it. */
+export async function restoreBackup(): Promise<LibrarySummary | null> {
+  if (!IS_TAURI) {
+    throw new Error('بازیابی پشتیبان در پیش‌نمایش مرورگر ممکن نیست؛ از نسخه‌ی نصب‌شده استفاده کن.');
+  }
+  const zipPath = firstPicked(await openDialog({ multiple: false, filters: ZIP_FILTER }));
+  if (!zipPath) return null;
+  const dest = firstPicked(await openDialog({ directory: true, multiple: false }));
+  if (!dest) return null;
+  return invoke<LibrarySummary>('restore_backup', { zipPath, dest });
 }

@@ -79,6 +79,12 @@ tests (Rust)          inline #[cfg(test)] modules, mirroring Python test names
    edits), classification review dialog — the subject is only ever
    applied from that review, never at import. Trash: delete-to-trash
    with metadata sidecars, restore, empty.
-3. درس‌پک packages (export/verify/import), backup/restore.
+3. **Packages + backup:** `core/package.rs` — export
+   (whole library, selection, or exam-pack filter), verify (manifest
+   size guard, per-file size/SHA-256, extras detection), package import
+   (manifest metadata pre-fill only), full-library backup (VACUUM INTO
+   snapshot + stored-name package + restore guide) and restore into an
+   empty folder (verify-first, zip-slip guarded) which then becomes the
+   configured library via `core/settings.rs`.
 4. LAN server + phone sync (protocol §6 of the Python spec), content
    detection, MCP server — in the Python order of value.

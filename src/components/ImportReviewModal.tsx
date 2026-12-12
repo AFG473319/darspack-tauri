@@ -96,7 +96,7 @@ export default function ImportReviewModal({
   const handleSaveAll = async (): Promise<void> => {
     setSaving(true);
     try {
-      const payloads: UpdateFileMetaPayload[] = items.map(({ file }) => {
+      const payloads: UpdateFileMetaPayload[] = items.map(({ file, suggestion }) => {
         const row = rows[file.id];
         return {
           fileId: file.id,
@@ -106,7 +106,7 @@ export default function ImportReviewModal({
           kind: row.kind,
           schoolYear: file.schoolYear,
           note: file.note,
-          tags: file.tags,
+          tags: suggestion.tags.length ? suggestion.tags : file.tags,
         };
       });
       await onSaveAll(payloads);

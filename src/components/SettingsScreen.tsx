@@ -65,6 +65,7 @@ export default function SettingsScreen({
   setLang,
   version,
   libraryPath,
+  onRestoreBackup,
 }: {
   t: Strings;
   fa: boolean;
@@ -78,6 +79,7 @@ export default function SettingsScreen({
   setLang: (l: Lang) => void;
   version: string;
   libraryPath: string;
+  onRestoreBackup: () => void;
 }) {
   return (
     <div className="screen-pad settings-screen">
@@ -242,6 +244,15 @@ export default function SettingsScreen({
           <Icon name="external-link" size={16} />
           github.com/AFG473319/darspack-tauri
         </a>
+        <button
+          type="button"
+          className="btn btn-ghost about-link"
+          style={{ marginTop: '0.7rem' }}
+          onClick={onRestoreBackup}
+        >
+          <Icon name="rotate-ccw" size={16} />
+          {t.restoreBackup}
+        </button>
       </motion.section>
     </div>
   );

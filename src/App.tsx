@@ -13,19 +13,23 @@ import TrashScreen from './components/TrashScreen';
 import SettingsScreen from './components/SettingsScreen';
 import ImportReviewModal, { type ImportReviewItem } from './components/ImportReviewModal';
 import BulkEditModal, { type BulkFields } from './components/BulkEditModal';
+import PackageModal from './components/PackageModal';
+import VerifyModal from './components/VerifyModal';
 import Icon from './components/Icon';
 import { ThemeContext, type ThemeContextValue } from './lib/theme-context';
 import { KIND_COLORS, tokensFor, type FamilyId, type PaletteMode } from './theme';
 import { stringsFor, type Lang, type Strings } from './i18n';
 import * as api from './lib/api';
-import { currentSchoolYear } from './lib/format';
+import { currentSchoolYear, formatCount } from './lib/format';
 import type {
+  ImportReport,
   LibraryFile,
   LibrarySummary,
   ModeSetting,
   SkippedDuplicate,
   TrashEntry,
   UpdateFileMetaPayload,
+  VerifyReport,
   ViewId,
 } from './lib/types';
 
@@ -99,6 +103,8 @@ export default function App() {
     failed: string[];
   } | null>(null);
   const [bulkIds, setBulkIds] = useState<number[] | null>(null);
+  const [packageOpen, setPackageOpen] = useState(false);
+  const [verifyReport, setVerifyReport] = useState<VerifyReport | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
 
   const t: Strings = useMemo(() => stringsFor(lang), [lang]);
@@ -236,27 +242,27 @@ export default function App() {
     return updated;
   };
 
+  const openReviewForReport = async (report: ImportReport): Promise<boolean> => {
+    const list = await refreshData();
+    if (report.imported.length === 0 && report.skipped.length === 0 && report.failed.length === 0) {
+      return false;
+    }
+    const byId = new Map(list.map((f) => [f.id, f] as const));
+    const items = report.imported.flatMap((suggestion) => {
+      const file = byId.get(suggestion.fileId);
+      return file ? [{ file, suggestion }] : [];
+    });
+    setView('library');
+    setImportState({ items, skipped: report.skipped, failed: report.failed });
+    return true;
+  };
+
   const handleImport = async (mode: 'files' | 'folder'): Promise<void> => {
     try {
       const report = await api.importPickedFiles(mode, currentSchoolYear());
       if (!report) return;
-      const list = await refreshData();
-      if (report.imported.length > 0) {
-        const byId = new Map(list.map((f) => [f.id, f] as const));
-        const items = report.imported.flatMap((suggestion) => {
-          const file = byId.get(suggestion.fileId);
-          return file ? [{ file, suggestion }] : [];
-        });
-        setView('library');
-        setImportState({ items, skipped: report.skipped, failed: report.failed });
-      } else if (report.skipped.length > 0) {
-        pushToast(
-          `${t.skippedTitle}: ${report.skipped.map((s) => s.name).join('، ')}`,
-          'error',
-        );
-      } else if (report.failed.length > 0) {
-        pushToast(`${t.failedTitle}: ${report.failed.join('، ')}`, 'error');
-      }
+      const opened = await openReviewForReport(report);
+      if (!opened) pushToast(t.noResults, 'error');
     } catch (e) {
       pushToast(errMsg(e), 'error');
     }
@@ -265,6 +271,11 @@ export default function App() {
   const handleSaveAllImport = async (
     payloads: UpdateFileMetaPayload[],
   ): Promise<void> => {
+    if (payloads.length === 0) {
+      setImportState(null);
+      await refreshData();
+      return;
+    }
     for (const payload of payloads) {
       await api.updateFileMeta(payload);
     }
@@ -333,6 +344,62 @@ export default function App() {
       await api.emptyTrash();
       setTrashTick((n) => n + 1);
       pushToast(t.trashEmptied);
+    } catch (e) {
+      pushToast(errMsg(e), 'error');
+    }
+  };
+
+  const handleExportPackage = async (ids: number[]): Promise<void> => {
+    try {
+      const info = await api.exportPackage(ids);
+      if (info) {
+        pushToast(
+          `${t.saved} · ${formatCount(info.count, fa)} · ${info.manifestSha256.slice(0, 12)}…`,
+        );
+      }
+    } catch (e) {
+      pushToast(errMsg(e), 'error');
+    }
+  };
+
+  const handleVerifyPackage = async (): Promise<void> => {
+    try {
+      const report = await api.verifyPackagePicked();
+      if (report) setVerifyReport(report);
+    } catch (e) {
+      pushToast(errMsg(e), 'error');
+    }
+  };
+
+  const handleImportPackage = async (): Promise<void> => {
+    try {
+      const report = await api.importPackagePicked();
+      if (!report) return;
+      const opened = await openReviewForReport(report);
+      if (!opened) pushToast(t.noResults, 'error');
+    } catch (e) {
+      pushToast(errMsg(e), 'error');
+    }
+  };
+
+  const handleExportBackup = async (): Promise<void> => {
+    try {
+      const info = await api.exportBackup();
+      if (info) pushToast(`${t.saved} · ${formatCount(info.count, fa)}`);
+    } catch (e) {
+      pushToast(errMsg(e), 'error');
+    }
+  };
+
+  const handleRestoreBackup = async (): Promise<void> => {
+    try {
+      const summary = await api.restoreBackup();
+      if (summary) {
+        await refreshData();
+        setTrashTick((n) => n + 1);
+        setView('library');
+        pushToast(t.restoreBackupDone);
+      }
     } catch (e) {
       pushToast(errMsg(e), 'error');
     }
@@ -474,6 +541,7 @@ export default function App() {
                       setLang={setLang}
                       version={version}
                       libraryPath={summary?.libraryPath ?? ''}
+                      onRestoreBackup={() => void handleRestoreBackup()}
                     />
                   ) : (
                     <LibraryScreen
@@ -490,6 +558,11 @@ export default function App() {
                       onDeleteFiles={handleDeleteFiles}
                       onBulkEdit={(ids: number[]) => setBulkIds(ids)}
                       onNotify={(msg: string) => pushToast(msg)}
+                      onOpenPackageModal={() => setPackageOpen(true)}
+                      onVerifyPackage={() => void handleVerifyPackage()}
+                      onImportPackage={() => void handleImportPackage()}
+                      onExportBackup={() => void handleExportBackup()}
+                      onExportPackage={handleExportPackage}
                       onNavigate={setView}
                       query={query}
                       setQuery={setQuery}
@@ -523,6 +596,29 @@ export default function App() {
                 subjects={(summary?.subjects ?? []).map((s) => s.name)}
                 onClose={() => setBulkIds(null)}
                 onApply={handleBulkApply}
+              />
+            )}
+          </AnimatePresence>
+
+          <AnimatePresence>
+            {packageOpen && (
+              <PackageModal
+                t={t}
+                fa={fa}
+                files={files}
+                subjects={summary?.subjects ?? []}
+                onClose={() => setPackageOpen(false)}
+                onExport={handleExportPackage}
+              />
+            )}
+          </AnimatePresence>
+
+          <AnimatePresence>
+            {verifyReport && (
+              <VerifyModal
+                t={t}
+                report={verifyReport}
+                onClose={() => setVerifyReport(null)}
               />
             )}
           </AnimatePresence>
