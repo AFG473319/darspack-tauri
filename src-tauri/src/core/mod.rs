@@ -1,0 +1,11 @@
+//! Pure core logic: no UI, no network — fully unit-testable.
+//!
+//! Each module is a port of the same-named Python module in the original
+//! DarsPack (`src/darspack/core/`), because the catalog format must stay
+//! byte-compatible. Test names mirror the Python suite where they exist.
+
+pub mod db;
+pub mod dedup;
+pub mod library;
+pub mod normalize;
+pub mod schoolyear;
