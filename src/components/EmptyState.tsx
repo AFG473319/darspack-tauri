@@ -4,9 +4,18 @@
 // sheets while soft shapes float — above the one action that matters:
 // seeding the sample library so the app can be seen working at once.
 import { motion } from 'motion/react';
-import Icon from './Icon.jsx';
+import Icon from './Icon';
+import type { Strings } from '../i18n';
 
-export default function EmptyState({ t, onSeed, seeding }) {
+export default function EmptyState({
+  t,
+  onSeed,
+  seeding,
+}: {
+  t: Strings;
+  onSeed: () => void;
+  seeding: boolean;
+}) {
   return (
     <div className="empty-state">
       <div className="empty-scene" aria-hidden="true">

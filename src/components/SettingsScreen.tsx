@@ -5,10 +5,25 @@
 // here writes straight to App state (persisted in localStorage) — the UI
 // repaints instantly, which is half the delight of the screen.
 import { motion } from 'motion/react';
-import Icon from './Icon.jsx';
-import { FAMILIES, FAMILY_ORDER } from '../theme.js';
+import Icon from './Icon';
+import { FAMILIES, FAMILY_ORDER } from '../theme';
+import type { FamilyId } from '../theme';
+import type { Strings, Lang } from '../i18n';
+import type { ModeSetting } from '../lib/types';
 
-function Segmented({ options, value, onChange, layoutId, ariaLabel }) {
+function Segmented<T extends string>({
+  options,
+  value,
+  onChange,
+  layoutId,
+  ariaLabel,
+}: {
+  options: { value: T; label: string }[];
+  value: T;
+  onChange: (v: T) => void;
+  layoutId: string;
+  ariaLabel: string;
+}) {
   return (
     <div className="segmented" role="radiogroup" aria-label={ariaLabel}>
       {options.map((opt) => {
@@ -50,6 +65,19 @@ export default function SettingsScreen({
   setLang,
   version,
   libraryPath,
+}: {
+  t: Strings;
+  fa: boolean;
+  family: FamilyId;
+  setFamily: (f: FamilyId) => void;
+  mode: ModeSetting;
+  setMode: (m: ModeSetting) => void;
+  fontSize: number;
+  setFontSize: (n: number) => void;
+  lang: Lang;
+  setLang: (l: Lang) => void;
+  version: string;
+  libraryPath: string;
 }) {
   return (
     <div className="screen-pad settings-screen">
@@ -130,7 +158,7 @@ export default function SettingsScreen({
 
         <div className="setting-block">
           <div className="setting-label">{t.themeMode}</div>
-          <Segmented
+          <Segmented<ModeSetting>
             layoutId="mode-pill"
             ariaLabel={t.themeMode}
             value={mode}
@@ -163,7 +191,7 @@ export default function SettingsScreen({
 
         <div className="setting-block">
           <div className="setting-label">{t.language}</div>
-          <Segmented
+          <Segmented<Lang>
             layoutId="lang-pill"
             ariaLabel={t.language}
             value={lang}

@@ -8,20 +8,27 @@
 // never the app — decides what to do about them.
 import { useState } from 'react';
 import { motion } from 'motion/react';
-import Icon from './Icon.jsx';
-import { KindTile, KindBadge } from './ui.jsx';
-import { KINDS } from '../theme.js';
-import { latinDigits } from '../lib/normalize.js';
-import { formatSize, formatSchoolYear, formatDateJalali } from '../lib/format.js';
+import Icon from './Icon';
+import { KindTile, KindBadge } from './ui';
+import { KINDS } from '../theme';
+import { latinDigits } from '../lib/normalize';
+import { formatSize, formatSchoolYear, formatDateJalali } from '../lib/format';
+import type { Strings } from '../i18n';
+import type {
+  FileKind,
+  LibraryFile,
+  SubjectCount,
+  UpdateFileMetaPayload,
+} from '../lib/types';
 
-function parsePositiveInt(text) {
-  const digits = latinDigits(String(text ?? '')).trim();
+function parsePositiveInt(text: string): number | null {
+  const digits = latinDigits(text).trim();
   if (!digits) return null;
   const n = Number.parseInt(digits, 10);
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
-function parseTags(text) {
+function parseTags(text: string): string[] {
   return String(text ?? '')
     .split(/[,،؛\n]/)
     .map((s) => s.trim())
@@ -38,20 +45,31 @@ export default function DetailPane({
   onSave,
   onJump,
   allFiles,
+}: {
+  file: LibraryFile;
+  t: Strings;
+  fa: boolean;
+  subjects: SubjectCount[];
+  libraryPath: string;
+  onClose: () => void;
+  onSave: (payload: UpdateFileMetaPayload) => Promise<LibraryFile>;
+  onJump: (id: number) => void;
+  allFiles: LibraryFile[];
 }) {
   const [subjectName, setSubjectName] = useState(file.subjectName ?? '');
   const [chapter, setChapter] = useState(file.chapter != null ? String(file.chapter) : '');
   const [lesson, setLesson] = useState(file.lesson != null ? String(file.lesson) : '');
-  const [kind, setKind] = useState(file.kind ?? 'سایر');
+  const [kind, setKind] = useState<FileKind>(file.kind ?? 'سایر');
   const [schoolYear, setSchoolYear] = useState(file.schoolYear ?? '');
   const [note, setNote] = useState(file.note ?? '');
   const [tagsText, setTagsText] = useState((file.tags ?? []).join(fa ? '، ' : ', '));
-  const [saveState, setSaveState] = useState('idle'); // idle | saving | saved
+  const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
 
-  const issue = file.issue ?? {};
-  const nameOf = (id) => allFiles.find((f) => f.id === id)?.originalName ?? `#${id}`;
+  const issue = file.issue;
+  const nameOf = (id: number): string =>
+    allFiles.find((f) => f.id === id)?.originalName ?? `#${id}`;
 
-  const handleSave = async () => {
+  const handleSave = async (): Promise<void> => {
     setSaveState('saving');
     try {
       await onSave({
@@ -101,7 +119,7 @@ export default function DetailPane({
         </button>
       </div>
 
-      {(issue.duplicateIds ?? []).length > 0 && (
+      {issue.duplicateIds.length > 0 && (
         <div className="flag-box flag-box-dup">
           <div className="flag-box-title">
             <Icon name="copy" size={15} />
@@ -119,7 +137,7 @@ export default function DetailPane({
         </div>
       )}
 
-      {(issue.conflictIds ?? []).length > 0 && (
+      {issue.conflictIds.length > 0 && (
         <div className="flag-box flag-box-conflict">
           <div className="flag-box-title">
             <Icon name="triangle-alert" size={15} />
@@ -143,7 +161,7 @@ export default function DetailPane({
             <Icon name="circle-help" size={15} />
             {t.navUnclassified}
           </div>
-          <p>{t.clickFileHint}</p>
+          <p>{t.setSubjectHint}</p>
         </div>
       )}
 
@@ -151,7 +169,7 @@ export default function DetailPane({
         className="detail-form"
         onSubmit={(e) => {
           e.preventDefault();
-          handleSave();
+          void handleSave();
         }}
       >
         <label className="field">

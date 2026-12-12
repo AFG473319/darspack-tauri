@@ -4,13 +4,15 @@
 // sorting glide instead of jumping. Entrance is staggered by the parent
 // list (variants). The whole row is a button-like surface; the checkbox
 // is the only nested interactive element and stops propagation.
-import { motion } from 'motion/react';
-import Icon from './Icon.jsx';
-import { KindTile, FlagBadges } from './ui.jsx';
-import { persianDigits } from '../lib/normalize.js';
-import { formatSize, formatSchoolYear, formatDateJalali } from '../lib/format.js';
+import { motion, type Variants } from 'motion/react';
+import Icon from './Icon';
+import { KindTile, FlagBadges } from './ui';
+import { persianDigits } from '../lib/normalize';
+import { formatSize, formatSchoolYear, formatDateJalali } from '../lib/format';
+import type { LibraryFile } from '../lib/types';
+import type { Strings } from '../i18n';
 
-const rowVariants = {
+const rowVariants: Variants = {
   hidden: { opacity: 0, y: 14 },
   show: {
     opacity: 1,
@@ -28,8 +30,16 @@ export default function FileRow({
   active,
   onToggleCheck,
   onOpen,
+}: {
+  file: LibraryFile;
+  t: Strings;
+  fa: boolean;
+  checked: boolean;
+  active: boolean;
+  onToggleCheck: (id: number) => void;
+  onOpen: (file: LibraryFile) => void;
 }) {
-  const metaParts = [];
+  const metaParts: string[] = [];
   metaParts.push(file.subjectName ?? t.noSubject);
   if (file.chapter != null) {
     metaParts.push(`${t.chapter} ${fa ? persianDigits(file.chapter) : file.chapter}`);

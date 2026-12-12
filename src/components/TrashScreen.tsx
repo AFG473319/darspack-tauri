@@ -2,11 +2,21 @@
 // metadata sidecars before any permanent purge. Milestone 1 lists what
 // is waiting (usually nothing yet — restore arrives in milestone 2).
 import { motion } from 'motion/react';
-import Icon from './Icon.jsx';
-import { KindBadge } from './ui.jsx';
-import { formatSize, formatDateJalali } from '../lib/format.js';
+import Icon from './Icon';
+import { KindBadge } from './ui';
+import { formatSize, formatDateJalali } from '../lib/format';
+import type { Strings } from '../i18n';
+import type { TrashEntry } from '../lib/types';
 
-export default function TrashScreen({ t, fa, entries }) {
+export default function TrashScreen({
+  t,
+  fa,
+  entries,
+}: {
+  t: Strings;
+  fa: boolean;
+  entries: TrashEntry[] | null;
+}) {
   if (!entries) {
     return (
       <div className="screen-pad">

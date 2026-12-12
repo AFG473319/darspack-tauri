@@ -4,19 +4,27 @@
 // currentColor so icons always follow the theme's text/accent colour.
 // Unknown names render nothing rather than crashing a screen.
 
-const modules = import.meta.glob('../assets/icons/*.svg', {
+const modules = import.meta.glob<string>('../assets/icons/*.svg', {
   query: '?raw',
   import: 'default',
   eager: true,
 });
 
-const ICONS = {};
+const ICONS: Record<string, string> = {};
 for (const [path, svg] of Object.entries(modules)) {
-  const name = path.split('/').pop().replace(/\.svg$/, '');
-  ICONS[name] = svg;
+  const name = path.split('/').pop()?.replace(/\.svg$/, '') ?? '';
+  if (name) ICONS[name] = svg;
 }
 
-export default function Icon({ name, size = 18, className = '' }) {
+export default function Icon({
+  name,
+  size = 18,
+  className = '',
+}: {
+  name: string;
+  size?: number;
+  className?: string;
+}) {
   const svg = ICONS[name];
   if (!svg) return null;
   return (

@@ -2,14 +2,21 @@
 // selection dock, and the detail inspector.
 import { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import Icon from './Icon.jsx';
-import FileRow from './FileRow.jsx';
-import DetailPane from './DetailPane.jsx';
-import { AnimatedNumber } from './ui.jsx';
-import { useTheme } from '../lib/theme-context.js';
-import { KINDS } from '../theme.js';
-import { matchKey, persianDigits } from '../lib/normalize.js';
-import { formatCount, formatSize } from '../lib/format.js';
+import Icon from './Icon';
+import FileRow from './FileRow';
+import DetailPane from './DetailPane';
+import { AnimatedNumber } from './ui';
+import { useTheme } from '../lib/theme-context';
+import { KINDS } from '../theme';
+import { matchKey, persianDigits } from '../lib/normalize';
+import { formatCount, formatSize } from '../lib/format';
+import type { Strings } from '../i18n';
+import type {
+  LibraryFile,
+  LibrarySummary,
+  UpdateFileMetaPayload,
+  ViewId,
+} from '../lib/types';
 
 const PAGE_SIZE = 100;
 
@@ -17,7 +24,23 @@ const listVariants = {
   show: { transition: { staggerChildren: 0.035 } },
 };
 
-function StatCard({ icon, label, value, format, hint, onClick, delay }) {
+function StatCard({
+  icon,
+  label,
+  value,
+  format,
+  hint,
+  onClick,
+  delay,
+}: {
+  icon: string;
+  label: string;
+  value: number;
+  format: (n: number) => string;
+  hint?: string;
+  onClick?: () => void;
+  delay: number;
+}) {
   return (
     <motion.button
       type="button"
@@ -58,21 +81,34 @@ export default function LibraryScreen({
   onNavigate,
   query,
   setQuery,
+}: {
+  t: Strings;
+  fa: boolean;
+  view: ViewId;
+  files: LibraryFile[];
+  summary: LibrarySummary | null;
+  detailFile: LibraryFile | null;
+  onOpenFile: (file: LibraryFile) => void;
+  onCloseDetail: () => void;
+  onSaveMeta: (payload: UpdateFileMetaPayload) => Promise<LibraryFile>;
+  onJumpToFile: (id: number) => void;
+  onNavigate: (v: ViewId) => void;
+  query: string;
+  setQuery: (q: string) => void;
 }) {
   const { kindColors } = useTheme();
-  const [kindFilter, setKindFilter] = useState('all');
-  const [subjectFilter, setSubjectFilter] = useState('all');
-  const [checked, setChecked] = useState(() => new Set());
+  const [kindFilter, setKindFilter] = useState<string>('all');
+  const [subjectFilter, setSubjectFilter] = useState<string>('all');
+  const [checked, setChecked] = useState<Set<number>>(() => new Set());
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
 
   useEffect(() => {
     setVisibleCount(PAGE_SIZE);
   }, [query, kindFilter, subjectFilter, view]);
 
-  const filtered = useMemo(() => {
-    let rows = view === 'unclassified'
-      ? files.filter((f) => f.subjectId == null)
-      : files;
+  const filtered = useMemo<LibraryFile[]>(() => {
+    let rows: LibraryFile[] =
+      view === 'unclassified' ? files.filter((f) => f.subjectId == null) : files;
     if (kindFilter !== 'all') rows = rows.filter((f) => f.kind === kindFilter);
     if (subjectFilter === 'unclassified') {
       rows = rows.filter((f) => f.subjectId == null);
@@ -102,7 +138,7 @@ export default function LibraryScreen({
 
   const visible = filtered.slice(0, visibleCount);
 
-  const toggleCheck = (id) => {
+  const toggleCheck = (id: number): void => {
     setChecked((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -111,9 +147,9 @@ export default function LibraryScreen({
     });
   };
 
-  const selectDuplicates = () => {
+  const selectDuplicates = (): void => {
     const ids = files
-      .filter((f) => (f.issue?.duplicateIds ?? []).length > 0)
+      .filter((f) => f.issue.duplicateIds.length > 0)
       .map((f) => f.id);
     setChecked(new Set(ids));
   };
@@ -138,21 +174,21 @@ export default function LibraryScreen({
             icon="file-text"
             label={t.totalFiles}
             value={summary.total}
-            format={(n) => formatCount(n, fa)}
+            format={(n: number) => formatCount(n, fa)}
             delay={0}
           />
           <StatCard
             icon="book-open"
             label={t.totalSubjects}
             value={summary.subjects.length}
-            format={(n) => formatCount(n, fa)}
+            format={(n: number) => formatCount(n, fa)}
             delay={0.06}
           />
           <StatCard
             icon="circle-help"
             label={t.navUnclassified}
             value={summary.unclassified}
-            format={(n) => formatCount(n, fa)}
+            format={(n: number) => formatCount(n, fa)}
             hint={t.statsHint}
             onClick={() => onNavigate('unclassified')}
             delay={0.12}
@@ -161,7 +197,7 @@ export default function LibraryScreen({
             icon="copy"
             label={t.wastedBytes}
             value={summary.dupWastedBytes}
-            format={(n) => formatSize(n, fa)}
+            format={(n: number) => formatSize(n, fa)}
             delay={0.18}
           />
         </div>
@@ -269,7 +305,7 @@ export default function LibraryScreen({
               <button
                 type="button"
                 className="btn btn-ghost"
-                onClick={() => setVisibleCount((c) => c + PAGE_SIZE)}
+                onClick={() => setVisibleCount((c: number) => c + PAGE_SIZE)}
               >
                 {t.showMore}
               </button>
@@ -322,7 +358,6 @@ export default function LibraryScreen({
           />
         )}
       </AnimatePresence>
-
     </div>
   );
 }

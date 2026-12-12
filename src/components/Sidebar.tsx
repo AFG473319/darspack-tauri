@@ -4,17 +4,21 @@
 // when their count changes, and the brand bookmark sways gently — the
 // little alive touches from the Android app, widened for desktop.
 import { motion } from 'motion/react';
-import Icon from './Icon.jsx';
-import { persianDigits } from '../lib/normalize.js';
+import Icon from './Icon';
+import { persianDigits } from '../lib/normalize';
+import type { Strings } from '../i18n';
+import type { ViewId } from '../lib/types';
 
-const NAV = [
+type NavMsgKey = 'navLibrary' | 'navUnclassified' | 'navTrash' | 'navSettings';
+
+const NAV: { id: ViewId; icon: string; msgKey: NavMsgKey }[] = [
   { id: 'library', icon: 'list', msgKey: 'navLibrary' },
   { id: 'unclassified', icon: 'circle-help', msgKey: 'navUnclassified' },
   { id: 'trash', icon: 'trash-2', msgKey: 'navTrash' },
   { id: 'settings', icon: 'settings', msgKey: 'navSettings' },
 ];
 
-function CountBadge({ count, fa, tone }) {
+function CountBadge({ count, fa, tone }: { count: number; fa: boolean; tone: 'warn' | 'plain' }) {
   if (!count) return null;
   return (
     <motion.span
@@ -39,6 +43,16 @@ export default function Sidebar({
   version,
   modeIsDark,
   onToggleMode,
+}: {
+  t: Strings;
+  fa: boolean;
+  view: ViewId;
+  onNavigate: (v: ViewId) => void;
+  total: number;
+  unclassifiedCount: number;
+  version: string;
+  modeIsDark: boolean;
+  onToggleMode: () => void;
 }) {
   return (
     <aside className="sidebar">
