@@ -497,7 +497,7 @@ fn now_iso() -> String {
 }
 
 /// Streaming SHA-256 of a whole file (the dedup key).
-pub(crate) fn hash_file(path: &Path) -> Result<String, String> {
+pub fn hash_file(path: &Path) -> Result<String, String> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).map_err(err_text)?;
     let mut hasher = Sha256::new();

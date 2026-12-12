@@ -446,7 +446,8 @@ impl McpServer {
                 .map_err(|e| e.to_string())?;
             drop(stmt);
             let vocab = suggest::active_subjects(&names);
-            let hints = suggest::load_learned_hints(conn)?;
+            let hints =
+                suggest::load_learned_hints(conn).map_err(|e| e.to_string())?;
             (rows, vocab, hints)
         };
         let items: Vec<Value> = rows
@@ -587,7 +588,7 @@ impl McpServer {
 
         let kind_arg = args.get("kind");
         let resolved_kind: Option<String> = match kind_arg {
-            None | Some(Value::Null) | Some(Value::String(s)) if kind_arg.map_or(true, |v| v == &Value::Null) => None,
+            None | Some(Value::Null) => None,
             Some(Value::String(s)) if s.is_empty() => None,
             Some(Value::String(s)) => match db::resolve_kind(s) {
                 Some(r) => Some(r.to_string()),
@@ -971,10 +972,12 @@ impl McpServer {
             let mut stmt = conn
                 .prepare("SELECT sha256 FROM files GROUP BY sha256 HAVING COUNT(*) > 1")
                 .map_err(|e| e.to_string())?;
-            stmt.query_map([], |r| r.get::<_, String>(0))
+            let collected = stmt
+                .query_map([], |r| r.get::<_, String>(0))
                 .map_err(|e| e.to_string())?
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            collected
         };
         let mut exact = Vec::new();
         for sha in &dup_shas {
@@ -997,10 +1000,12 @@ impl McpServer {
                      HAVING COUNT(DISTINCT sha256) > 1",
                 )
                 .map_err(|e| e.to_string())?;
-            stmt.query_map([], |r| r.get::<_, String>(0))
+            let collected = stmt
+                .query_map([], |r| r.get::<_, String>(0))
                 .map_err(|e| e.to_string())?
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            collected
         };
         let mut conflicts = Vec::new();
         for name in &conflict_names {
@@ -1052,10 +1057,11 @@ impl McpServer {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
         }
+        let files_dir = self.files_dir();
         let conn = self.conn()?;
         let info = package::export_package(
             conn,
-            &self.files_dir(),
+            &files_dir,
             &file_ids,
             &out_path,
             false,
@@ -1137,12 +1143,14 @@ impl McpServer {
                      GROUP BY s.name ORDER BY COUNT(*) DESC",
                 )
                 .map_err(|e| e.to_string())?;
-            stmt.query_map([], |r| {
-                Ok(json!({"subject": r.get::<_, String>(0)?, "count": r.get::<_, i64>(1)?}))
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?
+            let collected = stmt
+                .query_map([], |r| {
+                    Ok(json!({"subject": r.get::<_, String>(0)?, "count": r.get::<_, i64>(1)?}))
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            collected
         };
         let per_kind: Vec<Value> = {
             let mut stmt = conn
@@ -1151,12 +1159,14 @@ impl McpServer {
                      GROUP BY kind ORDER BY COUNT(*) DESC",
                 )
                 .map_err(|e| e.to_string())?;
-            stmt.query_map([], |r| {
-                Ok(json!({"kind": r.get::<_, String>(0)?, "count": r.get::<_, i64>(1)?}))
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?
+            let collected = stmt
+                .query_map([], |r| {
+                    Ok(json!({"kind": r.get::<_, String>(0)?, "count": r.get::<_, i64>(1)?}))
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            collected
         };
         let (file_count, total_bytes): (i64, i64) = conn
             .query_row(
