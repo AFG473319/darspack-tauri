@@ -504,7 +504,6 @@ export default function App() {
             {importState && (
               <ImportReviewModal
                 t={t}
-                fa={fa}
                 items={importState.items}
                 skipped={importState.skipped}
                 failed={importState.failed}

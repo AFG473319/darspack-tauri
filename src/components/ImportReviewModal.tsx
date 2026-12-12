@@ -40,7 +40,6 @@ export type ImportReviewItem = { file: LibraryFile; suggestion: ImportSuggestion
 
 export default function ImportReviewModal({
   t,
-  fa,
   items,
   skipped,
   failed,
@@ -49,7 +48,6 @@ export default function ImportReviewModal({
   onSaveAll,
 }: {
   t: Strings;
-  fa: boolean;
   items: ImportReviewItem[];
   skipped: SkippedDuplicate[];
   failed: string[];
