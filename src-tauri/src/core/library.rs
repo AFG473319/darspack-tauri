@@ -101,6 +101,12 @@ impl Library {
         }
     }
 
+    /// The library selected in settings (override folder or the default).
+    pub fn configured(config_dir: &Path) -> Self {
+        let settings = super::settings::AppSettings::load(config_dir);
+        Library::new(settings.effective_library_path())
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -464,6 +470,7 @@ pub struct ImportSuggestion {
     pub chapter: Option<i64>,
     pub lesson: Option<i64>,
     pub kind: Option<String>,
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -699,6 +706,7 @@ impl Library {
                 chapter: suggestion.chapter,
                 lesson: suggestion.lesson,
                 kind: suggestion.kind,
+                tags: Vec::new(),
             });
         }
 

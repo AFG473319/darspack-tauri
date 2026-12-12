@@ -8,5 +8,7 @@ pub mod db;
 pub mod dedup;
 pub mod library;
 pub mod normalize;
+pub mod package;
 pub mod schoolyear;
+pub mod settings;
 pub mod suggest;

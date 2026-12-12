@@ -1,13 +1,27 @@
 //! Tauri command handlers — thin wrappers over the core.
 //!
-//! Each command opens the default library fresh (stateless per call,
-//! see `docs/architecture.md`), so there is no long-lived connection to
-//! manage and no hidden state between calls. Argument names arrive
-//! camelCase from JavaScript and map to these snake_case parameters.
+//! Each command resolves the configured library (settings override or
+//! the platform default folder) and opens it fresh — stateless per
+//! call, see `docs/architecture.md`. Argument names arrive camelCase
+//! from JavaScript and map to these snake_case parameters. Heavy
+//! commands (import, packages) are `async` so file IO never blocks
+//! the UI thread.
 
 use serde::Serialize;
+use std::path::PathBuf;
+use tauri::Manager;
 
-use crate::core::library::{FileRow, Library, LibrarySummary, TrashEntry, UpdateMeta};
+use crate::core::library::{FileRow, ImportReport, Library, LibrarySummary, TrashEntry, UpdateMeta};
+use crate::core::package::{self, ExportInfo, VerifyReport};
+use crate::core::settings::AppSettings;
+
+fn config_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    app.path().app_config_dir().map_err(|e| e.to_string())
+}
+
+fn lib_for(app: &tauri::AppHandle) -> Result<Library, String> {
+    Ok(Library::configured(&config_dir(app)?))
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -18,28 +32,28 @@ pub struct AppInfo {
 }
 
 #[tauri::command]
-pub fn app_info() -> AppInfo {
+pub fn app_info(app: tauri::AppHandle) -> AppInfo {
+    let library_path = lib_for(&app)
+        .map(|lib| lib.root().to_string_lossy().into_owned())
+        .unwrap_or_default();
     AppInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
-        library_path: Library::default_library()
-            .root()
-            .to_string_lossy()
-            .into_owned(),
+        library_path,
         platform: std::env::consts::OS.to_string(),
     }
 }
 
-/// Open (creating if needed) the default library and return its summary.
+/// Open (creating if needed) the configured library and return its summary.
 #[tauri::command]
-pub fn open_library() -> Result<LibrarySummary, String> {
-    let lib = Library::default_library();
+pub fn open_library(app: tauri::AppHandle) -> Result<LibrarySummary, String> {
+    let lib = lib_for(&app)?;
     let conn = lib.connect()?;
     lib.summary(&conn)
 }
 
 #[tauri::command]
-pub fn list_files() -> Result<Vec<FileRow>, String> {
-    let lib = Library::default_library();
+pub fn list_files(app: tauri::AppHandle) -> Result<Vec<FileRow>, String> {
+    let lib = lib_for(&app)?;
     let conn = lib.connect()?;
     lib.list_files(&conn)
 }
@@ -47,6 +61,7 @@ pub fn list_files() -> Result<Vec<FileRow>, String> {
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub fn update_file_meta(
+    app: tauri::AppHandle,
     file_id: i64,
     subject_name: String,
     chapter: Option<i64>,
@@ -56,7 +71,7 @@ pub fn update_file_meta(
     note: String,
     tags: Vec<String>,
 ) -> Result<FileRow, String> {
-    let lib = Library::default_library();
+    let lib = lib_for(&app)?;
     let mut conn = lib.connect()?;
     lib.update_meta(
         &mut conn,
@@ -74,52 +89,150 @@ pub fn update_file_meta(
 }
 
 #[tauri::command]
-pub fn seed_sample_library() -> Result<LibrarySummary, String> {
-    let lib = Library::default_library();
+pub fn seed_sample_library(app: tauri::AppHandle) -> Result<LibrarySummary, String> {
+    let lib = lib_for(&app)?;
     let mut conn = lib.connect()?;
     lib.seed_sample(&mut conn)?;
     lib.summary(&conn)
 }
 
 #[tauri::command]
-pub fn list_trash() -> Vec<TrashEntry> {
-    Library::default_library().list_trash()
+pub fn list_trash(app: tauri::AppHandle) -> Vec<TrashEntry> {
+    match lib_for(&app) {
+        Ok(lib) => lib.list_trash(),
+        Err(_) => Vec::new(),
+    }
 }
 
 #[tauri::command]
-pub fn import_files(
+pub async fn import_files(
+    app: tauri::AppHandle,
     paths: Vec<String>,
     school_year: Option<String>,
-) -> Result<crate::core::library::ImportReport, String> {
-    let lib = Library::default_library();
+) -> Result<ImportReport, String> {
+    let lib = lib_for(&app)?;
     let mut conn = lib.connect()?;
     lib.import_paths(&mut conn, &paths, school_year)
 }
 
 #[tauri::command]
-pub fn delete_files(ids: Vec<i64>) -> Result<usize, String> {
-    let lib = Library::default_library();
+pub fn delete_files(app: tauri::AppHandle, ids: Vec<i64>) -> Result<usize, String> {
+    let lib = lib_for(&app)?;
     let mut conn = lib.connect()?;
     lib.delete_files(&mut conn, &ids)
 }
 
 #[tauri::command]
-pub fn restore_trash(trash_names: Vec<String>) -> Result<usize, String> {
-    let lib = Library::default_library();
+pub fn restore_trash(app: tauri::AppHandle, trash_names: Vec<String>) -> Result<usize, String> {
+    let lib = lib_for(&app)?;
     let mut conn = lib.connect()?;
     lib.restore_trash(&mut conn, &trash_names)
 }
 
 #[tauri::command]
-pub fn purge_trash(trash_names: Vec<String>) -> Result<usize, String> {
-    let lib = Library::default_library();
+pub fn purge_trash(app: tauri::AppHandle, trash_names: Vec<String>) -> Result<usize, String> {
+    let lib = lib_for(&app)?;
     let mut conn = lib.connect()?;
     lib.purge_trash(&mut conn, &trash_names)
 }
 
 #[tauri::command]
-pub fn empty_trash() -> Result<usize, String> {
-    let lib = Library::default_library();
+pub fn empty_trash(app: tauri::AppHandle) -> Result<usize, String> {
+    let lib = lib_for(&app)?;
     let mut conn = lib.connect()?;
     lib.empty_trash(&mut conn)
+}
+
+/// Export a درس‌پک package. An empty `file_ids` exports the whole library.
+#[tauri::command]
+pub async fn export_package(
+    app: tauri::AppHandle,
+    dest: String,
+    file_ids: Vec<i64>,
+) -> Result<ExportInfo, String> {
+    let lib = lib_for(&app)?;
+    let conn = lib.connect()?;
+    let ids = if file_ids.is_empty() {
+        let mut stmt = conn
+            .prepare("SELECT id FROM files ORDER BY id")
+            .map_err(|e| e.to_string())?;
+        let collected = stmt
+            .query_map([], |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        collected
+    } else {
+        file_ids
+    };
+    package::export_package(
+        &conn,
+        &lib.root().join("files"),
+        &ids,
+        std::path::Path::new(&dest),
+        false,
+        false,
+    )
+}
+
+#[tauri::command]
+pub async fn verify_package(zip_path: String) -> Result<VerifyReport, String> {
+    Ok(package::verify_package(std::path::Path::new(&zip_path)))
+}
+
+#[tauri::command]
+pub async fn import_package(
+    app: tauri::AppHandle,
+    zip_path: String,
+) -> Result<ImportReport, String> {
+    let lib = lib_for(&app)?;
+    let mut conn = lib.connect()?;
+    package::import_package(
+        &mut conn,
+        &lib.root().join("files"),
+        std::path::Path::new(&zip_path),
+    )
+}
+
+#[tauri::command]
+pub async fn export_backup(app: tauri::AppHandle, dest: String) -> Result<ExportInfo, String> {
+    let lib = lib_for(&app)?;
+    package::backup_library(&lib, std::path::Path::new(&dest))
+}
+
+/// Restore a backup into an empty destination folder, then point the
+/// app's configured library at it.
+#[tauri::command]
+pub async fn restore_backup(
+    app: tauri::AppHandle,
+    zip_path: String,
+    dest: String,
+) -> Result<LibrarySummary, String> {
+    package::restore_backup(std::path::Path::new(&zip_path), std::path::Path::new(&dest))?;
+    let dir = config_dir(&app)?;
+    let mut settings = AppSettings::load(&dir);
+    settings.library_path = Some(dest);
+    settings.save(&dir)?;
+    let lib = lib_for(&app)?;
+    let conn = lib.connect()?;
+    lib.summary(&conn)
+}
+
+#[tauri::command]
+pub fn get_library_path(app: tauri::AppHandle) -> Result<String, String> {
+    let lib = lib_for(&app)?;
+    Ok(lib.root().to_string_lossy().into_owned())
+}
+
+/// Set (or clear, with null) the configured library folder override.
+#[tauri::command]
+pub fn set_library_path(app: tauri::AppHandle, path: Option<String>) -> Result<String, String> {
+    let dir = config_dir(&app)?;
+    let mut settings = AppSettings::load(&dir);
+    settings.library_path = path.filter(|p| !p.trim().is_empty());
+    settings.save(&dir)?;
+    Ok(settings
+        .effective_library_path()
+        .to_string_lossy()
+        .into_owned())
 }

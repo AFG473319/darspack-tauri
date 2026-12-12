@@ -17,6 +17,13 @@ pub fn run() {
             commands::restore_trash,
             commands::purge_trash,
             commands::empty_trash,
+            commands::export_package,
+            commands::verify_package,
+            commands::import_package,
+            commands::export_backup,
+            commands::restore_backup,
+            commands::get_library_path,
+            commands::set_library_path,
         ])
         .run(tauri::generate_context!())
         .expect("error while running DarsPack");
