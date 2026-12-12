@@ -1,4 +1,5 @@
 # Frontend & Rust build output
+src-tauri/binaries/
 node_modules/
 dist/
 src-tauri/target/

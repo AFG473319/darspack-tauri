@@ -31,6 +31,7 @@ CI is the source of truth for checks — every push and pull request is verified
 | [`docs/dependencies.md`](docs/dependencies.md) | Every dependency: what, why, licence, size |
 | [`docs/limitations.md`](docs/limitations.md) | Known limitations and what's not built yet |
 | [`docs/ci.md`](docs/ci.md) | CI jobs and the tag-based release process |
+| [`docs/mcp.md`](docs/mcp.md) | Setting up the MCP server for AI agents |
 
 ## License
 

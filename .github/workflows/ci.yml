@@ -74,6 +74,16 @@ jobs:
       - name: Install frontend dependencies
         run: npm install --no-audit --no-fund
 
+      - name: Build MCP sidecar
+        working-directory: src-tauri
+        run: cargo build --release --bin darspack-mcp
+
+      - name: Stage MCP sidecar for bundling
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path src-tauri/binaries | Out-Null
+          Copy-Item src-tauri/target/release/darspack-mcp.exe src-tauri/binaries/darspack-mcp-x86_64-pc-windows-msvc.exe
+
       - name: Build installers (NSIS + MSI)
         run: npm run tauri -- build --bundles nsis,msi
 
@@ -85,9 +95,11 @@ jobs:
           Copy-Item $setup.FullName dist-release/DarsPackTauri-Setup.exe
           $msi = Get-ChildItem src-tauri/target/release/bundle/msi/*.msi | Select-Object -First 1
           Copy-Item $msi.FullName dist-release/DarsPackTauri-x64.msi
-          Copy-Item src-tauri/target/release/darspack.exe dist-release/DarsPack.exe
-          Compress-Archive -Path dist-release/DarsPack.exe -DestinationPath dist-release/DarsPack-windows.zip -Force
-          Remove-Item dist-release/DarsPack.exe
+          New-Item -ItemType Directory -Force -Path portable | Out-Null
+          Copy-Item src-tauri/target/release/darspack.exe portable/DarsPack.exe
+          Copy-Item src-tauri/target/release/darspack-mcp.exe portable/darspack-mcp.exe
+          Compress-Archive -Path portable/* -DestinationPath dist-release/DarsPack-windows.zip -Force
+          Remove-Item -Recurse portable
           Get-ChildItem dist-release -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } |
             ForEach-Object {
               $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
@@ -127,6 +139,15 @@ jobs:
       - name: Install frontend dependencies
         run: npm install --no-audit --no-fund
 
+      - name: Build MCP sidecar
+        working-directory: src-tauri
+        run: cargo build --release --bin darspack-mcp
+
+      - name: Stage MCP sidecar for bundling
+        run: |
+          mkdir -p src-tauri/binaries
+          cp src-tauri/target/release/darspack-mcp src-tauri/binaries/darspack-mcp-x86_64-unknown-linux-gnu
+
       - name: Build packages (deb + AppImage)
         run: npm run tauri -- build --bundles deb,appimage
 
@@ -136,7 +157,8 @@ jobs:
           cp src-tauri/target/release/bundle/deb/*.deb dist-release/
           for f in src-tauri/target/release/bundle/appimage/*.AppImage; do cp "$f" dist-release/DarsPackTauri-x86_64.AppImage; done
           cp src-tauri/target/release/darspack staging/DarsPack
-          tar -czf dist-release/DarsPack-linux.tar.gz -C staging DarsPack
+          cp src-tauri/target/release/darspack-mcp staging/darspack-mcp
+          tar -czf dist-release/DarsPack-linux.tar.gz -C staging DarsPack darspack-mcp
           (cd dist-release && sha256sum *.deb *.AppImage *.tar.gz > SHA256SUMS.txt)
           ls -lh dist-release
 

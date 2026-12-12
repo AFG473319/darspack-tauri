@@ -103,4 +103,12 @@ tests (Rust)          inline #[cfg(test)] modules, mirroring Python test names
    the review dialog as a confidence-labelled suggestion. Desktop and
    package imports only, like the Python app. The same milestone adds
    the Rust Jalali conversion used to stamp school years.
-6. MCP server — next.
+6. **MCP server:** `src/bin/darspack-mcp.rs` — a
+   headless stdio JSON-RPC 2.0 binary (16 tools, same names/shapes as
+   the Python server), bundled as a Tauri sidecar next to the app.
+   `--selftest` prints a side-effect-free health report;
+   `--print-config` prints ready-to-paste client configs.
+7. Polish: statistics/history screens, in-app help center (including
+   the setup prompt for agents), feedback form, keyboard shortcuts,
+   sortable list, drag-and-drop import, library relocation UI —
+   followed by a visual redesign pass of the shell.

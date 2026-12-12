@@ -22,6 +22,9 @@ Honest list, updated whenever a real flaw is found.
   Latin-1 (no cp1256 table); PDF text uses the same Tj/TJ stream
   scan as Python, so CID-font PDFs without a text layer fall back to
   the filename heuristic, also like Python.
+- **MCP server is wired** (`darspack-mcp` sidecar binary, stdio JSON-RPC;
+  see `docs/mcp.md`). It opens the configured library like the GUI;
+  run `--selftest` after install to verify the paths.
 - **No library relocation UI.** The catalog always opens at this app's
   own default path (`DarsPackTauriLibrary` next to the Python app's
   folder — deliberately separate so the two apps never interfere by
