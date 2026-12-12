@@ -91,9 +91,14 @@ jobs:
       - name: Install frontend dependencies
         run: npm install --no-audit --no-fund
 
+      # tauri-build validates externalBin before linking, so stub the
+      # sidecar path first; the real binary replaces it below.
       - name: Build MCP sidecar
-        working-directory: src-tauri
-        run: cargo build --release --bin darspack-mcp
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path src-tauri/binaries | Out-Null
+          New-Item -ItemType File -Force -Path src-tauri/binaries/darspack-mcp-x86_64-pc-windows-msvc.exe | Out-Null
+          cargo build --release --bin darspack-mcp --manifest-path src-tauri/Cargo.toml
 
       - name: Stage MCP sidecar for bundling
         shell: pwsh
@@ -151,9 +156,13 @@ jobs:
       - name: Install frontend dependencies
         run: npm install --no-audit --no-fund
 
+      # tauri-build validates externalBin before linking, so stub the
+      # sidecar path first; the real binary replaces it below.
       - name: Build MCP sidecar
-        working-directory: src-tauri
-        run: cargo build --release --bin darspack-mcp
+        run: |
+          mkdir -p src-tauri/binaries
+          touch src-tauri/binaries/darspack-mcp-x86_64-unknown-linux-gnu
+          cargo build --release --bin darspack-mcp --manifest-path src-tauri/Cargo.toml
 
       - name: Stage MCP sidecar for bundling
         run: |
