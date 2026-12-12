@@ -50,6 +50,13 @@ jobs:
 
       # Runs after the frontend build so dist/ exists for Tauri's
       # build script (generate_context validates frontendDist).
+      # tauri-build validates bundle.externalBin paths at build-script
+      # time; the real sidecar is staged in the build jobs below.
+      - name: Stub the MCP sidecar for the build script
+        run: |
+          mkdir -p src-tauri/binaries
+          touch src-tauri/binaries/darspack-mcp-x86_64-unknown-linux-gnu
+
       - name: Test (Rust core)
         working-directory: src-tauri
         run: cargo test
