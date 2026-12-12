@@ -295,7 +295,7 @@ mod tests {
     #[test]
     fn uncompressed_streams_still_scan() {
         let mut pdf = Vec::new();
-        pdf.extend_from_slice(b"%PDF-1.4\nstream\n(متن ساده) Tj\nendstream\n");
+        pdf.extend_from_slice("%PDF-1.4\nstream\n(متن ساده) Tj\nendstream\n".as_bytes());
         let text = stream_text(&pdf, 4000);
         assert!(text.contains("متن ساده"), "got: {text}");
     }

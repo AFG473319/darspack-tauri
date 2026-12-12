@@ -320,7 +320,7 @@ fn pick_subject(scores: &HashMap<String, f64>) -> (Option<String>, f64, bool) {
     if **top_score < MIN_SCORE {
         return (None, 0.0, false);
     }
-    if ranked.len() > 1 && (top_score - ranked[1].1) < TIE_MARGIN {
+    if ranked.len() > 1 && (*top_score - *ranked[1].1) < TIE_MARGIN {
         return (None, 0.0, true);
     }
     (Some((*top_name).clone()), **top_score, false)
@@ -544,7 +544,7 @@ mod tests {
             .unwrap();
         let compressed = encoder.finish().unwrap();
         let mut pdf: Vec<u8> = Vec::new();
-        pdf.extend_from_slice(b"%PDF-1.4\n/Title (علوم تجربی)\nstream\n");
+        pdf.extend_from_slice("%PDF-1.4\n/Title (علوم تجربی)\nstream\n".as_bytes());
         pdf.extend_from_slice(&compressed);
         pdf.extend_from_slice(b"\nendstream\n");
         let tmp = std::env::temp_dir().join(format!(
@@ -572,7 +572,7 @@ mod tests {
             let mut zip = zip::ZipWriter::new(file);
             let options = zip::write::SimpleFileOptions::default();
             zip.start_file("docProps/core.xml", options).unwrap();
-            zip.write_all(b"<cp:core><dc:title>علوم تجربی</dc:title></cp:core>")
+            zip.write_all("<cp:core><dc:title>علوم تجربی</dc:title></cp:core>".as_bytes())
                 .unwrap();
             zip.start_file("word/document.xml", options).unwrap();
             zip.write_all(
