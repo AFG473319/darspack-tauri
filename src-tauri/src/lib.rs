@@ -26,6 +26,7 @@ pub fn run() {
             commands::restore_backup,
             commands::get_library_path,
             commands::set_library_path,
+            commands::relocate_library,
             commands::lan_start,
             commands::lan_stop,
             commands::lan_status,

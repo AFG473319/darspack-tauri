@@ -313,6 +313,60 @@ pub fn lan_status(state: tauri::State<'_, LanShared>) -> LanInfo {
     lan::status(&state)
 }
 
+/// Copy the current library to a new folder, verify every file's hash,
+/// then switch the configured library. Nothing is deleted from the old
+/// folder — the user removes it when happy.
+#[tauri::command]
+pub fn relocate_library(app: tauri::AppHandle, dest: String) -> Result<String, String> {
+    use crate::core::library::hash_file;
+    use std::path::PathBuf;
+
+    let dest_root = PathBuf::from(&dest);
+    if dest_root == lib_for(&app)?.root() {
+        return Err("همان پوشه انتخاب شد".to_string());
+    }
+    let lib = lib_for(&app)?;
+    let src_root = lib.root().to_path_buf();
+    let src_files = src_root.join("files");
+    let dest_files = dest_root.join("files");
+    std::fs::create_dir_all(&dest_files).map_err(|e| e.to_string())?;
+
+    let conn = lib.connect()?;
+    let rows: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT stored_name, sha256 FROM files")
+            .map_err(|e| e.to_string())?;
+        stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?
+    };
+    for (stored_name, expected_sha) in &rows {
+        let src = src_files.join(stored_name);
+        let dst = dest_files.join(stored_name);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+        let actual = hash_file(&dst)?;
+        if actual != *expected_sha {
+            let _ = std::fs::remove_file(&dst);
+            return Err(format!("بررسی ناموفق بود: {stored_name}"));
+        }
+    }
+    // Copy the catalog last, after every file verified.
+    std::fs::copy(src_root.join("catalog.db"), dest_root.join("catalog.db"))
+        .map_err(|e| e.to_string())?;
+
+    let dir = config_dir(&app)?;
+    let mut settings = AppSettings::load(&dir);
+    settings.library_path = Some(dest.clone());
+    settings.save(&dir)?;
+    Ok(dest)
+}
+
 /// Set (or clear, with null) the configured library folder override.
 #[tauri::command]
 pub fn set_library_path(app: tauri::AppHandle, path: Option<String>) -> Result<String, String> {
