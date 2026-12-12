@@ -38,7 +38,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::core::db;
-use crate::core::library::{hash_file, Library};
+use crate::core::library::Library;
 use crate::core::normalize::latin_digits;
 use crate::core::search;
 use crate::core::sync::{self, SyncMeta};
@@ -144,7 +144,7 @@ fn urls_for(port: u16) -> Vec<String> {
 
 fn make_qr(url: &str) -> String {
     match qrcode::QrCode::new(url.as_bytes()) {
-        Ok(code) => code.render::<qrcode::render::svg::Svg>().build(),
+        Ok(code) => code.render::<qrcode::render::svg::Color>().build(),
         Err(_) => String::new(),
     }
 }
@@ -680,6 +680,13 @@ fn pct_encode_segment(text: &str) -> String {
     out
 }
 
+fn apply_headers<R: Read>(mut resp: Response<R>, headers: Vec<Header>) -> Response<R> {
+    for h in headers {
+        resp = resp.with_header(h);
+    }
+    resp
+}
+
 fn serve_file(
     req: Request,
     root: &Path,
@@ -769,40 +776,41 @@ fn serve_file(
         return send_error(req, 500, "db");
     }
 
+    let mut headers: Vec<Header> = Vec::new();
+    let mut push_header = |name: &[u8], value: &[u8]| {
+        if let Ok(h) = Header::from_bytes(name, value) {
+            headers.push(h);
+        }
+    };
+    push_header(&b"Content-Type"[..], ctype.as_bytes());
+    let disposition_value =
+        format!("{disposition}; filename*=UTF-8''{}", pct_encode_segment(&original_name));
+    push_header(
+        &b"Content-Disposition"[..],
+        disposition_value.as_bytes(),
+    );
+    push_header(&b"Accept-Ranges"[..], &b"bytes"[..]);
+    if status == 206 {
+        let range_value = format!("bytes {start}-{end}/{size}");
+        push_header(&b"Content-Range"[..], range_value.as_bytes());
+    }
+
+    let _ = stop;
     // Full responses stream from disk; range slices (resume chunks,
     // usually small) are read into memory.
-    let mut resp = if status == 200 {
-        Response::from_file(file)
+    if status == 200 {
+        let resp =
+            apply_headers(Response::from_file(file).with_status_code(status), headers);
+        let _ = req.respond(resp);
     } else {
         let mut data = vec![0u8; length as usize];
         if file.read_exact(&mut data).is_err() {
             return send_error(req, 500, "db");
         }
-        Response::from_data(data)
+        let resp =
+            apply_headers(Response::from_data(data).with_status_code(status), headers);
+        let _ = req.respond(resp);
     }
-    .with_status_code(status);
-    if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], ctype.as_bytes()) {
-        resp = resp.with_header(h);
-    }
-    let disposition_value =
-        format!("{disposition}; filename*=UTF-8''{}", pct_encode_segment(&original_name));
-    if let Ok(h) = Header::from_bytes(
-        &b"Content-Disposition"[..],
-        disposition_value.as_bytes(),
-    ) {
-        resp = resp.with_header(h);
-    }
-    if let Ok(h) = Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]) {
-        resp = resp.with_header(h);
-    }
-    if status == 206 {
-        let range_value = format!("bytes {start}-{end}/{size}");
-        if let Ok(h) = Header::from_bytes(&b"Content-Range"[..], range_value.as_bytes()) {
-            resp = resp.with_header(h);
-        }
-    }
-    let _ = stop;
-    let _ = req.respond(resp);
 }
 
 fn handle_post(
@@ -1500,7 +1508,6 @@ mod tests {
     use crate::core::library::Library;
     use std::io::{Read, Write};
     use std::net::TcpStream;
-    use std::path::PathBuf;
 
     fn raw_http(port: u16, request: &str) -> String {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();

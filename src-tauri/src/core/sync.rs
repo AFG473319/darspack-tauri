@@ -8,7 +8,7 @@
 //! never propagate. Pure catalog logic — the HTTP transport lives in
 //! `crate::lan`.
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
