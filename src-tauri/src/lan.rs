@@ -76,6 +76,9 @@ pub struct LanInfo {
     pub port: u16,
     pub urls: Vec<String>,
     pub qr_svg: String,
+    /// Unix seconds when the 30-minute auto-stop fires (null when off),
+    /// so the UI can count down instead of just saying "on".
+    pub expires_at: Option<u64>,
 }
 
 struct Inner {
@@ -156,12 +159,29 @@ fn info_locked(g: &Inner) -> LanInfo {
     } else {
         String::new()
     };
+    let expires_at = if g.running {
+        g.started.and_then(|started| {
+            let elapsed = started.elapsed();
+            if elapsed >= SHARE_TTL {
+                None
+            } else {
+                let remaining = SHARE_TTL - elapsed;
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .ok()
+                    .map(|now| now.as_secs() + remaining.as_secs())
+            }
+        })
+    } else {
+        None
+    };
     LanInfo {
         running: g.running,
         pin: g.pin.clone(),
         port: g.port,
         urls,
         qr_svg,
+        expires_at,
     }
 }
 

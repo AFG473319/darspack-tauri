@@ -52,6 +52,15 @@ export function formatDateJalali(iso: string | null | undefined, fa = true): str
   }
 }
 
+/** Seconds left → «۲۹:۴۱» countdown shown by live indicators (LAN banner). */
+export function formatRemaining(totalSeconds: number, fa = true): string {
+  const s = Math.max(0, Math.ceil(totalSeconds));
+  const mm = String(Math.floor(s / 60)).padStart(2, '0');
+  const ss = String(s % 60).padStart(2, '0');
+  const text = `${mm}:${ss}`;
+  return fa ? persianDigits(text) : text;
+}
+
 /** '1405-1406' stored → «۱۴۰۵–۱۴۰۶» displayed (fa) or as-is (en). */
 export function formatSchoolYear(year: string | null | undefined, fa = true): string {
   if (!year) return '';

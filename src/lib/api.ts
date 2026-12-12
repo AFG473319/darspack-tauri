@@ -549,6 +549,7 @@ const MOCK_LAN_OFF: LanInfo = {
   port: 0,
   urls: [],
   qrSvg: '',
+  expiresAt: null,
 };
 
 export async function lanStatus(): Promise<LanInfo> {
@@ -564,6 +565,7 @@ export async function lanStart(): Promise<LanInfo> {
     port: 0,
     urls: ['(browser preview)'],
     qrSvg: '',
+    expiresAt: Math.floor(Date.now() / 1000) + 30 * 60,
   };
 }
 

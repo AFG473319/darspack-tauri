@@ -102,6 +102,8 @@ export type LanInfo = {
   port: number;
   urls: string[];
   qrSvg: string;
+  /** Unix seconds when sharing auto-stops; null while off. */
+  expiresAt: number | null;
 };
 
 export type AppInfo = {
