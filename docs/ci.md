@@ -16,7 +16,11 @@ builds the Windows and Linux bundles.
     must agree.
   - `build-windows` (Windows): `tauri build` with NSIS + MSI bundles, plus
     a portable zip (`DarsPack-windows.zip` containing `DarsPack.exe`).
-    Uploaded as one workflow artifact.
+    Uploaded as one workflow artifact. The bundle product name is
+    «DarsPack Tauri» (distinct from the Python app's «DarsPack»), so the
+    installers' Start Menu/desktop shortcuts and uninstall entries never
+    replace the Python app's; staged installer files are renamed to
+    `DarsPackTauri-Setup.exe` / `DarsPackTauri-x64.msi`.
   - `build-linux` (Ubuntu): `tauri build` with deb + AppImage bundles,
     plus a portable tarball (`DarsPack-linux.tar.gz` containing the
     binary). Uploaded as one workflow artifact.

@@ -91,8 +91,10 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist-release | Out-Null
-          Copy-Item src-tauri/target/release/bundle/nsis/*.exe dist-release/
-          Copy-Item src-tauri/target/release/bundle/msi/*.msi dist-release/
+          $setup = Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe | Select-Object -First 1
+          Copy-Item $setup.FullName dist-release/DarsPackTauri-Setup.exe
+          $msi = Get-ChildItem src-tauri/target/release/bundle/msi/*.msi | Select-Object -First 1
+          Copy-Item $msi.FullName dist-release/DarsPackTauri-x64.msi
           Copy-Item src-tauri/target/release/darspack.exe dist-release/DarsPack.exe
           Compress-Archive -Path dist-release/DarsPack.exe -DestinationPath dist-release/DarsPack-windows.zip -Force
           Remove-Item dist-release/DarsPack.exe
@@ -137,7 +139,7 @@ jobs:
         run: |
           mkdir -p dist-release staging
           cp src-tauri/target/release/bundle/deb/*.deb dist-release/
-          cp src-tauri/target/release/bundle/appimage/*.AppImage dist-release/
+          for f in src-tauri/target/release/bundle/appimage/*.AppImage; do cp "$f" dist-release/DarsPackTauri-x86_64.AppImage; done
           cp src-tauri/target/release/darspack staging/DarsPack
           tar -czf dist-release/DarsPack-linux.tar.gz -C staging DarsPack
           ls -lh dist-release
