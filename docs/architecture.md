@@ -94,4 +94,13 @@ tests (Rust)          inline #[cfg(test)] modules, mirroring Python test names
    sync family (`/api/sync-manifest`, `/api/sync-upload`,
    `/api/sync-meta`) with fill-blanks-only merging in `core/sync.rs`;
    search itself ported to `core/search.rs`.
-5. Content detection, MCP server — next, in that order.
+5. **Content detection:** `core/pdftext.rs` (zero-
+   dependency PDF stream/title scanner, FlateDecode via `flate2`) and
+   `core/detect.rs` (Python-scored subject/chapter/lesson/kind
+   evidence from a bounded text sample: PDF title+streams, Office XML
+   parts, plain text). Opt-in via settings; confident text values are
+   stored like filename hints, the detected subject only ever reaches
+   the review dialog as a confidence-labelled suggestion. Desktop and
+   package imports only, like the Python app. The same milestone adds
+   the Rust Jalali conversion used to stamp school years.
+6. MCP server — next.

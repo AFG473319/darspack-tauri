@@ -83,6 +83,8 @@ export type ImportSuggestion = {
   lesson: number | null;
   kind: FileKind | null;
   tags: string[];
+  subjectConfidence: string | null;
+  source: string | null;
 };
 
 export type ExportInfo = {

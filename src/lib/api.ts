@@ -365,6 +365,8 @@ export async function importPickedFiles(
         lesson: sug.lesson,
         kind: sug.kind,
         tags: [],
+        subjectConfidence: null,
+        source: null,
       });
     } catch {
       report.failed.push(file.name);
@@ -459,6 +461,19 @@ export async function exportBackup(): Promise<ExportInfo | null> {
   const dest = await saveDialog({ defaultPath: backupFileName(), filters: ZIP_FILTER });
   if (!dest) return null;
   return invoke<ExportInfo>('export_backup', { dest });
+}
+
+let mockDetect = false;
+
+export async function getDetectFromContent(): Promise<boolean> {
+  if (IS_TAURI) return invoke<boolean>('get_detect_from_content');
+  return mockDetect;
+}
+
+export async function setDetectFromContent(value: boolean): Promise<boolean> {
+  if (IS_TAURI) return invoke<boolean>('set_detect_from_content', { value });
+  mockDetect = value;
+  return value;
 }
 
 const MOCK_LAN_OFF: LanInfo = {

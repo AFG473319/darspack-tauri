@@ -129,6 +129,13 @@ const STRINGS_FA = {
   sharePin: 'رمز ورود گوشی‌ها',
   shareHint:
     'گوشی و کامپیوتر باید روی یک وای‌فای باشند. اشتراک‌گذاری بعد از ۳۰ دقیقه خودکار خاموش می‌شود.',
+  detectFromContent: 'تشخیص خودکار از متن فایل',
+  detectOn: 'روشن',
+  detectOff: 'خاموش',
+  detectHint: 'از متن فایل حدس زده شد — اطمینان:',
+  confHigh: 'زیاد',
+  confMedium: 'متوسط',
+  confLow: 'کم',
 };
 
 export type Strings = Record<keyof typeof STRINGS_FA, string>;
@@ -258,6 +265,13 @@ const STRINGS_EN: Strings = {
   sharePin: 'Phone PIN',
   shareHint:
     'Phone and computer must be on the same Wi-Fi. Sharing stops automatically after 30 minutes.',
+  detectFromContent: 'Detect from file content',
+  detectOn: 'On',
+  detectOff: 'Off',
+  detectHint: 'Guessed from file content — confidence:',
+  confHigh: 'high',
+  confMedium: 'medium',
+  confLow: 'low',
 };
 
 export const STRINGS: Record<Lang, Strings> = {

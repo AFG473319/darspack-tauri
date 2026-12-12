@@ -166,8 +166,14 @@ export default function ImportReviewModal({
           )}
 
           <div className="review-list" style={{ marginTop: '1rem' }}>
-            {items.map(({ file }) => {
+            {items.map(({ file, suggestion }) => {
               const row = rows[file.id];
+              const bandLabel =
+                suggestion.subjectConfidence === 'high'
+                  ? t.confHigh
+                  : suggestion.subjectConfidence === 'medium'
+                    ? t.confMedium
+                    : t.confLow;
               return (
                 <motion.div
                   key={file.id}
@@ -209,6 +215,13 @@ export default function ImportReviewModal({
                       />
                     </label>
                   </div>
+
+                  {suggestion.source === 'content' && (
+                    <p className="review-detect-hint">
+                      <Icon name="sparkles" size={13} />
+                      {t.detectHint} {bandLabel}
+                    </p>
+                  )}
 
                   <div className="kind-chips">
                     {KINDS.map((k) => (

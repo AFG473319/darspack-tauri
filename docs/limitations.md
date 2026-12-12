@@ -16,8 +16,12 @@ Honest list, updated whenever a real flaw is found.
   worker — very large exports show no progress bar yet.
 - **LAN sharing is wired** (phone page + mobile sync, PIN + lockout,
   30-minute auto-stop). Plain HTTP on the LAN without TLS, like the
-  Python app. Phone-browser uploads land without a school year;
-  mobile sync-uploads carry the sender's school year as metadata.
+  Python app.
+- **Content detection is wired** (opt-in; desktop + package imports
+  only, like the Python app). Plain-text sampling tries UTF-8 then
+  Latin-1 (no cp1256 table); PDF text uses the same Tj/TJ stream
+  scan as Python, so CID-font PDFs without a text layer fall back to
+  the filename heuristic, also like Python.
 - **No library relocation UI.** The catalog always opens at this app's
   own default path (`DarsPackTauriLibrary` next to the Python app's
   folder — deliberately separate so the two apps never interfere by

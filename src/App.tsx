@@ -107,6 +107,7 @@ export default function App() {
   const [packageOpen, setPackageOpen] = useState(false);
   const [verifyReport, setVerifyReport] = useState<VerifyReport | null>(null);
   const [shareOpen, setShareOpen] = useState(false);
+  const [detect, setDetect] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
 
   const t: Strings = useMemo(() => stringsFor(lang), [lang]);
@@ -146,6 +147,30 @@ export default function App() {
   useEffect(() => {
     void boot();
   }, [boot]);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getDetectFromContent()
+      .then((v) => {
+        if (!cancelled) setDetect(v);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleDetectChange = async (value: boolean): Promise<void> => {
+    setDetect(value);
+    try {
+      const effective = await api.setDetectFromContent(value);
+      setDetect(effective);
+    } catch (e) {
+      setDetect(!value);
+      pushToast(errMsg(e), 'error');
+    }
+  };
 
   /** Silent reload after a mutation (no skeleton flash). */
   const refreshData = useCallback(async (): Promise<LibraryFile[]> => {
@@ -553,6 +578,8 @@ export default function App() {
                       version={version}
                       libraryPath={summary?.libraryPath ?? ''}
                       onRestoreBackup={() => void handleRestoreBackup()}
+                      detect={detect}
+                      onDetectChange={(b: boolean) => void handleDetectChange(b)}
                     />
                   ) : (
                     <LibraryScreen

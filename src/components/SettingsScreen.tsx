@@ -66,6 +66,8 @@ export default function SettingsScreen({
   version,
   libraryPath,
   onRestoreBackup,
+  detect,
+  onDetectChange,
 }: {
   t: Strings;
   fa: boolean;
@@ -80,6 +82,8 @@ export default function SettingsScreen({
   version: string;
   libraryPath: string;
   onRestoreBackup: () => void;
+  detect: boolean;
+  onDetectChange: (b: boolean) => void;
 }) {
   return (
     <div className="screen-pad settings-screen">
@@ -201,6 +205,20 @@ export default function SettingsScreen({
             options={[
               { value: 'fa', label: t.languageFa },
               { value: 'en', label: t.languageEn },
+            ]}
+          />
+        </div>
+
+        <div className="setting-block">
+          <div className="setting-label">{t.detectFromContent}</div>
+          <Segmented
+            layoutId="detect-pill"
+            ariaLabel={t.detectFromContent}
+            value={detect ? 'on' : 'off'}
+            onChange={(v: string) => onDetectChange(v === 'on')}
+            options={[
+              { value: 'on', label: t.detectOn },
+              { value: 'off', label: t.detectOff },
             ]}
           />
         </div>
