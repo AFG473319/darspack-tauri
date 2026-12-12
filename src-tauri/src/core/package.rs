@@ -1033,11 +1033,14 @@ mod tests {
         let lib2 = Library::new(base.join("library2"));
         let mut conn2 = lib2.connect().unwrap();
         let report = import_package(&mut conn2, &lib2.root().join("files"), &zip_path).unwrap();
-        assert_eq!(report.imported.len(), ids.len());
+        // The sample library holds one exact-duplicate pair, so the
+        // second copy is dedup-skipped at import (like the Python app).
+        assert_eq!(report.imported.len(), ids.len() - 1);
+        assert_eq!(report.skipped.len(), 1);
         assert!(report.failed.is_empty());
         // classification-first: subjects are suggestions, never stored
         let summary = lib2.summary(&conn2).unwrap();
-        assert_eq!(summary.unclassified, ids.len() as i64);
+        assert_eq!(summary.unclassified, (ids.len() - 1) as i64);
         let math = report
             .imported
             .iter()
