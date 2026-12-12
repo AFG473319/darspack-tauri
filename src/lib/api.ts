@@ -363,6 +363,7 @@ export async function importPickedFiles(
         chapter: sug.chapter,
         lesson: sug.lesson,
         kind: sug.kind,
+        tags: [],
       });
     } catch {
       report.failed.push(file.name);
