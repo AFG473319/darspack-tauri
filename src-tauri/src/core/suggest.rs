@@ -457,6 +457,7 @@ mod tests {
         assert!(is_hint_stopword("فصل"));
         assert!(is_hint_stopword("جزوه"));
         assert!(is_hint_stopword("123"));
-        assert!(is_hint_stopword("abc")); // length 3 but camera-ish? (no: checked below)
+        assert!(is_hint_stopword("img_2024")); // camera prefix
+        assert!(!is_hint_stopword("ریاضیات")); // learnable token
     }
 }
