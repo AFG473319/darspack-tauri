@@ -816,10 +816,7 @@ pub fn backup_library(lib: &Library, out_path: &Path) -> Result<ExportInfo, Stri
     let snapshot_result = (|| -> Result<ExportInfo, String> {
         {
             let conn = lib.connect()?;
-            let escaped = snapshot
-                .to_string_lossy()
-                .replace('\'', "''")
-                .into_owned();
+            let escaped = snapshot.to_string_lossy().replace('\'', "''");
             conn.execute_batch(&format!("VACUUM INTO '{escaped}'"))
                 .map_err(err_text)?;
         }
