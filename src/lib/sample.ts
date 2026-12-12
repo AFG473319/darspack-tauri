@@ -1,11 +1,15 @@
-// Synthetic sample library for the browser-preview fallback (see api.js).
+// Synthetic sample library for the browser-preview fallback (see api.ts).
 //
 // The installed app seeds real files through Rust (library.rs
 // seed_sample_library); this dataset only mirrors its shape so the UI can
 // be previewed in a plain browser during development. All names, hashes
 // and timestamps are fixed and fictional.
 
-export const SAMPLE_FILES = [
+import type { LibraryFile } from './types';
+
+export type SampleFile = Omit<LibraryFile, 'issue'>;
+
+export const SAMPLE_FILES: SampleFile[] = [
   {
     id: 1,
     originalName: 'جزوه ریاضی فصل ۲.txt',

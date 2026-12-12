@@ -25,9 +25,9 @@ const CP = {
   DIACRITIC_MAX: 0x065f,
   ARABIC_INDIC_MIN: 0x0660, // ٠
   EXT_ARABIC_INDIC_MIN: 0x06f0, // ۰
-};
+} as const;
 
-function isDiacritic(cp) {
+function isDiacritic(cp: number): boolean {
   return (
     (cp >= CP.DIACRITIC_MIN && cp <= CP.DIACRITIC_MAX) ||
     cp === CP.SUPERSCRIPT_ALEF ||
@@ -36,11 +36,11 @@ function isDiacritic(cp) {
 }
 
 /** Convert Persian/Arabic digits to Latin digits. */
-export function latinDigits(text) {
+export function latinDigits(text: string | null | undefined): string {
   if (!text) return '';
   let out = '';
   for (const ch of String(text)) {
-    const cp = ch.codePointAt(0);
+    const cp = ch.codePointAt(0) ?? 0;
     if (cp >= CP.EXT_ARABIC_INDIC_MIN && cp <= CP.EXT_ARABIC_INDIC_MIN + 9) {
       out += String(cp - CP.EXT_ARABIC_INDIC_MIN);
     } else if (
@@ -56,7 +56,7 @@ export function latinDigits(text) {
 }
 
 /** Convert Latin digits to Persian digits (for UI display). */
-export function persianDigits(text) {
+export function persianDigits(text: string | number | null | undefined): string {
   if (text == null) return '';
   let out = '';
   for (const ch of String(text)) {
@@ -72,11 +72,11 @@ export function persianDigits(text) {
 }
 
 /** Canonical form for matching keys (keeps case). */
-export function normalize(text) {
+export function normalize(text: string | null | undefined): string {
   if (!text) return '';
   let out = '';
   for (const ch of String(text).normalize('NFC')) {
-    const cp = ch.codePointAt(0);
+    const cp = ch.codePointAt(0) ?? 0;
     if (cp === CP.AR_YEH) out += String.fromCodePoint(CP.FA_YEH);
     else if (cp === CP.AR_KAF) out += String.fromCodePoint(CP.FA_KAF);
     else if (cp === CP.TEH_MARBUTA || cp === CP.KEH_YEH)
@@ -102,6 +102,6 @@ export function normalize(text) {
 }
 
 /** normalize + lowercase — the key for names, tags, subjects, queries. */
-export function matchKey(text) {
+export function matchKey(text: string | null | undefined): string {
   return normalize(text).toLowerCase();
 }

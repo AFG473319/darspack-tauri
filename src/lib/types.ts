@@ -1,0 +1,79 @@
+// Domain types mirroring the Rust command payloads
+// (`src-tauri/src/core/library.rs`, `commands.rs`).
+//
+// These are the contract between the webview and the core: when a Rust
+// struct changes, its mirror here changes in the same commit, and the
+// strict typecheck in CI fails if a call site falls behind.
+
+export type FileKind = 'جزوه' | 'نمونه‌سوال' | 'کاربرگ' | 'تکلیف' | 'سایر';
+
+export type ViewId = 'library' | 'unclassified' | 'trash' | 'settings';
+
+export type ModeSetting = 'dark' | 'light' | 'system';
+
+/** Duplicate/conflict flags computed by the Rust core (dedup.rs). */
+export type FileIssue = {
+  duplicateIds: number[];
+  conflictIds: number[];
+  sameContentDifferentName: boolean;
+};
+
+export type LibraryFile = {
+  id: number;
+  originalName: string;
+  storedName: string;
+  sizeBytes: number;
+  sha256: string;
+  importedAt: string;
+  subjectId: number | null;
+  subjectName: string | null;
+  chapter: number | null;
+  lesson: number | null;
+  schoolYear: string | null;
+  kind: FileKind | null;
+  note: string;
+  tags: string[];
+  available: boolean;
+  issue: FileIssue;
+};
+
+export type SubjectCount = {
+  id: number;
+  name: string;
+  count: number;
+};
+
+export type LibrarySummary = {
+  libraryPath: string;
+  total: number;
+  unclassified: number;
+  subjects: SubjectCount[];
+  dupWastedBytes: number;
+};
+
+export type TrashEntry = {
+  storedName: string;
+  originalName: string;
+  subjectName: string | null;
+  kind: FileKind | null;
+  sizeBytes: number;
+  deletedAt: string | null;
+};
+
+export type AppInfo = {
+  version: string;
+  libraryPath: string;
+  platform: string;
+};
+
+/** Full-replace metadata edit payload for `update_file_meta`. */
+export type UpdateFileMetaPayload = {
+  fileId: number;
+  subjectName: string;
+  chapter: number | null;
+  lesson: number | null;
+  kind: FileKind | null;
+  schoolYear: string | null;
+  note: string;
+  tags: string[];
+};

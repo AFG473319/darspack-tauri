@@ -3,15 +3,48 @@
 // A fresh desktop take on the paper-and-ink system the Android app uses:
 // same family idea (classic / pine / plum / honey × dark / light) built
 // for larger screens — deeper backgrounds, glassy layered surfaces and
-// hairline borders instead of boxes around every row. One saffron
-// bookmark accent in the classic family; each family carries its own.
-//
-// Every colour the UI paints comes from these token objects. Components
-// never hard-code hex; App.jsx writes the active tokens onto CSS custom
-// properties, so switching family or mode animates through CSS
-// transitions like a crossfade.
+// hairline borders instead of boxes around every row. Every colour the
+// UI paints comes from these token objects. Components never hard-code
+// hex; App.tsx writes the active tokens onto CSS custom properties, so
+// switching family or mode animates through CSS transitions like a
+// crossfade.
 
-export const FAMILIES = {
+import type { FileKind } from './lib/types';
+
+export type PaletteMode = 'dark' | 'light';
+export type FamilyId = 'classic' | 'pine' | 'plum' | 'honey';
+
+export type ThemeTokens = {
+  bg: string;
+  surface: string;
+  surface2: string;
+  surface3: string;
+  border: string;
+  borderSoft: string;
+  text: string;
+  muted: string;
+  faint: string;
+  accent: string;
+  accentSoft: string;
+  onAccent: string;
+  primary: string;
+  selection: string;
+  danger: string;
+  dangerSoft: string;
+  success: string;
+  successSoft: string;
+  warningSoft: string;
+};
+
+export type ThemeFamily = {
+  labelFa: string;
+  labelEn: string;
+  swatch: string;
+  dark: ThemeTokens;
+  light: ThemeTokens;
+};
+
+export const FAMILIES: Record<FamilyId, ThemeFamily> = {
   classic: {
     labelFa: 'کلاسیک',
     labelEn: 'Classic',
@@ -72,7 +105,7 @@ export const FAMILIES = {
       warningSoft: 'rgba(238, 156, 189, 0.12)',
     },
     light: {
-      bg: '#f8edf1', surface: '#fff9fb', surface2: '#f5e1ea', surface3: '#eccaD9',
+      bg: '#f8edf1', surface: '#fff9fb', surface2: '#f5e1ea', surface3: '#eccad9',
       border: '#e2bed0', borderSoft: '#eed3de', text: '#3a2230',
       muted: '#7e5e6e', faint: '#ac92a0', accent: '#d96e98',
       accentSoft: '#f9dce9', onAccent: '#300e1c', primary: '#8a3b5c',
@@ -106,11 +139,11 @@ export const FAMILIES = {
   },
 };
 
-export const FAMILY_ORDER = ['classic', 'pine', 'plum', 'honey'];
+export const FAMILY_ORDER: FamilyId[] = ['classic', 'pine', 'plum', 'honey'];
 
 // File-kind badge colours, shared with the sibling apps so a جزوه is the
 // same colour everywhere in the family.
-export const KIND_COLORS = {
+export const KIND_COLORS: Record<PaletteMode, Record<FileKind, string>> = {
   dark: {
     'جزوه': '#7cc7ff',
     'نمونه‌سوال': '#f2c14e',
@@ -127,14 +160,10 @@ export const KIND_COLORS = {
   },
 };
 
-export const KINDS = ['جزوه', 'نمونه‌سوال', 'کاربرگ', 'تکلیف', 'سایر'];
+export const KINDS: FileKind[] = ['جزوه', 'نمونه‌سوال', 'کاربرگ', 'تکلیف', 'سایر'];
 
 /** The token object for one family + mode ('dark' | 'light'). */
-export function tokensFor(family, mode) {
-  const fam = FAMILIES[family] ?? FAMILIES.classic;
+export function tokensFor(family: FamilyId, mode: PaletteMode): ThemeTokens {
+  const fam: ThemeFamily = FAMILIES[family] ?? FAMILIES.classic;
   return mode === 'light' ? fam.light : fam.dark;
-}
-
-export function isLightMode(family, mode) {
-  return mode === 'light';
 }

@@ -2,7 +2,7 @@
 // (and darspack-mobile's) normalization behaviour. Invisible code points
 // (ZWNJ, diacritics, tatweel) are built with String.fromCodePoint.
 import { describe, expect, it } from 'vitest';
-import { latinDigits, matchKey, normalize, persianDigits } from './normalize.js';
+import { latinDigits, matchKey, normalize, persianDigits } from './normalize';
 
 const ZWNJ = String.fromCodePoint(0x200c);
 const KASRA = String.fromCodePoint(0x0650);

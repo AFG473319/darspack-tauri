@@ -3,30 +3,42 @@
 // In the installed app every call goes to a Tauri command. Outside
 // Tauri (plain `vite dev` in a browser) there is no backend, so the same
 // functions serve an in-memory sample dataset instead — the UI cannot
-// tell the difference, and a visible banner in App.jsx says which mode
+// tell the difference, and a visible banner in App.tsx says which mode
 // is running. The mock exists for development and screenshots only;
 // it never touches a real catalog.
 
 import { invoke } from '@tauri-apps/api/core';
-import { matchKey } from './normalize.js';
-import { SAMPLE_FILES } from './sample.js';
+import { matchKey } from './normalize';
+import { SAMPLE_FILES, type SampleFile } from './sample';
+import type {
+  AppInfo,
+  LibraryFile,
+  LibrarySummary,
+  SubjectCount,
+  TrashEntry,
+  UpdateFileMetaPayload,
+} from './types';
 
-export const IS_TAURI =
+export const IS_TAURI: boolean =
   typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 // --- duplicate/conflict flagging (mirror of Rust core/dedup.rs) ----------
 
-export function computeIssues(files) {
-  const byHash = new Map();
-  const byName = new Map();
+export function computeIssues(files: SampleFile[]): LibraryFile[] {
+  const byHash = new Map<string, number[]>();
+  const byName = new Map<string, SampleFile[]>();
   for (const f of files) {
-    if (!byHash.has(f.sha256)) byHash.set(f.sha256, []);
-    byHash.get(f.sha256).push(f.id);
+    const hashGroup = byHash.get(f.sha256) ?? [];
+    hashGroup.push(f.id);
+    byHash.set(f.sha256, hashGroup);
     const key = matchKey(f.originalName);
-    if (!byName.has(key)) byName.set(key, []);
-    byName.get(key).push(f);
+    const nameGroup = byName.get(key) ?? [];
+    nameGroup.push(f);
+    byName.set(key, nameGroup);
   }
-  const nameOf = new Map(files.map((f) => [f.id, matchKey(f.originalName)]));
+  const nameOf = new Map<number, string>(
+    files.map((f) => [f.id, matchKey(f.originalName)]),
+  );
   return files.map((f) => {
     const duplicateIds = (byHash.get(f.sha256) ?? []).filter((id) => id !== f.id);
     const sameName = byName.get(matchKey(f.originalName)) ?? [];
@@ -43,22 +55,23 @@ export function computeIssues(files) {
   });
 }
 
-function summarize(files, libraryPath) {
-  const subjects = new Map();
+function summarize(files: SampleFile[], libraryPath: string): LibrarySummary {
+  const subjects = new Map<number, SubjectCount>();
   let unclassified = 0;
   for (const f of files) {
-    if (f.subjectId == null) unclassified += 1;
-    else {
+    if (f.subjectId == null) {
+      unclassified += 1;
+    } else {
       const cur = subjects.get(f.subjectId) ?? {
         id: f.subjectId,
-        name: f.subjectName,
+        name: f.subjectName ?? '',
         count: 0,
       };
       cur.count += 1;
       subjects.set(f.subjectId, cur);
     }
   }
-  const byHash = new Map();
+  const byHash = new Map<string, SampleFile[]>();
   for (const f of files) {
     const group = byHash.get(f.sha256) ?? [];
     group.push(f);
@@ -79,31 +92,31 @@ function summarize(files, libraryPath) {
 
 // --- browser-preview mock state -------------------------------------------
 
-let mockFiles = [];
+let mockFiles: SampleFile[] = [];
 
-function mockSummary() {
+function mockSummary(): LibrarySummary {
   return summarize(mockFiles, '(browser preview)');
 }
 
 // --- public API (same shapes in both modes) --------------------------------
 
-export async function appInfo() {
-  if (IS_TAURI) return invoke('app_info');
+export async function appInfo(): Promise<AppInfo> {
+  if (IS_TAURI) return invoke<AppInfo>('app_info');
   return { version: '0.1.0', libraryPath: '(browser preview)', platform: 'browser' };
 }
 
-export async function openLibrary() {
-  if (IS_TAURI) return invoke('open_library');
+export async function openLibrary(): Promise<LibrarySummary> {
+  if (IS_TAURI) return invoke<LibrarySummary>('open_library');
   return mockSummary();
 }
 
-export async function listFiles() {
-  if (IS_TAURI) return invoke('list_files');
+export async function listFiles(): Promise<LibraryFile[]> {
+  if (IS_TAURI) return invoke<LibraryFile[]>('list_files');
   return computeIssues(mockFiles);
 }
 
-export async function seedSampleLibrary() {
-  if (IS_TAURI) return invoke('seed_sample_library');
+export async function seedSampleLibrary(): Promise<LibrarySummary> {
+  if (IS_TAURI) return invoke<LibrarySummary>('seed_sample_library');
   if (mockFiles.length > 0) {
     throw new Error('کتابخانه خالی نیست — کتابخانه‌ی نمونه فقط روی کتابخانه‌ی خالی ساخته می‌شود.');
   }
@@ -113,21 +126,21 @@ export async function seedSampleLibrary() {
 
 /**
  * Full-replace edit of one file's metadata.
- * payload: { fileId, subjectName, chapter, lesson, kind, schoolYear, note, tags }
  * Empty subjectName clears the subject; null chapter/lesson clears them.
  */
-export async function updateFileMeta(payload) {
-  if (IS_TAURI) return invoke('update_file_meta', payload);
+export async function updateFileMeta(payload: UpdateFileMetaPayload): Promise<LibraryFile> {
+  if (IS_TAURI) return invoke<LibraryFile>('update_file_meta', payload);
   const file = mockFiles.find((f) => f.id === payload.fileId);
   if (!file) throw new Error('فایل پیدا نشد.');
   const subjectName = (payload.subjectName ?? '').trim();
   if (subjectName) {
-    let subject = mockFiles.find((f) => f.subjectName === subjectName);
-    if (!subject) {
+    const existing = mockFiles.find((f) => f.subjectName === subjectName);
+    if (existing && existing.subjectId != null) {
+      file.subjectId = existing.subjectId;
+    } else {
       const nextId = Math.max(0, ...mockFiles.map((f) => f.subjectId ?? 0)) + 1;
-      subject = { subjectId: nextId, subjectName };
+      file.subjectId = nextId;
     }
-    file.subjectId = subject.subjectId;
     file.subjectName = subjectName;
   } else {
     file.subjectId = null;
@@ -139,10 +152,12 @@ export async function updateFileMeta(payload) {
   file.schoolYear = payload.schoolYear ?? null;
   file.note = payload.note ?? '';
   file.tags = [...(payload.tags ?? [])];
-  return computeIssues(mockFiles).find((f) => f.id === payload.fileId);
+  const updated = computeIssues(mockFiles).find((f) => f.id === payload.fileId);
+  if (!updated) throw new Error('فایل پیدا نشد.');
+  return updated;
 }
 
-export async function listTrash() {
-  if (IS_TAURI) return invoke('list_trash');
+export async function listTrash(): Promise<TrashEntry[]> {
+  if (IS_TAURI) return invoke<TrashEntry[]>('list_trash');
   return [];
 }

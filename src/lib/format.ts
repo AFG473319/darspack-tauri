@@ -3,10 +3,10 @@
 // Numbers shown to a Persian UI use Persian digits; the stored values
 // stay Latin (the catalog is machine data, display is human data).
 
-import { persianDigits } from './normalize.js';
+import { persianDigits } from './normalize';
 
 /** 2400000 → «۲٫۳ MB» style, fa or en per flag. */
-export function formatSize(bytes, fa = true) {
+export function formatSize(bytes: number | null | undefined, fa = true): string {
   if (bytes == null) return fa ? persianDigits('—') : '—';
   const units = ['B', 'KB', 'MB', 'GB'];
   let value = Number(bytes);
@@ -26,7 +26,7 @@ export function formatSize(bytes, fa = true) {
 }
 
 /** Integer with thousands separator, in the UI language's digits. */
-export function formatCount(n, fa = true) {
+export function formatCount(n: number, fa = true): string {
   const text = Number(n ?? 0).toLocaleString('en-US');
   return fa ? persianDigits(text) : text;
 }
@@ -36,26 +36,47 @@ export function formatCount(n, fa = true) {
  * webview's built-in Persian calendar. Falls back to the ISO date
  * prefix when Intl is unavailable.
  */
-export function formatDateJalali(iso, fa = true) {
+export function formatDateJalali(iso: string | null | undefined, fa = true): string {
   if (!iso) return fa ? persianDigits('—') : '—';
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return String(iso).slice(0, 10);
   try {
-    const formatted = new Intl.DateTimeFormat(fa ? 'fa-IR' : 'en-GB', {
+    return new Intl.DateTimeFormat(fa ? 'fa-IR' : 'en-GB', {
       calendar: 'persian',
       year: 'numeric',
       month: 'long',
       day: 'numeric',
     }).format(date);
-    return formatted;
   } catch {
     return String(iso).slice(0, 10);
   }
 }
 
 /** '1405-1406' stored → «۱۴۰۵–۱۴۰۶» displayed (fa) or as-is (en). */
-export function formatSchoolYear(year, fa = true) {
+export function formatSchoolYear(year: string | null | undefined, fa = true): string {
   if (!year) return '';
   const text = String(year).replace('-', '–');
   return fa ? persianDigits(text) : text;
+}
+
+/**
+ * The school-year label («1405-1406», Latin digits, Mehr→Shahrivar span)
+ * a date belongs to, via the webview's Persian calendar parts. Returns
+ * '' if the calendar is unavailable. Mirrors core/schoolyear.rs.
+ */
+export function currentSchoolYear(at: Date = new Date()): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-u-ca-persian', {
+      year: 'numeric',
+      month: 'numeric',
+    }).formatToParts(at);
+    const year = Number(parts.find((p) => p.type === 'year')?.value);
+    const month = Number(parts.find((p) => p.type === 'month')?.value);
+    if (!Number.isFinite(year) || !Number.isFinite(month) || !year || !month) {
+      return '';
+    }
+    return month >= 7 ? `${year}-${year + 1}` : `${year - 1}-${year}`;
+  } catch {
+    return '';
+  }
 }
