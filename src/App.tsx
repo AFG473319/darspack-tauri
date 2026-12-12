@@ -11,15 +11,20 @@ import LibraryScreen from './components/LibraryScreen';
 import EmptyState from './components/EmptyState';
 import TrashScreen from './components/TrashScreen';
 import SettingsScreen from './components/SettingsScreen';
+import ImportReviewModal, { type ImportReviewItem } from './components/ImportReviewModal';
+import BulkEditModal, { type BulkFields } from './components/BulkEditModal';
 import Icon from './components/Icon';
 import { ThemeContext, type ThemeContextValue } from './lib/theme-context';
 import { KIND_COLORS, tokensFor, type FamilyId, type PaletteMode } from './theme';
 import { stringsFor, type Lang, type Strings } from './i18n';
 import * as api from './lib/api';
+import { currentSchoolYear } from './lib/format';
 import type {
   LibraryFile,
   LibrarySummary,
   ModeSetting,
+  SkippedDuplicate,
+  TrashEntry,
   UpdateFileMetaPayload,
   ViewId,
 } from './lib/types';
@@ -43,6 +48,10 @@ function savePref(key: string, value: string | number): void {
 
 function kebab(name: string): string {
   return name.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
+}
+
+function errMsg(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
 }
 
 function SkeletonList() {
@@ -82,7 +91,14 @@ export default function App() {
   const [error, setError] = useState('');
   const [seeding, setSeeding] = useState(false);
   const [detailId, setDetailId] = useState<number | null>(null);
-  const [trashEntries, setTrashEntries] = useState<import('./lib/types').TrashEntry[] | null>(null);
+  const [trashEntries, setTrashEntries] = useState<TrashEntry[] | null>(null);
+  const [trashTick, setTrashTick] = useState(0);
+  const [importState, setImportState] = useState<{
+    items: ImportReviewItem[];
+    skipped: SkippedDuplicate[];
+    failed: string[];
+  } | null>(null);
+  const [bulkIds, setBulkIds] = useState<number[] | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
 
   const t: Strings = useMemo(() => stringsFor(lang), [lang]);
@@ -113,7 +129,7 @@ export default function App() {
       const list = await api.listFiles();
       setFiles(list);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errMsg(e));
     } finally {
       setLoading(false);
     }
@@ -122,6 +138,14 @@ export default function App() {
   useEffect(() => {
     void boot();
   }, [boot]);
+
+  /** Silent reload after a mutation (no skeleton flash). */
+  const refreshData = useCallback(async (): Promise<LibraryFile[]> => {
+    const [sum, list] = await Promise.all([api.openLibrary(), api.listFiles()]);
+    setSummary(sum);
+    setFiles(list);
+    return list;
+  }, []);
 
   // Persist preferences.
   useEffect(() => savePref('dp-lang', lang), [lang]);
@@ -172,7 +196,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [view]);
+  }, [view, trashTick]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
@@ -212,6 +236,108 @@ export default function App() {
     return updated;
   };
 
+  const handleImport = async (mode: 'files' | 'folder'): Promise<void> => {
+    try {
+      const report = await api.importPickedFiles(mode, currentSchoolYear());
+      if (!report) return;
+      const list = await refreshData();
+      if (report.imported.length > 0) {
+        const byId = new Map(list.map((f) => [f.id, f] as const));
+        const items = report.imported.flatMap((suggestion) => {
+          const file = byId.get(suggestion.fileId);
+          return file ? [{ file, suggestion }] : [];
+        });
+        setView('library');
+        setImportState({ items, skipped: report.skipped, failed: report.failed });
+      } else if (report.skipped.length > 0) {
+        pushToast(
+          `${t.skippedTitle}: ${report.skipped.map((s) => s.name).join('، ')}`,
+          'error',
+        );
+      } else if (report.failed.length > 0) {
+        pushToast(`${t.failedTitle}: ${report.failed.join('، ')}`, 'error');
+      }
+    } catch (e) {
+      pushToast(errMsg(e), 'error');
+    }
+  };
+
+  const handleSaveAllImport = async (
+    payloads: UpdateFileMetaPayload[],
+  ): Promise<void> => {
+    for (const payload of payloads) {
+      await api.updateFileMeta(payload);
+    }
+    await refreshData();
+    setImportState(null);
+    pushToast(t.saved);
+  };
+
+  const handleDeleteFiles = async (ids: number[]): Promise<void> => {
+    try {
+      await api.deleteFiles(ids);
+      setDetailId((prev) => (prev != null && ids.includes(prev) ? null : prev));
+      await refreshData();
+      pushToast(t.movedToTrash);
+    } catch (e) {
+      pushToast(errMsg(e), 'error');
+    }
+  };
+
+  const handleBulkApply = async (fields: BulkFields): Promise<void> => {
+    if (!bulkIds) return;
+    for (const id of bulkIds) {
+      const cur = files.find((f) => f.id === id);
+      if (!cur) continue;
+      await api.updateFileMeta({
+        fileId: id,
+        subjectName:
+          fields.subjectName !== undefined ? fields.subjectName : (cur.subjectName ?? ''),
+        chapter: fields.chapter !== undefined ? fields.chapter : cur.chapter,
+        lesson: fields.lesson !== undefined ? fields.lesson : cur.lesson,
+        kind: fields.kind !== undefined ? fields.kind : cur.kind,
+        schoolYear:
+          fields.schoolYear !== undefined ? fields.schoolYear : cur.schoolYear,
+        note: cur.note,
+        tags: fields.tags !== undefined ? fields.tags : cur.tags,
+      });
+    }
+    await refreshData();
+    setBulkIds(null);
+    pushToast(t.saved);
+  };
+
+  const handleRestoreTrash = async (names: string[]): Promise<void> => {
+    try {
+      await api.restoreTrash(names);
+      await refreshData();
+      setTrashTick((n) => n + 1);
+      pushToast(t.restoredFromTrash);
+    } catch (e) {
+      pushToast(errMsg(e), 'error');
+    }
+  };
+
+  const handlePurgeTrash = async (names: string[]): Promise<void> => {
+    try {
+      await api.purgeTrash(names);
+      setTrashTick((n) => n + 1);
+      pushToast(t.purgedFromTrash);
+    } catch (e) {
+      pushToast(errMsg(e), 'error');
+    }
+  };
+
+  const handleEmptyTrash = async (): Promise<void> => {
+    try {
+      await api.emptyTrash();
+      setTrashTick((n) => n + 1);
+      pushToast(t.trashEmptied);
+    } catch (e) {
+      pushToast(errMsg(e), 'error');
+    }
+  };
+
   const detailFile: LibraryFile | null =
     detailId != null ? files.find((f) => f.id === detailId) ?? null : null;
   const isLibraryView = view === 'library' || view === 'unclassified';
@@ -249,6 +375,26 @@ export default function App() {
                 {summary?.libraryPath ?? '…'}
               </span>
               <span className="topbar-spacer" />
+              {isLibraryView && (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-ghost topbar-add"
+                    onClick={() => void handleImport('folder')}
+                  >
+                    <Icon name="folder-open" size={16} />
+                    <span className="topbar-add-label">{t.addFolder}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary topbar-add"
+                    onClick={() => void handleImport('files')}
+                  >
+                    <Icon name="plus" size={16} />
+                    <span className="topbar-add-label">{t.addFiles}</span>
+                  </button>
+                </>
+              )}
               <span className="topbar-hint">{t.clickFileHint}</span>
               <button
                 type="button"
@@ -299,9 +445,21 @@ export default function App() {
                   ) : loading ? (
                     <SkeletonList />
                   ) : isLibraryView && libraryEmpty ? (
-                    <EmptyState t={t} onSeed={() => void handleSeed()} seeding={seeding} />
+                    <EmptyState
+                      t={t}
+                      onSeed={() => void handleSeed()}
+                      seeding={seeding}
+                      onAddFiles={() => void handleImport('files')}
+                    />
                   ) : view === 'trash' ? (
-                    <TrashScreen t={t} fa={fa} entries={trashEntries} />
+                    <TrashScreen
+                      t={t}
+                      fa={fa}
+                      entries={trashEntries}
+                      onRestore={handleRestoreTrash}
+                      onPurge={handlePurgeTrash}
+                      onEmpty={handleEmptyTrash}
+                    />
                   ) : view === 'settings' ? (
                     <SettingsScreen
                       t={t}
@@ -329,6 +487,9 @@ export default function App() {
                       onCloseDetail={() => setDetailId(null)}
                       onSaveMeta={handleSaveMeta}
                       onJumpToFile={(id: number) => setDetailId(id)}
+                      onDeleteFiles={handleDeleteFiles}
+                      onBulkEdit={(ids: number[]) => setBulkIds(ids)}
+                      onNotify={(msg: string) => pushToast(msg)}
                       onNavigate={setView}
                       query={query}
                       setQuery={setQuery}
@@ -338,6 +499,34 @@ export default function App() {
               </AnimatePresence>
             </main>
           </div>
+
+          <AnimatePresence>
+            {importState && (
+              <ImportReviewModal
+                t={t}
+                fa={fa}
+                items={importState.items}
+                skipped={importState.skipped}
+                failed={importState.failed}
+                subjects={summary?.subjects ?? []}
+                onClose={() => setImportState(null)}
+                onSaveAll={handleSaveAllImport}
+              />
+            )}
+          </AnimatePresence>
+
+          <AnimatePresence>
+            {bulkIds && (
+              <BulkEditModal
+                t={t}
+                fa={fa}
+                count={bulkIds.length}
+                subjects={(summary?.subjects ?? []).map((s) => s.name)}
+                onClose={() => setBulkIds(null)}
+                onApply={handleBulkApply}
+              />
+            )}
+          </AnimatePresence>
 
           <div className="toast-stack" aria-live="polite">
             <AnimatePresence>

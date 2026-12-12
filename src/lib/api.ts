@@ -8,10 +8,13 @@
 // it never touches a real catalog.
 
 import { invoke } from '@tauri-apps/api/core';
-import { matchKey } from './normalize';
+import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { latinDigits, matchKey } from './normalize';
 import { SAMPLE_FILES, type SampleFile } from './sample';
 import type {
   AppInfo,
+  FileKind,
+  ImportReport,
   LibraryFile,
   LibrarySummary,
   SubjectCount,
@@ -93,6 +96,7 @@ function summarize(files: SampleFile[], libraryPath: string): LibrarySummary {
 // --- browser-preview mock state -------------------------------------------
 
 let mockFiles: SampleFile[] = [];
+let mockTrash: { entry: TrashEntry; file: SampleFile }[] = [];
 
 function mockSummary(): LibrarySummary {
   return summarize(mockFiles, '(browser preview)');
@@ -159,5 +163,208 @@ export async function updateFileMeta(payload: UpdateFileMetaPayload): Promise<Li
 
 export async function listTrash(): Promise<TrashEntry[]> {
   if (IS_TAURI) return invoke<TrashEntry[]>('list_trash');
-  return [];
+  return mockTrash.map((m) => m.entry);
+}
+
+/** Move files to the trash. Returns how many were moved. */
+export async function deleteFiles(ids: number[]): Promise<number> {
+  if (IS_TAURI) return invoke<number>('delete_files', { ids });
+  let moved = 0;
+  for (const id of ids) {
+    const idx = mockFiles.findIndex((f) => f.id === id);
+    if (idx < 0) continue;
+    const [file] = mockFiles.splice(idx, 1);
+    let trashName = file.storedName;
+    let n = 1;
+    while (mockTrash.some((m) => m.entry.trashName === trashName)) {
+      trashName = `${file.storedName}~${n}`;
+      n += 1;
+    }
+    mockTrash.push({
+      entry: {
+        trashName,
+        storedName: file.storedName,
+        originalName: file.originalName,
+        subjectName: file.subjectName,
+        kind: file.kind,
+        sizeBytes: file.sizeBytes,
+        deletedAt: new Date().toISOString().slice(0, 19),
+      },
+      file,
+    });
+    moved += 1;
+  }
+  return moved;
+}
+
+/** Restore trash entries (by trash name) into the library. */
+export async function restoreTrash(trashNames: string[]): Promise<number> {
+  if (IS_TAURI) return invoke<number>('restore_trash', { trashNames });
+  let restored = 0;
+  for (const name of trashNames) {
+    const idx = mockTrash.findIndex((m) => m.entry.trashName === name);
+    if (idx < 0) continue;
+    const [item] = mockTrash.splice(idx, 1);
+    mockFiles.push(item.file);
+    restored += 1;
+  }
+  return restored;
+}
+
+/** Permanently delete trash entries (file + sidecar). */
+export async function purgeTrash(trashNames: string[]): Promise<number> {
+  if (IS_TAURI) return invoke<number>('purge_trash', { trashNames });
+  const before = mockTrash.length;
+  mockTrash = mockTrash.filter((m) => !trashNames.includes(m.entry.trashName));
+  return before - mockTrash.length;
+}
+
+/** Permanently delete everything in the trash. */
+export async function emptyTrash(): Promise<number> {
+  if (IS_TAURI) return invoke<number>('empty_trash');
+  const count = mockTrash.length;
+  mockTrash = [];
+  return count;
+}
+
+// --- import ------------------------------------------------------------------
+
+// Simplified filename suggestion for the browser-preview mock only; the
+// installed app always uses the Rust core's full suggest module.
+const MOCK_SUBJECTS = [
+  'ریاضی', 'علوم تجربی', 'زیست‌شناسی', 'شیمی', 'فیزیک', 'فارسی', 'عربی',
+  'دینی', 'انگلیسی', 'مطالعات اجتماعی', 'هنر', 'کار و فناوری',
+];
+
+function mockSuggest(name: string): {
+  subject: string | null;
+  chapter: number | null;
+  lesson: number | null;
+  kind: FileKind | null;
+} {
+  const stem = name.replace(/\.[^.]*$/, '');
+  const key = matchKey(latinDigits(stem));
+  let subject: string | null = null;
+  for (const s of [...MOCK_SUBJECTS].sort((a, b) => b.length - a.length)) {
+    if (key.includes(matchKey(s))) {
+      subject = s;
+      break;
+    }
+  }
+  if (!subject && key.includes(matchKey('علوم'))) subject = 'علوم تجربی';
+  const chapterMatch = key.match(/فصل\s*(\d{1,2})(?!\d)/);
+  const lessonMatch = key.match(/درس\s*(\d{1,2})(?!\d)/);
+  const kindHints: [string, FileKind][] = [
+    ['نمونه سوال', 'نمونه‌سوال'],
+    ['جزوه', 'جزوه'],
+    ['خلاصه', 'جزوه'],
+    ['کاربرگ', 'کاربرگ'],
+    ['تکلیف', 'تکلیف'],
+  ];
+  let kind: FileKind | null = null;
+  for (const [hint, k] of kindHints) {
+    if (key.includes(matchKey(hint))) {
+      kind = k;
+      break;
+    }
+  }
+  return {
+    subject,
+    chapter: chapterMatch ? Number(chapterMatch[1]) : null,
+    lesson: lessonMatch ? Number(lessonMatch[1]) : null,
+    kind,
+  };
+}
+
+function pickBrowserFiles(mode: 'files' | 'folder'): Promise<File[]> {
+  return new Promise((resolve) => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.multiple = true;
+    if (mode === 'folder') input.setAttribute('webkitdirectory', '');
+    input.style.display = 'none';
+    document.body.appendChild(input);
+    input.addEventListener('change', () => {
+      const files = Array.from(input.files ?? []);
+      input.remove();
+      resolve(files);
+    });
+    input.addEventListener('cancel', () => {
+      input.remove();
+      resolve([]);
+    });
+    input.click();
+  });
+}
+
+async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', buffer);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Open the native picker and import the chosen files/folder.
+ * Returns the import report, or null when the picker was cancelled.
+ */
+export async function importPickedFiles(
+  mode: 'files' | 'folder',
+  schoolYear: string,
+): Promise<ImportReport | null> {
+  if (IS_TAURI) {
+    const picked = await openDialog(
+      mode === 'folder' ? { directory: true, multiple: false } : { multiple: true },
+    );
+    if (!picked) return null;
+    const paths = Array.isArray(picked) ? picked : [picked];
+    if (!paths.length) return null;
+    return invoke<ImportReport>('import_files', {
+      paths,
+      schoolYear: schoolYear || null,
+    });
+  }
+
+  const pickedFiles = await pickBrowserFiles(mode);
+  if (!pickedFiles.length) return null;
+  const report: ImportReport = { imported: [], skipped: [], failed: [] };
+  for (const file of pickedFiles) {
+    try {
+      const sha = await sha256Hex(await file.arrayBuffer());
+      const dup = mockFiles.find((f) => f.sha256 === sha);
+      if (dup) {
+        report.skipped.push({ name: file.name, duplicateOf: dup.originalName });
+        continue;
+      }
+      const id = Math.max(0, ...mockFiles.map((f) => f.id)) + 1;
+      const extMatch = file.name.match(/\.[^.]*$/);
+      const storedName = `${String(id).padStart(6, '0')}${extMatch ? extMatch[0] : ''}`;
+      const sug = mockSuggest(file.name);
+      mockFiles.push({
+        id,
+        originalName: file.name,
+        storedName,
+        sizeBytes: file.size,
+        sha256: sha,
+        importedAt: new Date().toISOString().slice(0, 19),
+        subjectId: null,
+        subjectName: null,
+        chapter: sug.chapter,
+        lesson: sug.lesson,
+        schoolYear: schoolYear || null,
+        kind: sug.kind,
+        note: '',
+        tags: [],
+        available: true,
+      });
+      report.imported.push({
+        fileId: id,
+        subject: sug.subject,
+        chapter: sug.chapter,
+        lesson: sug.lesson,
+        kind: sug.kind,
+      });
+    } catch {
+      report.failed.push(file.name);
+    }
+  }
+  return report;
 }

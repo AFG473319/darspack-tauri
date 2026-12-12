@@ -11,10 +11,12 @@ export default function EmptyState({
   t,
   onSeed,
   seeding,
+  onAddFiles,
 }: {
   t: Strings;
   onSeed: () => void;
   seeding: boolean;
+  onAddFiles: () => void;
 }) {
   return (
     <div className="empty-state">
@@ -74,9 +76,19 @@ export default function EmptyState({
         <motion.button
           type="button"
           className="btn btn-primary btn-hero"
+          onClick={onAddFiles}
+          whileHover={{ scale: 1.04 }}
+          whileTap={{ scale: 0.96 }}
+        >
+          <Icon name="upload" size={19} />
+          {t.addFiles}
+        </motion.button>
+        <motion.button
+          type="button"
+          className="btn btn-ghost btn-hero"
           onClick={onSeed}
           disabled={seeding}
-          whileHover={{ scale: 1.04 }}
+          whileHover={{ scale: 1.03 }}
           whileTap={{ scale: 0.96 }}
         >
           <Icon name="sparkles" size={19} />
