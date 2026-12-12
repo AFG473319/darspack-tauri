@@ -22,4 +22,4 @@ chrono = "0.4"
 sha2 = "0.10"
 zip = "2"
 tiny_http = "0.12"
-qrcode = "0.14"
+qrcode = { version = "0.14", features = ["svg"] }

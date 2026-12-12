@@ -49,7 +49,7 @@ const LOCKOUT: Duration = Duration::from_secs(30);
 const SHARE_TTL: Duration = Duration::from_secs(30 * 60);
 const SEARCH_LIMIT: i64 = 300;
 
-const BLOCKED_UPLOAD_EXTS: [&str; 50] = [
+const BLOCKED_UPLOAD_EXTS: &[&str] = &[
     ".exe", ".dll", ".sys", ".drv", ".com", ".scr", ".cpl", ".ocx", ".bat", ".cmd", ".ps1",
     ".psm1", ".psd1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".msi", ".msp",
     ".msm", ".apk", ".appx", ".appxbundle", ".msix", ".msixbundle", ".gadget", ".jar", ".py",
@@ -173,9 +173,17 @@ pub fn start(shared: &LanShared, root: PathBuf) -> Result<LanInfo, String> {
     if g.running {
         return Ok(info_locked(&g));
     }
-    let server = Server::http(("0.0.0.0", 0))
+    // Learn an ephemeral port from a throwaway std listener first
+    // (tiny_http does not expose its bound port).
+    let listener = std::net::TcpListener::bind(("0.0.0.0", 0))
         .map_err(|e| format!("خطا در روشن کردن اشتراک‌گذاری: {e}"))?;
-    let port = server.server_port();
+    let port = listener
+        .local_addr()
+        .map(|a| a.port())
+        .map_err(|e| format!("خطا در روشن کردن اشتراک‌گذاری: {e}"))?;
+    drop(listener);
+    let server = Server::http(("0.0.0.0", port))
+        .map_err(|e| format!("خطا در روشن کردن اشتراک‌گذاری: {e}"))?;
     let stop = Arc::new(AtomicBool::new(false));
     g.running = true;
     g.pin = gen_pin();
@@ -315,11 +323,11 @@ fn int_param(params: &HashMap<String, Vec<String>>, key: &str) -> Option<i64> {
     parse_pos_int(&raw)
 }
 
-fn header<'a>(req: &'a Request, name: &str) -> Option<String> {
+fn header(req: &Request, name: &str) -> Option<String> {
     req.headers()
         .iter()
-        .find(|h| h.field.as_str().eq_ignore_ascii_case(name))
-        .map(|h| h.value.as_str().to_string())
+        .find(|h| h.field.to_string().eq_ignore_ascii_case(name))
+        .map(|h| h.value.to_string())
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -432,7 +440,6 @@ fn open_lib(root: &Path) -> Result<(Library, rusqlite::Connection), String> {
 }
 
 fn handle(req: Request, inner: Arc<Mutex<Inner>>, stop: Arc<AtomicBool>) {
-    let method = *req.method();
     let url = req.url().to_string();
     let (path, query_str) = match url.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
@@ -440,7 +447,7 @@ fn handle(req: Request, inner: Arc<Mutex<Inner>>, stop: Arc<AtomicBool>) {
     };
     let params = parse_query(&query_str);
 
-    match method {
+    match req.method() {
         Method::Get => handle_get(req, &path, &params, &inner, &stop),
         Method::Post => handle_post(req, &path, &params, &inner, &stop),
         _ => send_text(req, 404, "not found"),
@@ -642,9 +649,7 @@ fn parse_range(header_value: &str, size: u64) -> Option<(u64, u64)> {
         if n == 0 {
             return None;
         }
-        (size as u128).saturating_sub(n)
-            .max(0)
-            .min(size as u128),
+        ((size as u128).saturating_sub(n), size as u128 - 1)
     } else if last.is_empty() {
         (parse_num(first)?, size as u128 - 1)
     } else {
@@ -764,29 +769,37 @@ fn serve_file(
         return send_error(req, 500, "db");
     }
 
-    let mut resp = Response::from_reader(
-        Box::new(file.take(length)) as Box<dyn Read + Send>,
-        Some(length),
-    )
-    .with_status_code(status);
-    let add_header = |resp: Response, name: &[u8], value: &[u8]| -> Response {
-        match Header::from_bytes(name, value) {
-            Ok(h) => resp.with_header(h),
-            Err(_) => resp,
+    // Full responses stream from disk; range slices (resume chunks,
+    // usually small) are read into memory.
+    let mut resp = if status == 200 {
+        Response::from_file(file)
+    } else {
+        let mut data = vec![0u8; length as usize];
+        if file.read_exact(&mut data).is_err() {
+            return send_error(req, 500, "db");
         }
-    };
-    resp = add_header(resp, &b"Content-Type"[..], ctype.as_bytes());
+        Response::from_data(data)
+    }
+    .with_status_code(status);
+    if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], ctype.as_bytes()) {
+        resp = resp.with_header(h);
+    }
     let disposition_value =
         format!("{disposition}; filename*=UTF-8''{}", pct_encode_segment(&original_name));
-    resp = add_header(
-        resp,
+    if let Ok(h) = Header::from_bytes(
         &b"Content-Disposition"[..],
         disposition_value.as_bytes(),
-    );
-    resp = add_header(resp, &b"Accept-Ranges"[..], &b"bytes"[..]);
+    ) {
+        resp = resp.with_header(h);
+    }
+    if let Ok(h) = Header::from_bytes(&b"Accept-Ranges"[..], &b"bytes"[..]) {
+        resp = resp.with_header(h);
+    }
     if status == 206 {
         let range_value = format!("bytes {start}-{end}/{size}");
-        resp = add_header(resp, &b"Content-Range"[..], range_value.as_bytes());
+        if let Ok(h) = Header::from_bytes(&b"Content-Range"[..], range_value.as_bytes()) {
+            resp = resp.with_header(h);
+        }
     }
     let _ = stop;
     let _ = req.respond(resp);
@@ -881,7 +894,7 @@ fn stage_upload(
     let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
     let mut hasher = Sha256::new();
     let mut written: usize = 0;
-    let mut reader = req.as_reader();
+    let reader = req.as_reader();
     let mut buffer = [0u8; 64 * 1024];
     let result = loop {
         if stop.load(Ordering::SeqCst) {

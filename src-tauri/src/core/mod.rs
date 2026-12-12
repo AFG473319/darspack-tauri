@@ -10,5 +10,7 @@ pub mod library;
 pub mod normalize;
 pub mod package;
 pub mod schoolyear;
+pub mod search;
 pub mod settings;
 pub mod suggest;
+pub mod sync;
