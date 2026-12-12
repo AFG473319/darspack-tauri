@@ -85,3 +85,41 @@ pub fn seed_sample_library() -> Result<LibrarySummary, String> {
 pub fn list_trash() -> Vec<TrashEntry> {
     Library::default_library().list_trash()
 }
+
+#[tauri::command]
+pub fn import_files(
+    paths: Vec<String>,
+    school_year: Option<String>,
+) -> Result<crate::core::library::ImportReport, String> {
+    let lib = Library::default_library();
+    let mut conn = lib.connect()?;
+    lib.import_paths(&mut conn, &paths, school_year)
+}
+
+#[tauri::command]
+pub fn delete_files(ids: Vec<i64>) -> Result<usize, String> {
+    let lib = Library::default_library();
+    let mut conn = lib.connect()?;
+    lib.delete_files(&mut conn, &ids)
+}
+
+#[tauri::command]
+pub fn restore_trash(trash_names: Vec<String>) -> Result<usize, String> {
+    let lib = Library::default_library();
+    let mut conn = lib.connect()?;
+    lib.restore_trash(&mut conn, &trash_names)
+}
+
+#[tauri::command]
+pub fn purge_trash(trash_names: Vec<String>) -> Result<usize, String> {
+    let lib = Library::default_library();
+    let mut conn = lib.connect()?;
+    lib.purge_trash(&mut conn, &trash_names)
+}
+
+#[tauri::command]
+pub fn empty_trash() -> Result<usize, String> {
+    let lib = Library::default_library();
+    let mut conn = lib.connect()?;
+    lib.empty_trash(&mut conn)
+}
