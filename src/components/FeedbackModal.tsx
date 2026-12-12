@@ -39,11 +39,11 @@ export default function FeedbackModal({
     return () => { cancelled = true; };
   }, [t.feedbackCategories]);
 
-  const draft = () => ({ rating, category, message, contact });
-
   useEffect(() => {
     if (!ready) return;
-    const timer = window.setTimeout(() => { void api.saveFeedbackDraft(draft()); }, 500);
+    const timer = window.setTimeout(() => {
+      void api.saveFeedbackDraft({ rating, category, message, contact });
+    }, 500);
     return () => window.clearTimeout(timer);
   }, [rating, category, message, contact, ready]);
 

@@ -178,6 +178,9 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&base);
         let lib = Library::new(base.join("library"));
+        // ensure the library folder exists (as the app does on boot)
+        let _conn = lib.connect().unwrap();
+        drop(_conn);
         let payload = FeedbackPayload {
             app: "DarsPack".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),

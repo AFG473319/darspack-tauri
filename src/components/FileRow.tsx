@@ -89,7 +89,8 @@ export default function FileRow({
             {file.originalName}
           </span>
           <span className="row-meta">
-            {file.kind} · {metaParts.join(' · ')}
+            {file.kind} {fa ? '، ' : ', '}
+            {metaParts.join(fa ? '، ' : ', ')}
           </span>
         </span>
         <span className="row-side">

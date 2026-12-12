@@ -75,11 +75,12 @@ body {
   margin: 0;
   font-family: 'Vazirmatn', 'Segoe UI', system-ui, sans-serif;
   font-size: 1rem;
+  line-height: 1.65;
   color: var(--text);
-  background:
-    radial-gradient(1100px 520px at 85% -10%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 60%),
-    radial-gradient(900px 600px at -10% 110%, color-mix(in srgb, var(--primary) 16%, transparent), transparent 55%),
-    var(--bg);
+  /* Flat paper, never a gradient wash. A single hairline at the top
+     edge is the only decoration the shell needs. */
+  background: var(--bg);
+  border-top: 3px solid var(--accent);
   overflow: hidden;
 }
 
@@ -264,6 +265,8 @@ a:focus-visible {
 
 /* ---------- sidebar ---------- */
 
+/* The sidebar is the notebook spine: flat paper, a folded band at
+   the top, and a ruled edge where the pages meet the spine. */
 .sidebar {
   width: 16.5rem;
   flex: none;
@@ -271,8 +274,24 @@ a:focus-visible {
   flex-direction: column;
   gap: 1.4rem;
   padding: 1.3rem 1rem 1rem;
-  background: linear-gradient(180deg, color-mix(in srgb, var(--surface) 82%, transparent), color-mix(in srgb, var(--bg) 60%, transparent));
-  border-inline-end: 1px solid var(--border-soft);
+  background: var(--surface);
+  border-inline-end: 1px solid var(--border);
+  box-shadow: inset -8px 0 18px -18px var(--text);
+  position: relative;
+}
+.sidebar::before {
+  content: '';
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 3px;
+  width: 1px;
+  background: repeating-linear-gradient(
+    to bottom,
+    var(--border-soft) 0,
+    var(--border-soft) 4px,
+    transparent 4px,
+    transparent 9px
+  );
 }
 
 .brand {
@@ -291,8 +310,7 @@ a:focus-visible {
   width: 2.9rem;
   height: 2.9rem;
   display: block;
-  border-radius: 0.85rem;
-  box-shadow: 0 8px 20px -10px rgba(0, 0, 0, 0.55);
+  border-radius: 0.55rem;
 }
 
 .brand-name {
@@ -337,13 +355,27 @@ a:focus-visible {
   font-weight: 600;
 }
 
+/* Active item = a saffron bookmark tab on the spine edge, not a
+   rounded selection chip. */
 .nav-pill {
   position: absolute;
-  inset: 0;
-  border-radius: 0.8rem;
-  background: var(--selection);
-  border: 1px solid var(--border);
+  inset-block: 0.1rem;
+  inset-inline-end: -1rem;
+  width: 0.35rem;
+  border-radius: 0.25rem 0 0 0.25rem;
+  background: var(--accent);
   z-index: 0;
+}
+.nav-item.active::after {
+  content: '';
+  position: absolute;
+  inset-inline-end: -1rem;
+  top: calc(50% - 0.55rem);
+  width: 0.45rem;
+  height: 1.1rem;
+  background: var(--accent);
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 72%, 0 100%);
+  z-index: 2;
 }
 
 .nav-item-icon,
@@ -502,69 +534,61 @@ select {
   font-size: 0.9rem;
 }
 
+/* A ledger strip: one row of figures separated by rules, not a
+   grid of identical rounded cards. */
 .stat-row {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(11.5rem, 1fr));
-  gap: 0.8rem;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
   margin-top: 1.3rem;
+  border-block: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface) 50%, transparent);
 }
 
 .stat-card {
   display: flex;
-  align-items: center;
-  gap: 0.85rem;
-  padding: 1rem 1.1rem;
-  border-radius: 1.1rem;
-  border: 1px solid var(--border-soft);
-  background: linear-gradient(160deg, var(--surface), color-mix(in srgb, var(--surface2) 60%, var(--surface)));
+  align-items: baseline;
+  gap: 0.7rem;
+  padding: 0.8rem 1.1rem;
+  border: 0;
+  border-inline-end: 1px solid var(--border-soft);
+  background: transparent;
   text-align: start;
   font: inherit;
   color: inherit;
 }
-.stat-card.clickable {
-  cursor: pointer;
-}
-.stat-card.clickable:hover {
-  border-color: var(--accent);
-}
-.stat-card:disabled {
-  cursor: default;
-}
+.stat-card:last-child { border-inline-end: 0; }
+.stat-card.clickable { cursor: pointer; }
+.stat-card.clickable:hover { color: var(--accent); }
+.stat-card:disabled { cursor: default; }
 
 .stat-icon {
-  width: 2.7rem;
-  height: 2.7rem;
+  display: inline-flex;
   flex: none;
-  display: grid;
-  place-items: center;
-  border-radius: 0.85rem;
-  background: var(--accent-soft);
   color: var(--accent);
+  opacity: 0.85;
 }
 
 .stat-main {
   display: flex;
-  flex-direction: column;
+  align-items: baseline;
+  gap: 0.5rem;
   min-width: 0;
 }
 
 .stat-value {
-  font-size: 1.45rem;
+  font-size: 1.3rem;
   font-weight: 700;
   line-height: 1.25;
+  font-variant-numeric: tabular-nums;
 }
 
 .stat-label {
   color: var(--muted);
-  font-size: 0.85rem;
+  font-size: 0.82rem;
 }
 
 .stat-hint {
-  margin-inline-start: auto;
-  color: var(--faint);
-  font-size: 0.72rem;
-  max-width: 7rem;
-  line-height: 1.5;
+  display: none;
 }
 
 .toolbar {
@@ -579,10 +603,11 @@ select {
   display: flex;
   align-items: center;
   gap: 0.6rem;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 1rem;
-  padding: 0.7rem 1rem;
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid var(--border);
+  border-radius: 0;
+  padding: 0.5rem 0.2rem;
   color: var(--faint);
 }
 .search-box:focus-within {
@@ -599,10 +624,9 @@ select {
 }
 .search-bar {
   position: absolute;
-  inset-inline: 1rem;
-  bottom: -1px;
+  inset-inline: 0;
+  bottom: -2px;
   height: 2px;
-  border-radius: 2px;
   background: var(--accent);
   transform: scaleX(0);
   transform-origin: inline-start;
@@ -625,27 +649,26 @@ select {
   flex-wrap: wrap;
 }
 
+/* Kind stamps: flat ink marks with a left rule, not pills. */
 .chip {
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;
-  padding: 0.42rem 0.85rem;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--surface);
+  padding: 0.25rem 0.6rem;
+  border: 0;
+  border-inline-start: 3px solid transparent;
+  border-radius: 0;
+  background: transparent;
   color: var(--muted);
   font-size: 0.88rem;
   font-weight: 500;
   cursor: pointer;
 }
-.chip:hover {
-  color: var(--text);
-  border-color: var(--accent);
-}
+.chip:hover { color: var(--text); }
 .chip.on {
-  background: var(--accent-soft);
-  border-color: var(--accent);
-  color: var(--accent);
+  border-inline-start-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  color: var(--text);
   font-weight: 700;
 }
 
@@ -744,33 +767,32 @@ select {
 
 /* ruled file list */
 
+/* The list is a ruled page: a red ink margin line on the start side,
+   one hairline per row, no boxes. */
 .file-rows {
   list-style: none;
   margin: 1.2rem 0 0;
-  padding: 0;
-  background: var(--surface);
-  border: 1px solid var(--border-soft);
-  border-radius: 1.15rem;
-  overflow: hidden;
+  padding: 0 0 0 1.1rem;
+  border-inline-start: 2px solid color-mix(in srgb, var(--danger) 45%, var(--border));
+  background: transparent;
 }
 
 .file-row {
   display: flex;
   align-items: stretch;
   border-bottom: 1px solid var(--border-soft);
-  background: var(--surface);
+  background: transparent;
 }
-.file-row:last-child {
-  border-bottom: 0;
-}
+.file-row:last-child { border-bottom: 0; }
 .file-row:hover {
-  background: color-mix(in srgb, var(--surface2) 45%, var(--surface));
+  background: color-mix(in srgb, var(--surface) 55%, transparent);
 }
 .file-row.is-checked {
-  background: color-mix(in srgb, var(--accent-soft) 45%, var(--surface));
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
 }
 .file-row.is-active {
-  background: var(--selection);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 .file-row.is-missing .row-name {
   color: var(--faint);
@@ -868,6 +890,8 @@ select {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+.row-meta::first-letter { font-variant-numeric: tabular-nums; }
 
 .row-side {
   flex: none;
@@ -1002,8 +1026,9 @@ select {
   overflow: hidden;
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 1.3rem;
-  box-shadow: var(--shadow);
+  border-inline-start: 3px solid var(--accent);
+  border-radius: 0.25rem;
+  box-shadow: 0 30px 80px -30px rgba(0, 0, 0, 0.7);
   z-index: 30;
 }
 
@@ -1013,12 +1038,8 @@ select {
   align-items: flex-start;
   gap: 0.8rem;
   padding: 1rem 1.25rem;
-  background: linear-gradient(
-    180deg,
-    var(--surface2),
-    color-mix(in srgb, var(--surface2) 55%, var(--surface))
-  );
-  border-bottom: 1px solid var(--border-soft);
+  background: var(--surface2);
+  border-bottom: 1px solid var(--border);
 }
 
 .detail-scroll {
@@ -1402,10 +1423,11 @@ select {
 
 .settings-card {
   margin-top: 1.4rem;
-  padding: 1.4rem 1.5rem 1.6rem;
-  border-radius: 1.3rem;
-  border: 1px solid var(--border-soft);
-  background: var(--surface);
+  padding: 1.2rem 1.4rem 1.4rem;
+  border: 0;
+  border-top: 2px solid var(--border);
+  border-radius: 0;
+  background: color-mix(in srgb, var(--surface) 55%, transparent);
 }
 
 .settings-heading {
@@ -1834,27 +1856,40 @@ select {
   backdrop-filter: blur(3px);
 }
 
+/* Dialogs are paper sheets with a folded corner, not rounded cards. */
 .modal-panel {
   width: min(46rem, 94vw);
   max-height: 88vh;
   display: flex;
   flex-direction: column;
+  position: relative;
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 1.3rem;
-  box-shadow: var(--shadow);
+  border-radius: 0.3rem;
+  box-shadow: 0 30px 80px -30px rgba(0, 0, 0, 0.7);
   overflow: hidden;
+}
+.modal-panel::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  inset-inline-end: 0;
+  width: 1.6rem;
+  height: 1.6rem;
+  background: linear-gradient(
+    225deg,
+    var(--bg) 49%,
+    var(--border) 50%,
+    var(--surface2) 100%
+  );
+  clip-path: polygon(100% 0, 100% 100%, 0 0);
 }
 
 .modal-head {
   flex: none;
   padding: 1.1rem 1.4rem;
-  border-bottom: 1px solid var(--border-soft);
-  background: linear-gradient(
-    180deg,
-    var(--surface2),
-    color-mix(in srgb, var(--surface2) 60%, var(--surface))
-  );
+  border-bottom: 1px solid var(--border);
+  background: var(--surface2);
 }
 
 .modal-title {
