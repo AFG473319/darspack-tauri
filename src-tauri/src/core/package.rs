@@ -312,7 +312,7 @@ fn export_with_extras(
             let arc = if stored_names {
                 format!("files/{}", row.stored_name)
             } else {
-                format!("files/{kept:03d} - {}", safe_name(&row.entry.name))
+                format!("files/{kept:03} - {}", safe_name(&row.entry.name))
             };
             writer.start_file(&arc, options).map_err(err_text)?;
             let mut src_file = std::fs::File::open(&src).map_err(err_text)?;
