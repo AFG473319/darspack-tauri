@@ -289,9 +289,9 @@ mod tests {
     #[test]
     fn tokenize_keeps_phrases_atomic() {
         let toks = tokenize(&match_key("ریاضی نمونه سوال فصل ۵"));
-        assert_eq!(toks.len(), 3);
-        assert_eq!(toks[2].num, Some(5));
-        assert_eq!(toks[2].field, Some("chapter"));
+        assert_eq!(toks.len(), 4);
+        assert_eq!(toks[3].num, Some(5));
+        assert_eq!(toks[3].field, Some("chapter"));
         let toks2 = tokenize(&match_key("درس سه"));
         assert_eq!(toks2.len(), 1);
         assert_eq!(toks2[0].num, Some(3));

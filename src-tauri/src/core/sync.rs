@@ -491,7 +491,7 @@ mod tests {
         let meta = SyncMeta {
             subject: Some("مطالعات اجتماعی".to_string()),
             chapter: Some(2),
-            kind: Some("جزوه".to_string()),
+            kind: Some("سایر".to_string()),
             school_year: Some("1405-1406".to_string()),
             note: Some("از گوشی".to_string()),
             tags: vec!["مهم".to_string()],

@@ -1592,7 +1592,7 @@ mod tests {
         let resp = raw_http(
             info.port,
             &format!(
-                "GET /api/search?q=ریاضی&pin={} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+                "GET /api/search?q=%D8%B1%DB%8C%D8%A7%D8%B6%DB%8C&pin={} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
                 info.pin
             ),
         );
