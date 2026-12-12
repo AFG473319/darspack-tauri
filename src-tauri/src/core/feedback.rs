@@ -8,7 +8,6 @@
 
 use crate::core::library::Library;
 use crate::core::settings::{platform_config_dir, AppSettings};
-use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::Write;
@@ -58,7 +57,6 @@ fn read_json(path: &Path, default: Value) -> Value {
 /// failure. `endpoint_override` comes from settings.json (empty = off).
 pub async fn submit_feedback(
     lib: &Library,
-    conn: &Connection,
     payload: &FeedbackPayload,
     endpoint_override: Option<String>,
     form_url: Option<String>,
@@ -76,8 +74,6 @@ pub async fn submit_feedback(
         arr.push(serde_json::json!({"payload": value.clone(), "mirrored": saved}));
     }
     let queued = std::fs::write(&pending_path, serde_json::to_string_pretty(&pending).unwrap_or_default()).is_ok();
-
-    let _ = crate::core::db::log(conn, "feedback", &payload.category);
 
     // 3. Post in the background (when configured).
     let endpoint = endpoint_override
@@ -182,7 +178,6 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&base);
         let lib = Library::new(base.join("library"));
-        let mut conn = lib.connect().unwrap();
         let payload = FeedbackPayload {
             app: "DarsPack".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -195,7 +190,7 @@ mod tests {
         // No endpoint configured for this temp app config → local-only.
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let result = rt
-            .block_on(submit_feedback(&lib, &conn, &payload, Some(String::new()), None))
+            .block_on(submit_feedback(&lib, &payload, Some(String::new()), None))
             .unwrap();
         assert!(result.saved_locally);
         assert!(!result.posted);

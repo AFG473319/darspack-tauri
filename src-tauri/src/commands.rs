@@ -249,11 +249,15 @@ pub async fn submit_feedback(
     payload: crate::core::feedback::FeedbackPayload,
 ) -> Result<crate::core::feedback::FeedbackResult, String> {
     let lib = lib_for(&app)?;
-    let conn = lib.connect()?;
+    // Log first on a short-lived connection (rusqlite's Connection is
+    // not Send, so no reference to it may live across the POST await).
+    {
+        let conn = lib.connect()?;
+        let _ = crate::core::db::log(&conn, "feedback", &payload.category);
+    }
     let settings = AppSettings::load(&config_dir(&app)?);
     crate::core::feedback::submit_feedback(
         &lib,
-        &conn,
         &payload,
         settings.feedback_endpoint,
         settings.feedback_form_url,
@@ -273,7 +277,11 @@ pub fn save_feedback_draft(app: tauri::AppHandle, draft: serde_json::Value) -> R
 
 #[tauri::command]
 pub fn clear_feedback_draft(app: tauri::AppHandle) {
-    crate::core::feedback::clear_draft(lib_for(&app).map(|l| l.root().to_path_buf()).unwrap_or_default());
+    let root = match lib_for(&app) {
+        Ok(lib) => lib.root().to_path_buf(),
+        Err(_) => return,
+    };
+    crate::core::feedback::clear_draft(&root);
 }
 
 /// The opt-in content-detection setting (off by default).
@@ -336,12 +344,14 @@ pub fn relocate_library(app: tauri::AppHandle, dest: String) -> Result<String, S
         let mut stmt = conn
             .prepare("SELECT stored_name, sha256 FROM files")
             .map_err(|e| e.to_string())?;
-        stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?
+        let collected = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        collected
     };
     for (stored_name, expected_sha) in &rows {
         let src = src_files.join(stored_name);
