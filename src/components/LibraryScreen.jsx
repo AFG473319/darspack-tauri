@@ -244,7 +244,7 @@ export default function LibraryScreen({
             initial="hidden"
             animate="show"
           >
-            <AnimatePresence mode="popLayout">
+            <AnimatePresence>
               {visible.map((file) => (
                 <FileRow
                   key={file.id}
