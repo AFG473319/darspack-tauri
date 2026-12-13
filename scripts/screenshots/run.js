@@ -57,7 +57,7 @@ async function capture(page, scenario, variant, origin) {
     const focused = await page.evaluate(
       `document.activeElement === document.querySelector(${JSON.stringify(scenario.focused)})`,
     );
-    if (!focused) throw page.describe(`${scenario.focused} does not have the focus.`, scenario.focused);
+    if (!focused) throw await page.describe(`${scenario.focused} does not have the focus.`, scenario.focused);
   }
   await sleep(scenario.settle ?? 300);
   await page.hideExtras({ keepBanner: scenario.banner });

@@ -140,14 +140,14 @@ export class Page {
     await until(() => this.exists(selector).then((found) => (found !== gone ? true : undefined), () => undefined), {
       timeoutMs,
       what: gone ? `${selector} to disappear` : `${selector}`,
-    }).catch((error) => {
-      throw this.describe(error.message, selector);
+    }).catch(async (error) => {
+      throw await this.describe(error.message, selector);
     });
   }
 
   /** An error that says what the page showed instead. */
-  describe(problem, wanted) {
-    return Object.assign(new Error(problem), { wanted, page: this.snapshot() });
+  async describe(problem, wanted) {
+    return Object.assign(new Error(problem), { wanted, page: await this.snapshot() });
   }
 
   async snapshot() {
@@ -168,7 +168,14 @@ export class Page {
   /** The centre of the first element a target matches, in page pixels. */
   async locate(target) {
     const spec = typeof target === 'string' ? { css: target } : target;
-    const found = await this.evaluate(`(() => {
+    const what = [spec.css, spec.text !== undefined ? `with text ${JSON.stringify([].concat(spec.text))}` : '', spec.has !== undefined ? `containing ${JSON.stringify([].concat(spec.has))}` : '', spec.index != null ? `number ${spec.index}` : ''].filter(Boolean).join(' ');
+    // A step often aims at a screen that is still mounting after the
+    // previous click (a view transition, a lazy list), so wait for the
+    // element to appear instead of failing on the first look.
+    let missing = null;
+    const found = await until(
+      () =>
+        this.evaluate(`(() => {
       const spec = ${JSON.stringify(spec)};
       const squash = (s) => (s ?? '').replace(/\\s+/g, ' ').trim();
       const shown = (el) => {
@@ -190,10 +197,17 @@ export class Page {
       el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
       const r = el.getBoundingClientRect();
       return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-    })()`);
-    if (found.missing) {
-      const what = [spec.css, spec.text !== undefined ? `with text ${JSON.stringify([].concat(spec.text))}` : '', spec.has !== undefined ? `containing ${JSON.stringify([].concat(spec.has))}` : '', spec.index != null ? `number ${spec.index}` : ''].filter(Boolean).join(' ');
-      throw this.describe(`No element matches ${what}: ${found.shown} of ${found.matching} are shown.`, what);
+    })()`).catch(() => undefined).then((result) => {
+          if (!result || result.missing) {
+            if (result) missing = result;
+            return undefined;
+          }
+          return result;
+        }),
+      { timeoutMs: 4000, everyMs: 75, what: `${what} to appear` },
+    ).catch(() => undefined);
+    if (!found) {
+      throw await this.describe(`No element matches ${what}: ${missing?.shown ?? 0} of ${missing?.matching ?? 0} are shown.`, what);
     }
     return found;
   }
@@ -310,19 +324,33 @@ export class Page {
   async drop(target) {
     const point = await this.locate(target);
     const files = this.sampleFiles ?? [];
+    const names = files.map((file) => file.split(/[\\/]/).pop());
+    // A probe records whether a drop event reaches the page, so the
+    // synthetic fallback below runs only when the real one did nothing
+    // (a lone drop command, with no drag session before it, is ignored).
+    await this.evaluate(`(() => {
+      window.__shotDrop = false;
+      document.addEventListener('drop', () => { window.__shotDrop = true; }, { once: true, capture: true });
+    })()`).catch(() => undefined);
     const data = { items: [], files, dragOperationsMask: 1 };
-    await this.client.send('Input.dispatchDragEvent', { type: 'drop', ...point, data }).catch((error) => {
-      this.notes.push(`Input.dispatchDragEvent drop: ${error.message}`);
-      return this.evaluate(`(() => {
+    for (const type of ['dragEnter', 'dragOver', 'drop']) {
+      await this.client.send('Input.dispatchDragEvent', { type, ...point, data }).catch((error) => {
+        this.notes.push(`Input.dispatchDragEvent ${type}: ${error.message}`);
+      });
+    }
+    await sleep(300);
+    const seen = await this.evaluate('window.__shotDrop === true').catch(() => false);
+    if (!seen) {
+      await this.evaluate(`(() => {
         const el = document.querySelector('.library-wrap');
         const dataTransfer = new DataTransfer();
-        for (const name of ${JSON.stringify(files.map((file) => file.split(/[\\\\/]/).pop()))}) {
+        for (const name of ${JSON.stringify(names)}) {
           dataTransfer.items.add(new File(['sample'], name));
         }
         el.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, clientX: ${point.x}, clientY: ${point.y}, dataTransfer }));
       })()`);
-    });
-    await sleep(300);
+      await sleep(300);
+    }
   }
 
   async hideExtras({ keepBanner = false }) {
