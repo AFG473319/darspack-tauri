@@ -59,6 +59,47 @@ pub fn list_files(app: tauri::AppHandle) -> Result<Vec<FileRow>, String> {
     lib.list_files(&conn)
 }
 
+/// Hand one stored file to the OS default viewer (double-click in the
+/// file manager, like the Python app). The row must exist and the
+/// stored copy must be on disk; opening is fire-and-forget.
+#[tauri::command]
+pub fn open_file(app: tauri::AppHandle, file_id: i64) -> Result<(), String> {
+    let lib = lib_for(&app)?;
+    let conn = lib.connect()?;
+    let row = lib
+        .list_files(&conn)?
+        .into_iter()
+        .find(|f| f.id == file_id)
+        .ok_or_else(|| "این فایل در کتابخانه پیدا نشد.".to_string())?;
+    let path = lib.root().join("files").join(&row.stored_name);
+    if !path.is_file() {
+        return Err("فایل روی دیسک پیدا نشد؛ شاید جابه‌جا شده است.".to_string());
+    }
+    open_with_default_viewer(&path)
+}
+
+fn open_with_default_viewer(path: &std::path::Path) -> Result<(), String> {
+    let spawn_error = |e: std::io::Error| format!("باز کردن فایل ممکن نشد: {e}");
+    if cfg!(target_os = "windows") {
+        // rundll32's FileProtocolHandler opens the path with its
+        // registered handler; std quotes the argument, so spaces and
+        // '&' in library paths stay literal.
+        std::process::Command::new("rundll32")
+            .arg("url.dll,FileProtocolHandler")
+            .arg(path)
+            .spawn()
+            .map_err(spawn_error)?;
+    } else if cfg!(target_os = "linux") {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map_err(spawn_error)?;
+    } else {
+        return Err("باز کردن فایل در این سیستم‌عامل پشتیبانی نمی‌شود.".to_string());
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub fn update_file_meta(

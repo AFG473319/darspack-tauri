@@ -168,6 +168,11 @@ export async function updateFileMeta(payload: UpdateFileMetaPayload): Promise<Li
   return updated;
 }
 
+/** Open one stored file in the OS default viewer (installed app only). */
+export async function openFile(fileId: number): Promise<void> {
+  if (IS_TAURI) await invoke('open_file', { fileId });
+}
+
 export async function listTrash(): Promise<TrashEntry[]> {
   if (IS_TAURI) return invoke<TrashEntry[]>('list_trash');
   return mockTrash.map((m) => m.entry);

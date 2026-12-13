@@ -395,6 +395,14 @@ export default function App() {
     pushToast(t.saved);
   };
 
+  const handleOpenFile = async (file: LibraryFile): Promise<void> => {
+    try {
+      await api.openFile(file.id);
+    } catch (e) {
+      pushToast(errMsg(e), 'error');
+    }
+  };
+
   const handleDeleteFiles = async (ids: number[]): Promise<void> => {
     try {
       await api.deleteFiles(ids);
@@ -761,6 +769,7 @@ export default function App() {
                       summary={summary}
                       detailFile={detailFile}
                       onOpenFile={(file: LibraryFile) => setDetailId(file.id)}
+                      onOpenFileExternal={(file: LibraryFile) => void handleOpenFile(file)}
                       onCloseDetail={() => setDetailId(null)}
                       onSaveMeta={handleSaveMeta}
                       onJumpToFile={(id: number) => setDetailId(id)}

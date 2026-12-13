@@ -76,6 +76,7 @@ export default function LibraryScreen({
   summary,
   detailFile,
   onOpenFile,
+  onOpenFileExternal,
   onCloseDetail,
   onSaveMeta,
   onJumpToFile,
@@ -101,6 +102,8 @@ export default function LibraryScreen({
   summary: LibrarySummary | null;
   detailFile: LibraryFile | null;
   onOpenFile: (file: LibraryFile) => void;
+  /** Open the stored file in the OS default viewer. */
+  onOpenFileExternal: (file: LibraryFile) => void;
   onCloseDetail: () => void;
   onSaveMeta: (payload: UpdateFileMetaPayload) => Promise<LibraryFile>;
   onJumpToFile: (id: number) => void;
@@ -423,6 +426,7 @@ export default function LibraryScreen({
                   active={detailFile?.id === file.id}
                   onToggleCheck={toggleCheck}
                   onOpen={onOpenFile}
+                  onOpenExternal={onOpenFileExternal}
                   onContextMenu={openMenu}
                 />
               ))}
@@ -509,6 +513,7 @@ export default function LibraryScreen({
             subjects={summary?.subjects ?? []}
             libraryPath={summary?.libraryPath ?? ''}
             onClose={onCloseDetail}
+            onOpenExternal={onOpenFileExternal}
             onSave={onSaveMeta}
             onJump={onJumpToFile}
             onDelete={(f) => {
@@ -527,6 +532,17 @@ export default function LibraryScreen({
             y={menu.y}
             onClose={() => setMenu(null)}
           >
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                onOpenFileExternal(menuFile);
+                setMenu(null);
+              }}
+            >
+              <Icon name="external-link" size={15} />
+              {t.openFile}
+            </button>
             <button
               type="button"
               className="ctx-item"

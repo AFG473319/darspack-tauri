@@ -45,6 +45,7 @@ export default function DetailPane({
   subjects,
   libraryPath,
   onClose,
+  onOpenExternal,
   onSave,
   onJump,
   onDelete,
@@ -56,6 +57,8 @@ export default function DetailPane({
   subjects: SubjectCount[];
   libraryPath: string;
   onClose: () => void;
+  /** Open the stored file in the OS default viewer. */
+  onOpenExternal?: (file: LibraryFile) => void;
   onSave: (payload: UpdateFileMetaPayload) => Promise<LibraryFile>;
   onJump: (id: number) => void;
   onDelete: (file: LibraryFile) => void | Promise<void>;
@@ -143,6 +146,17 @@ export default function DetailPane({
       </div>
 
       <div className="detail-scroll">
+        {onOpenExternal && (
+          <button
+            type="button"
+            className="btn btn-ghost detail-open"
+            onClick={() => onOpenExternal(file)}
+          >
+            <Icon name="external-link" size={16} />
+            {t.openFile}
+          </button>
+        )}
+
         {issue.duplicateIds.length > 0 && (
           <div className="flag-box flag-box-dup">
             <div className="flag-box-title">

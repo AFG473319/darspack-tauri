@@ -41,7 +41,9 @@ tests (Rust)          inline #[cfg(test)] modules, mirroring Python test names
 - **Commands are stateless per call.** Each command opens the catalog at
   the default library path, ensures the schema (create-if-missing +
   ordered migrations via `PRAGMA user_version`, currently v2), runs its
-  query, and closes. A library is tens of thousands of rows at most;
+  query, and closes.
+- **Opening a file** (`open_file`) resolves the stored path, checks the
+  copy exists, and hands it to the OS default viewer. A library is tens of thousands of rows at most;
   correctness and simplicity beat connection pooling here.
 - **The catalog is the same SQLite database.** Same tables
   (`subjects`, `teachers`, `files`, `tags`, `file_tags`, `activity_log`,

@@ -11,6 +11,7 @@ pub fn run() {
             commands::app_info,
             commands::open_library,
             commands::list_files,
+            commands::open_file,
             commands::update_file_meta,
             commands::seed_sample_library,
             commands::list_trash,

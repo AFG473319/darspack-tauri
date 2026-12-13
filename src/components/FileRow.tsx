@@ -36,6 +36,7 @@ export default function FileRow({
   index = 0,
   onToggleCheck,
   onOpen,
+  onOpenExternal,
   onContextMenu,
 }: {
   file: LibraryFile;
@@ -47,6 +48,8 @@ export default function FileRow({
   index?: number;
   onToggleCheck: (id: number) => void;
   onOpen: (file: LibraryFile) => void;
+  /** Double-click opens the stored file in the OS default viewer. */
+  onOpenExternal?: (file: LibraryFile) => void;
   onContextMenu?: (file: LibraryFile, e: ReactMouseEvent) => void;
 }) {
   const metaParts: string[] = [];
@@ -94,7 +97,12 @@ export default function FileRow({
         )}
       </button>
 
-      <button type="button" className="row-main" onClick={() => onOpen(file)}>
+      <button
+        type="button"
+        className="row-main"
+        onClick={() => onOpen(file)}
+        onDoubleClick={() => onOpenExternal?.(file)}
+      >
         <KindTile kind={file.kind ?? 'سایر'} />
         <span className="row-text">
           <span className="row-name" title={file.originalName}>
