@@ -39,7 +39,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::core::db;
 use crate::core::library::Library;
-use crate::core::normalize::latin_digits;
+use crate::core::normalize::{latin_digits, match_key};
 use crate::core::search;
 use crate::core::sync::{self, SyncMeta};
 
@@ -867,12 +867,14 @@ fn handle_post(
 }
 
 fn upload_basename(name: &str) -> String {
-    let base = name
+    let cleaned: String = name
         .split(['/', '\\'])
         .last()
         .unwrap_or("")
-        .trim()
-        .to_string();
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let base = cleaned.trim().to_string();
     if base.is_empty() {
         "upload.bin".to_string()
     } else {
@@ -880,27 +882,68 @@ fn upload_basename(name: &str) -> String {
     }
 }
 
+/// The on-disk name for a staged upload. The sender's name with the
+/// characters the local filesystem cannot hold (Windows-reserved or
+/// control characters) replaced, and no trailing dots/spaces — the
+/// catalog row still gets the exact sender name afterwards (see
+/// `set_original_name`), this only shapes the temp file.
+fn staging_file_name(name: &str) -> String {
+    let replaced: String = upload_basename(name)
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = replaced.trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        "upload.bin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Unique staging path for one upload: a fresh directory per upload
+/// holding the file under its (filesystem-safe) sender name, so the
+/// import sees the real name — not a generated temp name.
+fn staging_path(name: &str, unique: u64) -> PathBuf {
+    std::env::temp_dir()
+        .join(format!("darspack-upload-{}-{unique}", std::process::id()))
+        .join(staging_file_name(name))
+}
+
+/// Remove a staged upload file and its staging directory.
+fn remove_stage(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    if let Some(dir) = path.parent() {
+        let ours = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().starts_with("darspack-upload-"))
+            .unwrap_or(false);
+        if ours {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+/// Store the sender's exact original name on the imported row. The
+/// staging file's on-disk name is filesystem-safe but may differ in
+/// reserved characters; the catalog name must be the sender's, byte
+/// for byte (mirrors the Python server's `display_name` on import).
+fn set_original_name(conn: &rusqlite::Connection, file_id: i64, name: &str) {
+    let _ = conn.execute(
+        "UPDATE files SET original_name = ?1, name_norm = ?2 WHERE id = ?3",
+        params![name, match_key(name), file_id],
+    );
+}
+
 fn extension_of(name: &str) -> String {
     match name.rfind('.') {
         Some(dot) if dot > 0 => name[dot..].to_lowercase(),
         _ => String::new(),
-    }
-}
-
-fn safe_suffix(name: &str) -> String {
-    let ext = match name.rfind('.') {
-        Some(dot) if dot > 0 => &name[dot..],
-        _ => "",
-    };
-    let cleaned: String = ext
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        .take(16)
-        .collect();
-    if cleaned.is_empty() {
-        ".bin".to_string()
-    } else {
-        cleaned
     }
 }
 
@@ -913,13 +956,17 @@ fn stage_upload(
     use std::sync::atomic::AtomicU64;
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let tmp = std::env::temp_dir().join(format!(
-        "darspack-upload-{}-{}{}",
-        std::process::id(),
-        n,
-        safe_suffix(name)
-    ));
-    let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    let tmp = staging_path(name, n);
+    if let Some(dir) = tmp.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let mut out = match std::fs::File::create(&tmp) {
+        Ok(f) => f,
+        Err(e) => {
+            remove_stage(&tmp);
+            return Err(e.to_string());
+        }
+    };
     let mut hasher = Sha256::new();
     let mut written: usize = 0;
     let reader = req.as_reader();
@@ -950,11 +997,11 @@ fn stage_upload(
             Ok((tmp, digest))
         }
         Ok(()) => {
-            let _ = std::fs::remove_file(&tmp);
+            remove_stage(&tmp);
             Err("incomplete".to_string())
         }
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
+            remove_stage(&tmp);
             Err(e)
         }
     }
@@ -1008,7 +1055,7 @@ fn handle_browser_upload(
     let mut conn = match lib.connect() {
         Ok(c) => c,
         Err(_) => {
-            let _ = std::fs::remove_file(&tmp_path);
+            remove_stage(&tmp_path);
             return send_error(req, 500, "db");
         }
     };
@@ -1019,13 +1066,14 @@ fn handle_browser_upload(
         false,
         false,
     );
-    let _ = std::fs::remove_file(&tmp_path);
+    remove_stage(&tmp_path);
     let report = match report {
         Ok(r) => r,
         Err(_) => return send_error(req, 500, "import"),
     };
 
     let (status, message) = if let Some(imported) = report.imported.first() {
+        set_original_name(&conn, imported.file_id, &name);
         if let Some(kind) = &resolved_kind {
             let _ = conn.execute(
                 "UPDATE files SET kind = ?1 WHERE id = ?2",
@@ -1091,7 +1139,7 @@ fn handle_sync_upload(
         Err(_) => return send_error(req, 507, "space"),
     };
     if computed_sha != expected_sha {
-        let _ = std::fs::remove_file(&tmp_path);
+        remove_stage(&tmp_path);
         return send_error(req, 400, "sha mismatch");
     }
 
@@ -1112,7 +1160,7 @@ fn handle_sync_upload(
     let mut conn = match lib.connect() {
         Ok(c) => c,
         Err(_) => {
-            let _ = std::fs::remove_file(&tmp_path);
+            remove_stage(&tmp_path);
             return send_error(req, 500, "db");
         }
     };
@@ -1133,10 +1181,11 @@ fn handle_sync_upload(
             false,
             false,
         );
-        let _ = std::fs::remove_file(&tmp_path);
+        remove_stage(&tmp_path);
         match report {
             Ok(r) if !r.imported.is_empty() => {
                 let file_id = r.imported[0].file_id;
+                set_original_name(&conn, file_id, &name);
                 let mut applied_fields: Vec<String> = Vec::new();
                 let subject_id = match &meta.subject {
                     Some(subject) => {
@@ -1222,7 +1271,7 @@ fn handle_sync_upload(
             _ => return send_error(req, 500, "import"),
         }
     } else {
-        let _ = std::fs::remove_file(&tmp_path);
+        remove_stage(&tmp_path);
         let existing_name: String = conn
             .query_row(
                 "SELECT original_name FROM files WHERE sha256 = ?1 LIMIT 1",
@@ -1651,6 +1700,87 @@ mod tests {
 
         let info_after = stop(&shared);
         assert!(!info_after.running);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn upload_name_helpers() {
+        assert_eq!(
+            upload_basename("C:\\dir\\جزوه ریاضی.pdf"),
+            "جزوه ریاضی.pdf"
+        );
+        assert_eq!(upload_basename("a/b/c.txt"), "c.txt");
+        assert_eq!(upload_basename(""), "upload.bin");
+        assert_eq!(upload_basename("a\u{0007}b.txt"), "ab.txt");
+        assert_eq!(staging_file_name("a:b*c?.txt"), "a_b_c_.txt");
+        assert_eq!(staging_file_name("x/y.txt "), "y.txt");
+    }
+
+    #[test]
+    fn uploads_keep_the_senders_original_name() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-lannames-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = Library::new(base.join("library"));
+        {
+            let _conn = lib.connect().unwrap();
+        }
+        let shared = LanShared::default();
+        let info = start(&shared, lib.root().to_path_buf()).unwrap();
+
+        // Browser upload (phone page) with a Persian name carrying
+        // spaces and parentheses.
+        let name1 = "جزوه ریاضی فصل ۲ (جدید).txt";
+        let body1 = "browser upload body";
+        let resp = raw_http(
+            info.port,
+            &format!(
+                "POST /api/upload?pin={}&name={} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                info.pin,
+                pct_encode_segment(name1),
+                body1.len(),
+                body1
+            ),
+        );
+        assert_eq!(status_of(&resp), 200, "resp: {resp}");
+        assert!(resp.contains("\"imported\""), "resp: {resp}");
+
+        // Mobile sync upload with a multi-dot name.
+        use sha2::Digest as _;
+        let name2 = "نمونه سوال علوم.final v2.txt";
+        let body2 = b"sync upload body";
+        let sha2_hex: String = sha2::Sha256::digest(body2)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let resp = raw_http(
+            info.port,
+            &format!(
+                "POST /api/sync-upload?pin={}&name={}&sha256={} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                info.pin,
+                pct_encode_segment(name2),
+                sha2_hex,
+                body2.len(),
+                std::str::from_utf8(body2).unwrap()
+            ),
+        );
+        assert_eq!(status_of(&resp), 200, "resp: {resp}");
+        assert!(resp.contains("\"imported\""), "resp: {resp}");
+
+        let _ = stop(&shared);
+
+        let conn = lib.connect().unwrap();
+        let files = lib.list_files(&conn).unwrap();
+        assert_eq!(files.len(), 2);
+        let names: Vec<&str> = files.iter().map(|f| f.original_name.as_str()).collect();
+        assert!(names.contains(&name1), "names: {names:?}");
+        assert!(names.contains(&name2), "names: {names:?}");
+        assert!(
+            names.iter().all(|n| !n.starts_with("darspack-upload")),
+            "no row may carry a staging temp name: {names:?}"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

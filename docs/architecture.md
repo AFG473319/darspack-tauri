@@ -93,7 +93,9 @@ tests (Rust)          inline #[cfg(test)] modules, mirroring Python test names
    `/api/file/<id>` with Range resume, `/api/upload`) plus the mobile
    sync family (`/api/sync-manifest`, `/api/sync-upload`,
    `/api/sync-meta`) with fill-blanks-only merging in `core/sync.rs`;
-   search itself ported to `core/search.rs`.
+   search itself ported to `core/search.rs`. Uploaded bodies are
+   staged under the sender's filename and imported rows keep that
+   exact name (never the staging temp name).
 5. **Content detection:** `core/pdftext.rs` (zero-
    dependency PDF stream/title scanner, FlateDecode via `flate2`) and
    `core/detect.rs` (Python-scored subject/chapter/lesson/kind
