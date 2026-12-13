@@ -15,12 +15,16 @@ import type { Strings } from '../i18n';
 
 const rowVariants: Variants = {
   hidden: { opacity: 0, y: 14 },
-  show: {
+  show: (index: number) => ({
     opacity: 1,
     y: 0,
-    transition: { type: 'spring', stiffness: 380, damping: 32 },
-  },
-  exit: { opacity: 0, scale: 0.98, transition: { duration: 0.12 } },
+    transition: {
+      type: 'spring',
+      stiffness: 380,
+      damping: 32,
+      delay: Math.min(index * 0.035, 0.35),
+    },
+  }),
 };
 
 export default function FileRow({
@@ -29,6 +33,7 @@ export default function FileRow({
   fa,
   checked,
   active,
+  index = 0,
   onToggleCheck,
   onOpen,
   onContextMenu,
@@ -38,6 +43,8 @@ export default function FileRow({
   fa: boolean;
   checked: boolean;
   active: boolean;
+  /** Position in the visible list — staggers the entrance. */
+  index?: number;
   onToggleCheck: (id: number) => void;
   onOpen: (file: LibraryFile) => void;
   onContextMenu?: (file: LibraryFile, e: ReactMouseEvent) => void;
@@ -57,7 +64,12 @@ export default function FileRow({
   return (
     <motion.li
       layout
+      custom={index}
+      initial="hidden"
+      animate="show"
+      exit={{ opacity: 0, scale: 0.98, transition: { duration: 0.12 } }}
       variants={rowVariants}
+      transition={{ type: 'spring', stiffness: 380, damping: 32 }}
       onContextMenu={(e) => onContextMenu?.(file, e)}
       className={`file-row ${checked ? 'is-checked' : ''} ${active ? 'is-active' : ''} ${file.available ? '' : 'is-missing'}`}
     >

@@ -23,10 +23,6 @@ import type {
 
 const PAGE_SIZE = 100;
 
-const listVariants = {
-  show: { transition: { staggerChildren: 0.035 } },
-};
-
 function StatCard({
   icon,
   label,
@@ -414,16 +410,12 @@ export default function LibraryScreen({
         </motion.div>
       ) : (
         <>
-          <motion.ul
-            className="file-rows"
-            variants={listVariants}
-            initial="hidden"
-            animate="show"
-          >
+          <ul className="file-rows">
             <AnimatePresence>
-              {visible.map((file) => (
+              {visible.map((file, i) => (
                 <FileRow
                   key={file.id}
+                  index={i}
                   file={file}
                   t={t}
                   fa={fa}
@@ -435,7 +427,7 @@ export default function LibraryScreen({
                 />
               ))}
             </AnimatePresence>
-          </motion.ul>
+          </ul>
 
           <div className="list-foot">
             <span>

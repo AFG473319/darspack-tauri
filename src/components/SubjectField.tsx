@@ -1,11 +1,14 @@
-// Subject text field with a themed suggestion popover.
+// Subject text field with matching suggestions.
 //
 // Free text is always allowed (subjects are user vocabulary — any name
 // can be typed, like the desktop combo box); existing subjects are
 // offered as you type, matched with the same normalization rules as
-// search. Replaces the native <datalist>, whose popup ignores theming.
+// search. The suggestion panel expands in flow under the input (never
+// an overlay), so scroll containers can never clip it: it pushes the
+// fields below it down inside the same scroll area.
 import { useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
+import Icon from './Icon';
 import { matchKey } from '../lib/normalize';
 
 export default function SubjectField({
@@ -22,19 +25,19 @@ export default function SubjectField({
   placeholder?: string;
 }) {
   const [open, setOpen] = useState(false);
+  const queryKey = matchKey(value);
 
   const suggestions = useMemo<string[]>(() => {
-    const q = matchKey(value);
-    const list = q
-      ? subjects.filter((s) => matchKey(s).includes(q))
+    const list = queryKey
+      ? subjects.filter((s) => matchKey(s).includes(queryKey))
       : subjects;
     return list.slice(0, 8);
-  }, [value, subjects]);
+  }, [queryKey, subjects]);
 
   return (
     <div className="field subject-field">
       <span className="field-label">{label}</span>
-      <div className="dropdown-wrap">
+      <div className="suggest-wrap">
         <input
           value={value}
           onChange={(e) => {
@@ -48,29 +51,37 @@ export default function SubjectField({
         />
         <AnimatePresence>
           {open && suggestions.length > 0 && (
-            <motion.ul
-              className="dropdown-pop"
-              initial={{ opacity: 0, y: -4, scale: 0.99 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: -4, scale: 0.99 }}
-              transition={{ duration: 0.14 }}
+            <motion.div
+              className="suggest-panel"
+              initial={{ opacity: 0, y: -6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -4 }}
+              transition={{ duration: 0.15, ease: 'easeOut' }}
             >
-              {suggestions.map((s) => (
-                <li key={s}>
+              {suggestions.map((s) => {
+                const exact = matchKey(s) === queryKey && queryKey !== '';
+                return (
                   <button
+                    key={s}
                     type="button"
-                    className="dropdown-opt"
+                    className={`suggest-item ${exact ? 'exact' : ''}`}
                     onMouseDown={(e) => {
                       e.preventDefault();
                       onChange(s);
                       setOpen(false);
                     }}
                   >
-                    {s}
+                    <span className="suggest-icon" aria-hidden="true">
+                      <Icon name="book-open" size={13} />
+                    </span>
+                    <span className="suggest-name">{s}</span>
+                    <span className="suggest-check" aria-hidden="true">
+                      <Icon name="check" size={14} />
+                    </span>
                   </button>
-                </li>
-              ))}
-            </motion.ul>
+                );
+              })}
+            </motion.div>
           )}
         </AnimatePresence>
       </div>
