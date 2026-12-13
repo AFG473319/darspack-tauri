@@ -19,6 +19,18 @@ DarsPack is a desktop app for Windows and Linux, made for Iranian middle-school 
 - **Flagged, never deleted:** exact duplicates and same-name different-content pairs are marked for you to decide. Deletions wait in an in-app trash.
 - **Offline-first:** no account, no telemetry, no network by default.
 
+## Screenshots
+
+The library, with search and subject/kind filters:
+
+![The DarsPack library: Persian interface with search, filters and the file list](assets/screenshots/library.png)
+
+| The detail inspector for one file | New files waiting to be classified after import |
+|---|---|
+| ![File details: subject, chapter, kind, note and tags for the selected file](assets/screenshots/detail.png) | ![Import review: new files with suggested subjects, a duplicate and an unreadable file](assets/screenshots/import-review.png) |
+| Trash, with restore and permanent delete | Settings: colour family, light/dark mode, font size and language |
+| ![Trash list with restore buttons](assets/screenshots/trash.png) | ![Settings screen with appearance choices](assets/screenshots/settings.png) |
+
 ## Development
 
 CI is the source of truth for checks — every push and pull request is verified automatically. CI installs the Rust and Node toolchains and runs the frontend tests and lint, `cargo test`, the version-consistency check, and full Windows and Linux builds whose installers are uploaded as workflow artifacts.
