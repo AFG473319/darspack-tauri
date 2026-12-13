@@ -24,6 +24,16 @@ builds the Windows and Linux bundles.
   - `build-linux` (Ubuntu): `tauri build` with deb + AppImage bundles,
     plus a portable tarball (`DarsPack-linux.tar.gz` containing the
     binary). Uploaded as one workflow artifact.
+  - `UI screenshots` (Ubuntu): on pull requests and on pushes to `main`
+    only. Builds the frontend, then `scripts/screenshots/run.js` drives
+    it in the runner's Chrome through scripted preview scenes
+    (`/?preview=<id>`, see `src/lib/preview-scenes.ts`) and captures
+    every interface state across colour families, light/dark, both
+    languages and window sizes. Uploads the `screenshots` artifact (a
+    gallery `index.html` plus `manifest.json`), writes the run summary
+    on the run page, and keeps one comment on the pull request pointing
+    at the latest run. Fails when a scenario cannot reach its state or
+    a page writes an error to the console.
   - Build artifacts are retained 30 days.
 - **`release.yml`** — on `v*.*.*` tag push (publishes) or manual dispatch
   with `dry_run` (default true: builds everything, uploads artifacts,
