@@ -37,15 +37,15 @@ export function variantsFor(scenario, families) {
   const modes = scenario.captures === 'one' ? ['dark'] : ['dark', 'light'];
   for (const family of themes) {
     for (const mode of modes) {
-      captures.push({ family, mode, lang: 'fa', size: DEFAULT_SIZE });
+      captures.push({ family, mode, colorScheme: mode, lang: 'fa', size: DEFAULT_SIZE });
     }
   }
   if (scenario.captures !== 'one' && scenario.languages !== 'fa') {
-    captures.push({ family: families[0], mode: 'dark', lang: 'en', size: DEFAULT_SIZE });
+    captures.push({ family: families[0], mode: 'dark', colorScheme: 'dark', lang: 'en', size: DEFAULT_SIZE });
   }
   if (scenario.sizes) {
     for (const size of OTHER_SIZES) {
-      captures.push({ family: families[0], mode: 'dark', lang: 'fa', size });
+      captures.push({ family: families[0], mode: 'dark', colorScheme: 'dark', lang: 'fa', size });
     }
   }
   const seen = new Set();
