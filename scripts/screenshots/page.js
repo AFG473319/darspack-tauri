@@ -171,8 +171,11 @@ export class Page {
     const what = [spec.css, spec.text !== undefined ? `with text ${JSON.stringify([].concat(spec.text))}` : '', spec.has !== undefined ? `containing ${JSON.stringify([].concat(spec.has))}` : '', spec.index != null ? `number ${spec.index}` : ''].filter(Boolean).join(' ');
     // A step often aims at a screen that is still mounting after the
     // previous click (a view transition, a lazy list), so wait for the
-    // element to appear instead of failing on the first look.
+    // element to appear instead of failing on the first look. It must
+    // also hold still between two looks: an entrance animation moves
+    // the element, and a click aimed at where it was lands beside it.
     let missing = null;
+    let last = null;
     const found = await until(
       () =>
         this.evaluate(`(() => {
@@ -200,9 +203,12 @@ export class Page {
     })()`).catch(() => undefined).then((result) => {
           if (!result || result.missing) {
             if (result) missing = result;
+            last = null;
             return undefined;
           }
-          return result;
+          if (last && Math.abs(result.x - last.x) <= 2 && Math.abs(result.y - last.y) <= 2) return result;
+          last = result;
+          return undefined;
         }),
       { timeoutMs: 4000, everyMs: 75, what: `${what} to appear` },
     ).catch(() => undefined);
