@@ -216,7 +216,7 @@ export const SCENARIOS = [
     { id: 'trash-restore-refused', title: 'An entry that could not be put back', scene: 'flaky', steps: [{ click: nav(4) }, { click: trashRestore(0) }], expect: ['.toast.error'] },
     { id: 'trash-delete-refused', title: 'An entry that could not be deleted forever', scene: 'flaky', steps: [{ click: nav(4) }, { click: trashCheck(0) }, { click: trashDock(1) }, { click: trashDock(1) }], expect: ['.toast.error'] },
     { id: 'trash-empty-refused', title: 'A trash that could not be emptied', scene: 'flaky', steps: [{ click: nav(4) }, { click: '.trash-head-actions .btn-danger' }, { click: '.trash-head-actions .btn-danger' }], expect: ['.toast.error'] },
-    { id: 'toasts', title: 'Several messages at once', scene: 'trash', steps: [{ click: nav(4) }, { click: trashRestore(0) }, { click: trashRestore(1) }, { click: trashRestore(2) }], expect: ['.toast'] },
+    { id: 'toasts', title: 'Several messages at once', scene: 'trash', steps: [{ click: nav(4) }, { click: trashRestore(0) }, { wait: '.trash-row .icon-btn:not(:disabled)' }, { click: trashRestore(1) }, { wait: '.trash-row .icon-btn:not(:disabled)' }, { click: trashRestore(2) }], expect: ['.toast'] },
   ]),
 
   ...group('Settings', [
@@ -241,10 +241,10 @@ export const SCENARIOS = [
     { id: 'statistics', title: 'Library statistics', scene: 'activity', steps: [{ click: nav(2) }], sizes: true, themes: 'all' },
     { id: 'statistics-unsorted', title: 'Statistics of a library with nothing to count by', steps: [{ click: nav(2) }], expect: ['.stats-grid'] },
     { id: 'statistics-zero', title: 'Statistics of an empty library', scene: 'library-empty', steps: [{ click: nav(2) }], expect: ['.stats-grid'] },
-    { id: 'statistics-reading', title: 'Statistics being gathered', scene: 'slow', steps: [{ click: nav(2) }], expect: ['.skeleton-row'], settle: 80 },
+    { id: 'statistics-reading', title: 'Statistics being gathered', scene: 'slow', ready: '.skeleton-row', steps: [{ click: nav(2) }], expect: ['.skeleton-row'], settle: 80 },
     { id: 'history', title: 'Activity history', scene: 'activity', steps: [{ click: nav(3) }], sizes: true, themes: 'all' },
     { id: 'history-empty', title: 'Activity history, still empty', steps: [{ click: nav(3) }], expect: ['.empty-box'] },
-    { id: 'history-reading', title: 'Activity history being read', scene: 'slow', steps: [{ click: nav(3) }], expect: ['.skeleton-row'], settle: 80 },
+    { id: 'history-reading', title: 'Activity history being read', scene: 'slow', ready: '.skeleton-row', steps: [{ click: nav(3) }], expect: ['.skeleton-row'], settle: 80 },
   ]),
 
   ...group('Help and feedback', [
