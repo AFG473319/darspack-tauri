@@ -6,11 +6,16 @@
 // tell the difference, and a visible banner in App.tsx says which mode
 // is running. The mock exists for development and screenshots only;
 // it never touches a real catalog.
+//
+// `/?preview=<id>` scripts the mock: fixed starting data, a delay or a
+// failure per command, a scripted answer for the file picker. The scenes
+// live in preview-scenes.ts, which is loaded on demand.
 
 import { invoke } from '@tauri-apps/api/core';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { latinDigits, matchKey } from './normalize';
 import { SAMPLE_FILES, type SampleFile } from './sample';
+import type { PreviewScene, ScriptedCommand, ScriptedSuggestion } from './preview-scenes';
 import type {
   ActivityEntry,
   AppInfo,
@@ -104,35 +109,122 @@ function summarize(files: SampleFile[], libraryPath: string): LibrarySummary {
 
 let mockFiles: SampleFile[] = [];
 let mockTrash: { entry: TrashEntry; file: SampleFile }[] = [];
+let mockDetect = false;
+let mockSeeded = false;   // whether a scene's data was applied
 
-function mockSummary(): LibrarySummary {
-  return summarize(mockFiles, '(browser preview)');
+// --- scripted scenes (?preview=<id>) ---------------------------------------
+// A scene fixes the mock's starting data and says how each command
+// behaves. The module that holds the scenes is loaded on demand, so the
+// installed app never carries it.
+
+let scenePromise: Promise<PreviewScene | null> | null = null;
+
+function loadScene(): Promise<PreviewScene | null> {
+  if (IS_TAURI) return Promise.resolve(null);
+  const id = new URLSearchParams(window.location.search).get('preview');
+  if (!id) return Promise.resolve(null);
+  scenePromise ??= import('./preview-scenes').then((m) => m.sceneFor(id));
+  return scenePromise;
+}
+
+/**
+ * Applies the scene's data the first time it is needed, then behaves as
+ * the command is scripted to: waits, or rejects. Resolves to the scene,
+ * or to null in a plain browser preview.
+ */
+async function scripted(command: ScriptedCommand): Promise<PreviewScene | null> {
+  const scene = await loadScene();
+  if (!scene) return null;
+  if (!mockSeeded) {
+    mockSeeded = true;
+    mockFiles = (scene.files ?? []).map((f) => ({ ...f, tags: [...f.tags] }));
+    // A trash entry carries only what the trash shows; restoring one needs a whole file.
+    mockTrash = (scene.trash ?? []).map((entry, i) => ({
+      entry,
+      file: {
+        id: 900_000 + i,
+        originalName: entry.originalName,
+        storedName: entry.storedName,
+        sizeBytes: entry.sizeBytes,
+        sha256: `trash-${entry.trashName}`,
+        importedAt: entry.deletedAt ?? '',
+        subjectId: null,
+        subjectName: entry.subjectName,
+        chapter: null,
+        lesson: null,
+        schoolYear: null,
+        kind: entry.kind,
+        note: '',
+        tags: [],
+        available: true,
+      },
+    }));
+    mockDetect = scene.detect ?? false;
+  }
+  const { delayMs, error } = scene.behaviour?.[command] ?? {};
+  if (delayMs) await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+  if (error) throw new Error(error);
+  return scene;
+}
+
+function mockSummary(scene: PreviewScene | null): LibrarySummary {
+  return summarize(mockFiles, scene?.libraryPath ?? '(browser preview)');
+}
+
+const MOCK_LAN_OFF: LanInfo = {
+  running: false,
+  pin: '',
+  port: 0,
+  urls: [],
+  qrSvg: '',
+  expiresAt: null,
+};
+
+/** Sharing info as a scene scripts it; a plain preview shows placeholders. */
+function mockLan(scene: PreviewScene | null, running: boolean): LanInfo {
+  if (!running) return MOCK_LAN_OFF;
+  const lan = scene?.lan;
+  return {
+    running: true,
+    pin: lan?.pin ?? '000000',
+    port: lan?.port ?? 0,
+    urls: lan?.urls ?? ['(browser preview)'],
+    qrSvg: scene?.qrStandIn ?? '',
+    expiresAt: Math.floor(Date.now() / 1000) + (lan?.remainingSec ?? 30 * 60),
+  };
 }
 
 // --- public API (same shapes in both modes) --------------------------------
 
 export async function appInfo(): Promise<AppInfo> {
   if (IS_TAURI) return invoke<AppInfo>('app_info');
-  return { version: '0.1.0', libraryPath: '(browser preview)', platform: 'browser' };
+  const scene = await scripted('appInfo');
+  return {
+    version: scene?.version ?? '0.1.0',
+    libraryPath: scene?.libraryPath ?? '(browser preview)',
+    platform: 'browser',
+  };
 }
 
 export async function openLibrary(): Promise<LibrarySummary> {
   if (IS_TAURI) return invoke<LibrarySummary>('open_library');
-  return mockSummary();
+  return mockSummary(await scripted('openLibrary'));
 }
 
 export async function listFiles(): Promise<LibraryFile[]> {
   if (IS_TAURI) return invoke<LibraryFile[]>('list_files');
+  await scripted('listFiles');
   return computeIssues(mockFiles);
 }
 
 export async function seedSampleLibrary(): Promise<LibrarySummary> {
   if (IS_TAURI) return invoke<LibrarySummary>('seed_sample_library');
+  const scene = await scripted('seedSampleLibrary');
   if (mockFiles.length > 0) {
     throw new Error('کتابخانه خالی نیست — کتابخانه‌ی نمونه فقط روی کتابخانه‌ی خالی ساخته می‌شود.');
   }
   mockFiles = SAMPLE_FILES.map((f) => ({ ...f, tags: [...f.tags] }));
-  return mockSummary();
+  return mockSummary(scene);
 }
 
 /**
@@ -141,6 +233,7 @@ export async function seedSampleLibrary(): Promise<LibrarySummary> {
  */
 export async function updateFileMeta(payload: UpdateFileMetaPayload): Promise<LibraryFile> {
   if (IS_TAURI) return invoke<LibraryFile>('update_file_meta', payload);
+  await scripted('updateFileMeta');
   const file = mockFiles.find((f) => f.id === payload.fileId);
   if (!file) throw new Error('فایل پیدا نشد.');
   const subjectName = (payload.subjectName ?? '').trim();
@@ -175,12 +268,14 @@ export async function openFile(fileId: number): Promise<void> {
 
 export async function listTrash(): Promise<TrashEntry[]> {
   if (IS_TAURI) return invoke<TrashEntry[]>('list_trash');
+  await scripted('listTrash');
   return mockTrash.map((m) => m.entry);
 }
 
 /** Move files to the trash. Returns how many were moved. */
 export async function deleteFiles(ids: number[]): Promise<number> {
   if (IS_TAURI) return invoke<number>('delete_files', { ids });
+  await scripted('deleteFiles');
   let moved = 0;
   for (const id of ids) {
     const idx = mockFiles.findIndex((f) => f.id === id);
@@ -212,6 +307,7 @@ export async function deleteFiles(ids: number[]): Promise<number> {
 /** Restore trash entries (by trash name) into the library. */
 export async function restoreTrash(trashNames: string[]): Promise<number> {
   if (IS_TAURI) return invoke<number>('restore_trash', { trashNames });
+  await scripted('restoreTrash');
   let restored = 0;
   for (const name of trashNames) {
     const idx = mockTrash.findIndex((m) => m.entry.trashName === name);
@@ -226,6 +322,7 @@ export async function restoreTrash(trashNames: string[]): Promise<number> {
 /** Permanently delete trash entries (file + sidecar). */
 export async function purgeTrash(trashNames: string[]): Promise<number> {
   if (IS_TAURI) return invoke<number>('purge_trash', { trashNames });
+  await scripted('purgeTrash');
   const before = mockTrash.length;
   mockTrash = mockTrash.filter((m) => !trashNames.includes(m.entry.trashName));
   return before - mockTrash.length;
@@ -234,6 +331,7 @@ export async function purgeTrash(trashNames: string[]): Promise<number> {
 /** Permanently delete everything in the trash. */
 export async function emptyTrash(): Promise<number> {
   if (IS_TAURI) return invoke<number>('empty_trash');
+  await scripted('emptyTrash');
   const count = mockTrash.length;
   mockTrash = [];
   return count;
@@ -309,6 +407,35 @@ function pickBrowserFiles(mode: 'files' | 'folder'): Promise<File[]> {
   });
 }
 
+// A file the picker handed over: a real one, or one a scene scripts.
+type PickedFile = {
+  name: string;
+  size: number;
+  read: () => Promise<ArrayBuffer>;
+  /** Known in advance; otherwise it is computed from what `read` returns. */
+  digest?: string;
+  suggestion?: ScriptedSuggestion;
+};
+
+async function pickFiles(mode: 'files' | 'folder', scene: PreviewScene | null): Promise<PickedFile[]> {
+  if (scene) {
+    const files = scene.pick && !scene.pick.cancel ? scene.pick.files : [];
+    const encoder = new TextEncoder();
+    return files.map((f) => ({
+      name: f.name,
+      size: f.sizeBytes,
+      digest: f.sha256,
+      suggestion: f.suggestion,
+      read: async () => {
+        if (f.unreadable) throw new Error(`cannot read ${f.name}`);
+        return encoder.encode(f.name).buffer as ArrayBuffer;
+      },
+    }));
+  }
+  const real = await pickBrowserFiles(mode);
+  return real.map((f) => ({ name: f.name, size: f.size, read: () => f.arrayBuffer() }));
+}
+
 async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', buffer);
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
@@ -335,12 +462,13 @@ export async function importPickedFiles(
     });
   }
 
-  const pickedFiles = await pickBrowserFiles(mode);
-  if (!pickedFiles.length) return null;
+  const scene = await scripted('importPickedFiles');
+  const picked = await pickFiles(mode, scene);
+  if (!picked.length) return null;
   const report: ImportReport = { imported: [], skipped: [], failed: [] };
-  for (const file of pickedFiles) {
+  for (const file of picked) {
     try {
-      const sha = await sha256Hex(await file.arrayBuffer());
+      const sha = file.digest ?? (await sha256Hex(await file.read()));
       const dup = mockFiles.find((f) => f.sha256 === sha);
       if (dup) {
         report.skipped.push({ name: file.name, duplicateOf: dup.originalName });
@@ -349,7 +477,13 @@ export async function importPickedFiles(
       const id = Math.max(0, ...mockFiles.map((f) => f.id)) + 1;
       const extMatch = file.name.match(/\.[^.]*$/);
       const storedName = `${String(id).padStart(6, '0')}${extMatch ? extMatch[0] : ''}`;
-      const sug = mockSuggest(file.name);
+      const guessed = mockSuggest(file.name);
+      // What the scene says about a file wins over what its name alone gives.
+      const extra = file.suggestion;
+      const subject = extra?.subject !== undefined ? extra.subject : guessed.subject;
+      const chapter = extra?.chapter !== undefined ? extra.chapter : guessed.chapter;
+      const lesson = extra?.lesson !== undefined ? extra.lesson : guessed.lesson;
+      const kind = extra?.kind !== undefined ? extra.kind : guessed.kind;
       mockFiles.push({
         id,
         originalName: file.name,
@@ -359,23 +493,23 @@ export async function importPickedFiles(
         importedAt: new Date().toISOString().slice(0, 19),
         subjectId: null,
         subjectName: null,
-        chapter: sug.chapter,
-        lesson: sug.lesson,
+        chapter,
+        lesson,
         schoolYear: schoolYear || null,
-        kind: sug.kind,
+        kind,
         note: '',
         tags: [],
         available: true,
       });
       report.imported.push({
         fileId: id,
-        subject: sug.subject,
-        chapter: sug.chapter,
-        lesson: sug.lesson,
-        kind: sug.kind,
+        subject,
+        chapter,
+        lesson,
+        kind,
         tags: [],
-        subjectConfidence: null,
-        source: null,
+        subjectConfidence: extra?.subjectConfidence ?? null,
+        source: extra?.source ?? null,
       });
     } catch {
       report.failed.push(file.name);
@@ -413,13 +547,17 @@ function firstPicked(picked: string | string[] | null): string | null {
   return value ?? null;
 }
 
+// The mock has no manifest; this stands in for its digest in the report.
+const MOCK_MANIFEST_SHA = '3f9a1c7e5b2d4860a1c3e7f2b9d46058';
+
 /** Export a درس‌پک package (empty ids = whole library). */
 export async function exportPackage(fileIds: number[]): Promise<ExportInfo | null> {
   if (!IS_TAURI) {
+    await scripted('exportPackage');
     return {
       path: '(browser preview)',
       count: fileIds.length || mockFiles.length,
-      manifestSha256: 'mock-manifest-sha',
+      manifestSha256: MOCK_MANIFEST_SHA,
       missing: [],
       missingCount: 0,
     };
@@ -435,9 +573,10 @@ export async function exportPackage(fileIds: number[]): Promise<ExportInfo | nul
 /** Pick a package ZIP and verify it against its manifest. */
 export async function verifyPackagePicked(): Promise<VerifyReport | null> {
   if (!IS_TAURI) {
-    const files = await pickBrowserFiles('files');
-    if (!files.length) return null;
-    return { ok: true, problems: [] };
+    const scene = await scripted('verifyPackagePicked');
+    const picked = await pickFiles('files', scene);
+    if (!picked.length) return null;
+    return scene?.verify ?? { ok: true, problems: [] };
   }
   const zipPath = firstPicked(await openDialog({ multiple: false, filters: ZIP_FILTER }));
   if (!zipPath) return null;
@@ -447,9 +586,10 @@ export async function verifyPackagePicked(): Promise<VerifyReport | null> {
 /** Pick a package ZIP and import it (classification review follows). */
 export async function importPackagePicked(): Promise<ImportReport | null> {
   if (!IS_TAURI) {
-    const files = await pickBrowserFiles('files');
-    if (!files.length) return null;
-    return { imported: [], skipped: [], failed: [files[0].name] };
+    const scene = await scripted('importPackagePicked');
+    const picked = await pickFiles('files', scene);
+    if (!picked.length) return null;
+    return scene?.packageImport ?? { imported: [], skipped: [], failed: [picked[0].name] };
   }
   const zipPath = firstPicked(await openDialog({ multiple: false, filters: ZIP_FILTER }));
   if (!zipPath) return null;
@@ -459,10 +599,11 @@ export async function importPackagePicked(): Promise<ImportReport | null> {
 /** Export a full-library backup ZIP (catalog snapshot included). */
 export async function exportBackup(): Promise<ExportInfo | null> {
   if (!IS_TAURI) {
+    await scripted('exportBackup');
     return {
       path: '(browser preview)',
       count: mockFiles.length,
-      manifestSha256: 'mock-manifest-sha',
+      manifestSha256: MOCK_MANIFEST_SHA,
       missing: [],
       missingCount: 0,
     };
@@ -472,15 +613,15 @@ export async function exportBackup(): Promise<ExportInfo | null> {
   return invoke<ExportInfo>('export_backup', { dest });
 }
 
-let mockDetect = false;
-
 export async function getDetectFromContent(): Promise<boolean> {
   if (IS_TAURI) return invoke<boolean>('get_detect_from_content');
+  await scripted('getDetectFromContent');
   return mockDetect;
 }
 
 export async function setDetectFromContent(value: boolean): Promise<boolean> {
   if (IS_TAURI) return invoke<boolean>('set_detect_from_content', { value });
+  await scripted('setDetectFromContent');
   mockDetect = value;
   return value;
 }
@@ -493,19 +634,25 @@ export async function importPaths(paths: string[]): Promise<ImportReport> {
   }).formatToParts(new Date());
   const y = Number(schoolYear.find((p) => p.type === 'year')?.value ?? 0);
   const m = Number(schoolYear.find((p) => p.type === 'month')?.value ?? 0);
-  const yearLabel = y && m ? `${m >= 7 ? y : y - 1}-${m >= 7 ? y + 1 : y}` : '';
+  const yearLabel = y && m ? `${m >= 7 ? y : y - 1}-${m >= 7 ? y + 1 : m}` : '';
   return invoke<ImportReport>('import_files', { paths, schoolYear: yearLabel || null });
 }
 
 /** Copy+import the library to another folder and switch to it. */
 export async function relocateLibrary(dest: string): Promise<string> {
-  if (!IS_TAURI) throw new Error('جابهجایی کتابخانه فقط در نسخه نصبشده ممکن است.');
+  if (!IS_TAURI) {
+    const scene = await scripted('relocateLibrary');
+    const to = scene?.relocateTo;
+    if (to) return to;
+    throw new Error('جابهجایی کتابخانه فقط در نسخه نصبشده ممکن است.');
+  }
   return invoke<string>('relocate_library', { dest });
 }
 
 export async function getStats(): Promise<LibraryStats> {
   if (!IS_TAURI) {
-    return {
+    const scene = await scripted('getStats');
+    const computed: LibraryStats = {
       fileCount: mockFiles.length,
       totalBytes: mockFiles.reduce((sum, f) => sum + f.sizeBytes, 0),
       dedupBytesSaved: 0,
@@ -513,23 +660,27 @@ export async function getStats(): Promise<LibraryStats> {
       perSubject: [],
       perKind: [],
     };
+    return scene?.stats ? { ...computed, ...scene.stats } : computed;
   }
   return invoke<LibraryStats>('get_stats');
 }
 
 export async function getHistory(): Promise<ActivityEntry[]> {
-  if (!IS_TAURI) return [];
+  if (!IS_TAURI) return (await scripted('getHistory'))?.history ?? [];
   return invoke<ActivityEntry[]>('get_history');
 }
 
 export async function submitFeedback(payload: FeedbackPayload): Promise<FeedbackResult> {
   if (!IS_TAURI) {
-    return {
-      savedLocally: true,
-      posted: false,
-      queued: false,
-      message: '(browser preview)',
-    };
+    const scene = await scripted('submitFeedback');
+    return (
+      scene?.feedback ?? {
+        savedLocally: true,
+        posted: false,
+        queued: false,
+        message: '(browser preview)',
+      }
+    );
   }
   return invoke<FeedbackResult>('submit_feedback', { payload });
 }
@@ -548,41 +699,31 @@ export async function clearFeedbackDraft(): Promise<void> {
   if (IS_TAURI) await invoke('clear_feedback_draft');
 }
 
-const MOCK_LAN_OFF: LanInfo = {
-  running: false,
-  pin: '',
-  port: 0,
-  urls: [],
-  qrSvg: '',
-  expiresAt: null,
-};
-
 export async function lanStatus(): Promise<LanInfo> {
   if (IS_TAURI) return invoke<LanInfo>('lan_status');
-  return MOCK_LAN_OFF;
+  const scene = await scripted('lanStatus');
+  return mockLan(scene, scene?.lan?.running ?? false);
 }
 
 export async function lanStart(): Promise<LanInfo> {
   if (IS_TAURI) return invoke<LanInfo>('lan_start');
-  return {
-    running: true,
-    pin: '000000',
-    port: 0,
-    urls: ['(browser preview)'],
-    qrSvg: '',
-    expiresAt: Math.floor(Date.now() / 1000) + 30 * 60,
-  };
+  return mockLan(await scripted('lanStart'), true);
 }
 
 export async function lanStop(): Promise<LanInfo> {
   if (IS_TAURI) return invoke<LanInfo>('lan_stop');
-  return MOCK_LAN_OFF;
+  await scripted('lanStop');
+  return mockLan(null, false);
 }
 
 /** Restore a backup into an empty folder and switch the library to it. */
 export async function restoreBackup(): Promise<LibrarySummary | null> {
   if (!IS_TAURI) {
-    throw new Error('بازیابی پشتیبان در پیش‌نمایش مرورگر ممکن نیست؛ از نسخه‌ی نصب‌شده استفاده کن.');
+    const scene = await scripted('restoreBackup');
+    if (!scene?.restores) {
+      throw new Error('بازیابی پشتیبان در پیش‌نمایش مرورگر ممکن نیست؛ از نسخه‌ی نصب‌شده استفاده کن.');
+    }
+    return mockSummary(scene);
   }
   const zipPath = firstPicked(await openDialog({ multiple: false, filters: ZIP_FILTER }));
   if (!zipPath) return null;
