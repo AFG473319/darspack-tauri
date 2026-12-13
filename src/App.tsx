@@ -564,7 +564,7 @@ export default function App() {
     <MotionConfig reducedMotion="user">
       <ThemeContext.Provider value={themeValue}>
         <div className={`app-shell${lanRunning ? ' has-lan' : ''}`}>
-          <TitleBar t={t} fa={fa} />
+          <TitleBar t={t} />
           <div className="app-body">
           <Sidebar
             t={t}

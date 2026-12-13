@@ -2731,6 +2731,99 @@ textarea:focus {
   }
 }
 
+/* title bar brand sits at the physical left in both languages, clear
+   of the window buttons at the physical right (Windows convention):
+   the two must never share an edge. */
+.titlebar-content {
+  position: absolute;
+  left: 0.9rem;
+  top: 0;
+  bottom: 0;
+  padding-inline-start: 0;
+}
+
+/* grid fields must shrink to their column: a bare <input> keeps its
+   intrinsic width and overflows the 1fr track, clipping at the pane
+   edge (chapter/lesson and school-year/tags rows). */
+.field {
+  min-width: 0;
+}
+.field input,
+.field textarea,
+.field select {
+  width: 100%;
+  min-width: 0;
+}
+.field textarea {
+  resize: none;
+}
+.field-row {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.review-grid {
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr);
+}
+
+/* subject suggestions: an in-flow soft panel under the input */
+.suggest-wrap {
+  min-width: 0;
+}
+.suggest-panel {
+  margin-top: 0.45rem;
+  padding: 0.35rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  background: var(--surface2);
+  border: 1px solid var(--border-soft);
+  border-radius: 1rem;
+  box-shadow: 0 14px 30px -18px rgba(0, 0, 0, 0.65);
+}
+.suggest-item {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  width: 100%;
+  padding: 0.5rem 0.65rem;
+  border: 0;
+  border-radius: 0.7rem;
+  background: transparent;
+  color: var(--text);
+  font-size: 0.92rem;
+  font-weight: 600;
+  text-align: start;
+  cursor: pointer;
+}
+.suggest-item:hover {
+  background: var(--accent-soft);
+}
+.suggest-item .suggest-icon {
+  flex: none;
+  width: 1.45rem;
+  height: 1.45rem;
+  display: grid;
+  place-items: center;
+  border-radius: 0.5rem;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.suggest-item .suggest-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.suggest-item .suggest-check {
+  flex: none;
+  display: inline-flex;
+  color: var(--accent);
+  opacity: 0;
+}
+.suggest-item.exact .suggest-check {
+  opacity: 1;
+}
+
 /* ---------- reduced motion (CSS side; MotionConfig covers JS) ---------- */
 
 @media (prefers-reduced-motion: reduce) {

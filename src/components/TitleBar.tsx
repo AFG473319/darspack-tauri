@@ -59,7 +59,7 @@ function RestoreGlyph() {
   );
 }
 
-export default function TitleBar({ t, fa }: { t: Strings; fa: boolean }) {
+export default function TitleBar({ t }: { t: Strings }) {
   const [maximized, setMaximized] = useState(false);
 
   useEffect(() => {
@@ -119,10 +119,9 @@ export default function TitleBar({ t, fa }: { t: Strings; fa: boolean }) {
         data-tauri-drag-region=""
         onDoubleClick={() => void toggleMaximize()}
       />
-      <div className="titlebar-content" aria-hidden="true">
+      <div className="titlebar-content" dir="ltr" aria-hidden="true">
         <img className="titlebar-logo" src={logoUrl} alt="" />
         <span className="titlebar-name">{t.appName}</span>
-        <span className="titlebar-sub">{fa ? 'DarsPack' : 'درس‌پک'}</span>
       </div>
       <div className="window-controls" dir="ltr">
         <button
