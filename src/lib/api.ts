@@ -419,7 +419,7 @@ type PickedFile = {
 
 async function pickFiles(mode: 'files' | 'folder', scene: PreviewScene | null): Promise<PickedFile[]> {
   if (scene) {
-    const files = scene.pick && !scene.pick.cancel ? scene.pick.files : [];
+    const files = scene.pick && 'files' in scene.pick ? scene.pick.files : [];
     const encoder = new TextEncoder();
     return files.map((f) => ({
       name: f.name,
