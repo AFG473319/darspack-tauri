@@ -2,6 +2,7 @@
 src-tauri/binaries/
 node_modules/
 dist/
+dist-screenshots/
 src-tauri/target/
 
 # Local environment files

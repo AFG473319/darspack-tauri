@@ -69,6 +69,57 @@ jobs:
       - name: Check version consistency
         run: python3 scripts/check_release_tag.py
 
+  # Plays every state of the interface on the real build and captures it.
+  # Chrome is on the runner already; the harness needs nothing else.
+  screenshots:
+    name: UI screenshots
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Every pull request and every change of main, not every branch push.
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install frontend dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Capture every state of the interface
+        run: node scripts/screenshots/run.js
+
+      - name: Write the run summary
+        if: always()
+        run: '[ -f dist-screenshots/summary.md ] && cat dist-screenshots/summary.md >> "$GITHUB_STEP_SUMMARY" || true'
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: dist-screenshots
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Point the pull request at the screenshots
+        if: github.event_name == 'pull_request' && hashFiles('dist-screenshots/summary.md') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GIT_SHA: ${{ github.event.pull_request.head.sha }}
+          SUMMARY: dist-screenshots/summary.md
+        run: node scripts/screenshots/comment.js
+
   build-windows:
     needs: check
     runs-on: windows-latest

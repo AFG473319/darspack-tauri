@@ -25,4 +25,11 @@ export default [
       ...reactHooks.configs.recommended.rules,
     },
   },
+  {
+    // The screenshot harness runs in Node, with what Node provides.
+    files: ['scripts/screenshots/**/*.js'],
+    languageOptions: {
+      globals: { ...globals.browser, ...globals.node },
+    },
+  },
 ];
