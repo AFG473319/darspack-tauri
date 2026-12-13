@@ -135,7 +135,8 @@ function summary(scenarios, captures, seconds) {
     '|---|---:|---:|---:|',
   ];
   for (const group of groups) {
-        const own = captures.filter((c) => ids.has(c.scenario));
+    const ids = new Set(scenarios.filter((s) => s.group === group).map((s) => s.id));
+    const own = captures.filter((c) => ids.has(c.scenario));
     lines.push(`| ${group} | ${ids.size} | ${own.length} | ${own.filter((c) => !c.ok).length} |`);
   }
   lines.push('');
