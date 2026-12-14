@@ -9,6 +9,7 @@ pub mod dedup;
 pub mod detect;
 pub mod feedback;
 pub mod library;
+pub mod mcp_launch;
 pub mod normalize;
 pub mod pdftext;
 pub mod package;

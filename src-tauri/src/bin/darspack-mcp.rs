@@ -7,10 +7,14 @@
 //! would make most clients drop the connection.
 //!
 //! CLI: `darspack-mcp [library] [--library PATH] [--selftest]
-//! [--print-config [--format mcp|opencode]] [--version]`
+//! [--print-config [--format mcp|opencode]] [--print-agent-prompt]
+//! [--version]`
 
 use darspack_lib::core::db;
 use darspack_lib::core::library::{hash_file, Library};
+use darspack_lib::core::mcp_launch::{
+    build_agent_prompt, build_mcp_config, build_opencode_config, McpLaunch,
+};
 use darspack_lib::core::normalize::match_key;
 use darspack_lib::core::package;
 use darspack_lib::core::pdftext;
@@ -1436,31 +1440,19 @@ fn resolve_library(arg: Option<String>) -> PathBuf {
     default_lib
 }
 
-fn resolve_launch_library(arg: Option<String>) -> PathBuf {
-    match arg.filter(|s| !s.trim().is_empty()) {
-        Some(a) => PathBuf::from(a),
-        None => darspack_lib::core::library::default_library_path(),
-    }
-}
-
-fn quote_part(part: &str) -> String {
-    if !part.is_empty() && !part.chars().any(|c| c.is_whitespace()) && !part.contains('"') {
-        part.to_string()
-    } else {
-        format!("\"{part}\"")
-    }
-}
-
-fn launch_command(library: &Path) -> (String, Vec<String>) {
+/// Launch triple for this running binary: the `--print-*` and
+/// `--selftest` reports must describe the server exactly as a client
+/// would start it, resolved through the same library lookup the
+/// server itself uses.
+fn self_launch(library: &Path) -> McpLaunch {
     let exe = std::env::current_exe()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "darspack-mcp".to_string());
-    (exe, vec!["--library".to_string(), library.to_string_lossy().into_owned()])
+        .unwrap_or_else(|_| PathBuf::from("darspack-mcp"));
+    McpLaunch::from_command(exe, library)
 }
 
 fn build_selftest_report(library_arg: Option<String>) -> (Value, i32) {
-    let library = resolve_launch_library(library_arg);
-    let (command, args) = launch_command(&library);
+    let library = resolve_library(library_arg);
+    let launch = self_launch(&library);
     let mut server = McpServer::new(library.clone());
 
     let listed = server.handle_message(&json!({
@@ -1487,11 +1479,7 @@ fn build_selftest_report(library_arg: Option<String>) -> (Value, i32) {
         .unwrap_or(false);
     let tools_ok = !tool_names.is_empty();
     let library_exists = library.is_dir();
-    let command_line = std::iter::once(command.as_str())
-        .chain(args.iter().map(|a| a.as_str()))
-        .map(quote_part)
-        .collect::<Vec<_>>()
-        .join(" ");
+    let command_line = launch.command_line();
     let ok = ping_ok && tools_ok;
     let report = json!({
         "ok": ok,
@@ -1521,14 +1509,12 @@ fn build_selftest_report(library_arg: Option<String>) -> (Value, i32) {
 }
 
 fn print_config(library_arg: Option<String>, opencode: bool) -> Value {
-    let library = resolve_launch_library(library_arg);
-    let (command, args) = launch_command(&library);
+    let library = resolve_library(library_arg);
+    let launch = self_launch(&library);
     if opencode {
-        let mut argv = vec![command];
-        argv.extend(args);
-        json!({"mcp": {"servers": {"darspack": {"type": "local", "command": argv}}}})
+        build_opencode_config(&launch)
     } else {
-        json!({"mcpServers": {"darspack": {"command": command, "args": args}}})
+        build_mcp_config(&launch)
     }
 }
 
@@ -1577,7 +1563,7 @@ fn run_stdio_server(root: PathBuf) -> i32 {
 }
 
 fn usage() -> &'static str {
-    "usage: darspack-mcp [library] [--library PATH] [--selftest] [--print-config [--format mcp|opencode]] [--version]"
+    "usage: darspack-mcp [library] [--library PATH] [--selftest] [--print-config [--format mcp|opencode]] [--print-agent-prompt] [--version]"
 }
 
 fn main() {
@@ -1585,6 +1571,7 @@ fn main() {
     let mut library_arg: Option<String> = None;
     let mut selftest = false;
     let mut print_cfg = false;
+    let mut print_prompt = false;
     let mut opencode_format = false;
 
     let mut i = 0;
@@ -1594,6 +1581,8 @@ fn main() {
             selftest = true;
         } else if arg == "--print-config" {
             print_cfg = true;
+        } else if arg == "--print-agent-prompt" {
+            print_prompt = true;
         } else if arg == "--version" || arg == "-V" {
             println!("darspack-mcp {}", env!("CARGO_PKG_VERSION"));
             return;
@@ -1654,6 +1643,11 @@ fn main() {
             serde_json::to_string_pretty(&report).unwrap_or_default()
         );
         std::process::exit(code);
+    }
+    if print_prompt {
+        let library = resolve_library(library_arg);
+        println!("{}", build_agent_prompt(&self_launch(&library)));
+        return;
     }
 
     let root = resolve_library(library_arg);
@@ -1760,6 +1754,28 @@ mod tests {
         );
         assert!(bad["error"].as_str().unwrap().contains("Chapter"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_library_honours_env_var_without_an_argument() {
+        let expected = std::env::temp_dir().join("darspack-mcp-env-library");
+        std::env::set_var("DARSPACK_LIBRARY", &expected);
+        let resolved = resolve_library(None);
+        std::env::remove_var("DARSPACK_LIBRARY");
+        assert_eq!(resolved, expected);
+    }
+
+    #[test]
+    fn prompt_tool_summary_matches_registered_tools() {
+        use std::collections::HashSet;
+        let registered: HashSet<String> = tools_schema()
+            .iter()
+            .filter_map(|t| t.get("name").and_then(|n| n.as_str()).map(str::to_string))
+            .collect();
+        let summarized: HashSet<&str> =
+            darspack_lib::core::mcp_launch::TOOL_SUMMARY.iter().map(|(name, _)| *name).collect();
+        assert_eq!(registered.len(), summarized.len());
+        assert!(summarized.iter().all(|name| registered.contains(*name)));
     }
 
     #[test]
