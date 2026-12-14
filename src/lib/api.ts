@@ -111,6 +111,7 @@ function summarize(files: SampleFile[], libraryPath: string): LibrarySummary {
 let mockFiles: SampleFile[] = [];
 let mockTrash: { entry: TrashEntry; file: SampleFile }[] = [];
 let mockDetect = false;
+let mockLibraryPath: string | null = null;   // set by a scripted move/switch
 let mockSeeded = false;   // whether a scene's data was applied
 
 // --- scripted scenes (?preview=<id>) ---------------------------------------
@@ -169,7 +170,10 @@ async function scripted(command: ScriptedCommand): Promise<PreviewScene | null> 
 }
 
 function mockSummary(scene: PreviewScene | null): LibrarySummary {
-  return summarize(mockFiles, scene?.libraryPath ?? '(browser preview)');
+  return summarize(
+    mockFiles,
+    mockLibraryPath ?? scene?.libraryPath ?? '(browser preview)',
+  );
 }
 
 const MOCK_LAN_OFF: LanInfo = {
@@ -207,7 +211,7 @@ export async function appInfo(): Promise<AppInfo> {
   const scene = await scripted('appInfo');
   return {
     version: scene?.version ?? '0.1.0',
-    libraryPath: scene?.libraryPath ?? '(browser preview)',
+    libraryPath: mockLibraryPath ?? scene?.libraryPath ?? '(browser preview)',
     platform: 'browser',
   };
 }
@@ -685,10 +689,33 @@ export async function relocateLibrary(dest: string): Promise<string> {
   if (!IS_TAURI) {
     const scene = await scripted('relocateLibrary');
     const to = scene?.relocateTo;
-    if (to) return to;
+    if (to) {
+      mockLibraryPath = to;
+      return to;
+    }
     throw new Error('جابهجایی کتابخانه فقط در نسخه نصبشده ممکن است.');
   }
   return invoke<string>('relocate_library', { dest });
+}
+
+/** Open another folder as the library without copying anything. */
+export async function switchLibrary(dest: string): Promise<string> {
+  if (!IS_TAURI) {
+    await scripted('switchLibrary');
+    mockLibraryPath = dest;
+    return dest;
+  }
+  return invoke<string>('set_library_path', { path: dest });
+}
+
+/** Ask for a folder with the native picker (null when cancelled). */
+export async function pickLibraryFolder(): Promise<string | null> {
+  if (!IS_TAURI) {
+    const scene = await scripted('pickLibraryFolder');
+    return scene?.relocateTo ?? null;
+  }
+  const picked = await openDialog({ directory: true, multiple: false });
+  return firstPicked(picked);
 }
 
 export async function getStats(): Promise<LibraryStats> {

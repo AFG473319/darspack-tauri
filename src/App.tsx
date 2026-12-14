@@ -752,14 +752,38 @@ export default function App() {
                       onRestoreBackup={() => void handleRestoreBackup()}
                       detect={detect}
                       onDetectChange={(b: boolean) => void handleDetectChange(b)}
-                      onRelocate={async (dest: string) => {
+                      onRelocate={async (dest: string): Promise<boolean> => {
                         try {
                           const path = await api.relocateLibrary(dest);
+                          setDetailId(null);
                           await boot();
                           await loadExtras();
                           pushToast(path ? t.relocationDone : t.relocationSame);
+                          return true;
                         } catch (e) {
                           pushToast(errMsg(e), 'error');
+                          return false;
+                        }
+                      }}
+                      onSwitchLibrary={async (dest: string): Promise<boolean> => {
+                        try {
+                          await api.switchLibrary(dest);
+                          setDetailId(null);
+                          await boot();
+                          await loadExtras();
+                          pushToast(t.switchDone);
+                          return true;
+                        } catch (e) {
+                          pushToast(errMsg(e), 'error');
+                          return false;
+                        }
+                      }}
+                      onPickFolder={async (): Promise<string | null> => {
+                        try {
+                          return await api.pickLibraryFolder();
+                        } catch (e) {
+                          pushToast(errMsg(e), 'error');
+                          return null;
                         }
                       }}
                     />
