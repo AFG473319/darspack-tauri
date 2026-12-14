@@ -2385,7 +2385,8 @@ kbd {
   background: transparent;
   border: 0;
   color: var(--muted);
-  cursor: pointer;
+  /* Caption buttons keep the arrow cursor, like native window controls. */
+  cursor: default;
 }
 .win-btn:hover {
   background: var(--surface2);
