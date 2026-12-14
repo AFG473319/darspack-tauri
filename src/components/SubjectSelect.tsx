@@ -1,6 +1,8 @@
 // Themed dropdown select (replaces the native <select>, whose popup
 // cannot be styled). Button shows the current choice; the popover lists
 // options with a check on the active one and closes on outside click.
+// `block` stretches the button to the container width, for use as a
+// form field; toolbar dropdowns keep their intrinsic width.
 import { useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import Icon from './Icon';
@@ -12,17 +14,19 @@ export default function SubjectSelect({
   value,
   onChange,
   ariaLabel,
+  block = false,
 }: {
   options: SelectOption[];
   value: string;
   onChange: (v: string) => void;
   ariaLabel: string;
+  block?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const selected = options.find((o) => o.value === value) ?? options[0];
 
   return (
-    <div className="dropdown-wrap subject-select-wrap">
+    <div className={`dropdown-wrap subject-select-wrap ${block ? 'dropdown-block' : ''}`}>
       <button
         type="button"
         className="dropdown-btn"
