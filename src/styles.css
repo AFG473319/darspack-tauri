@@ -2512,7 +2512,7 @@ textarea:focus {
   border-radius: 0.65rem;
 }
 .ctx-item:hover {
-  background: var(--surface2);
+  background: var(--surface3);
 }
 
 /* navigation and filter chips become soft pills */
