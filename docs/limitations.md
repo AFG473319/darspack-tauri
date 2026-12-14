@@ -23,10 +23,17 @@ Honest list, updated whenever a real flaw is found.
   scan as Python, so CID-font PDFs without a text layer fall back to
   the filename heuristic, also like Python.
 - **MCP server is wired** (`darspack-mcp` sidecar binary, stdio JSON-RPC;
-  see `docs/mcp.md`). It opens the configured library like the GUI;
-  run `--selftest` after install to verify the paths. Every CI build
-  job also smoke-tests the actual binary over stdio
-  (`scripts/mcp_smoke.py`: version, selftest, both config formats,
+  see `docs/mcp.md`). It opens the configured library like the GUI,
+  and the `--selftest` / `--print-config` / `--print-agent-prompt`
+  reports resolve that same library. The installers bundle the
+  sidecar next to the app (`bundle.externalBin`); the portable
+  archives ship both executables. One packaging caveat: inside the
+  Linux AppImage the sidecar only exists under the mounted AppImage
+  path, which has no stable address for a client configuration — use
+  the `.deb` or the portable tarball when a client must start the
+  server from the AppImage build. Every CI build job also
+  smoke-tests the actual binary over stdio (`scripts/mcp_smoke.py`:
+  version, selftest, both config formats, the printed setup prompt,
   initialize/tools-list/ping with all 16 tools).
 - **Feedback posts only when an endpoint is configured** (empty by
   default = local-only). The draft/entries live in the library folder;
