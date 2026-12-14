@@ -7,7 +7,7 @@ import FileRow from './FileRow';
 import DetailPane from './DetailPane';
 import SubjectSelect from './SubjectSelect';
 import ContextMenu from './ContextMenu';
-import { AnimatedNumber } from './ui';
+import { AnimatedNumber, StatCard } from './ui';
 import { useTheme } from '../lib/theme-context';
 import { KINDS } from '../theme';
 import { matchKey, persianDigits } from '../lib/normalize';
@@ -22,49 +22,6 @@ import type {
 } from '../lib/types';
 
 const PAGE_SIZE = 100;
-
-function StatCard({
-  icon,
-  label,
-  value,
-  format,
-  hint,
-  onClick,
-  delay,
-}: {
-  icon: string;
-  label: string;
-  value: number;
-  format: (n: number) => string;
-  hint?: string;
-  onClick?: () => void;
-  delay: number;
-}) {
-  return (
-    <motion.button
-      type="button"
-      className={`stat-card ${onClick ? 'clickable' : ''}`}
-      initial={{ opacity: 0, y: 16 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ delay, type: 'spring', stiffness: 300, damping: 28 }}
-      whileHover={onClick ? { y: -3 } : undefined}
-      whileTap={onClick ? { scale: 0.98 } : undefined}
-      onClick={onClick}
-      disabled={!onClick}
-    >
-      <span className="stat-icon">
-        <Icon name={icon} size={20} />
-      </span>
-      <span className="stat-main">
-        <span className="stat-value">
-          <AnimatedNumber value={value} format={format} />
-        </span>
-        <span className="stat-label">{label}</span>
-      </span>
-      {hint && <span className="stat-hint">{hint}</span>}
-    </motion.button>
-  );
-}
 
 type MenuState = { x: number; y: number; fileId: number };
 
@@ -290,36 +247,26 @@ export default function LibraryScreen({
 
       {view !== 'unclassified' && summary && (
         <div className="stat-row">
-          <StatCard
-            icon="file-text"
-            label={t.totalFiles}
-            value={summary.total}
-            format={(n: number) => formatCount(n, fa)}
-            delay={0}
-          />
-          <StatCard
-            icon="book-open"
-            label={t.totalSubjects}
-            value={summary.subjects.length}
-            format={(n: number) => formatCount(n, fa)}
-            delay={0.06}
-          />
+          <StatCard icon="file-text" label={t.totalFiles} delay={0}>
+            <AnimatedNumber value={summary.total} format={(n) => formatCount(n, fa)} />
+          </StatCard>
+          <StatCard icon="book-open" label={t.totalSubjects} delay={0.06}>
+            <AnimatedNumber
+              value={summary.subjects.length}
+              format={(n) => formatCount(n, fa)}
+            />
+          </StatCard>
           <StatCard
             icon="circle-help"
             label={t.navUnclassified}
-            value={summary.unclassified}
-            format={(n: number) => formatCount(n, fa)}
-            hint={t.statsHint}
-            onClick={() => onNavigate('unclassified')}
             delay={0.12}
-          />
-          <StatCard
-            icon="copy"
-            label={t.wastedBytes}
-            value={summary.dupWastedBytes}
-            format={(n: number) => formatSize(n, fa)}
-            delay={0.18}
-          />
+            onClick={() => onNavigate('unclassified')}
+          >
+            <AnimatedNumber value={summary.unclassified} format={(n) => formatCount(n, fa)} />
+          </StatCard>
+          <StatCard icon="copy" label={t.wastedBytes} delay={0.18}>
+            <AnimatedNumber value={summary.dupWastedBytes} format={(n) => formatSize(n, fa)} />
+          </StatCard>
         </div>
       )}
 

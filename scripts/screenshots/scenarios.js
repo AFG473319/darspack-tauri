@@ -93,6 +93,7 @@ export const SCENARIOS = [
     { id: 'library-unclassified-many', title: 'Many files without a subject', scene: 'library-large', steps: [{ click: nav(1) }] },
     { id: 'library-unclassified-none', title: 'No file without a subject', scene: 'library-single', steps: [{ click: nav(1) }], expect: ['.no-results'] },
     { id: 'library-unclassified-card', title: 'The statistics card as the way to the files without a subject', steps: [{ click: '.stat-card.clickable' }], expect: ['.file-row'] },
+    { id: 'library-unclassified-card-hovered', title: 'The statistics card as the way to the files without a subject, under the pointer', steps: [{ hover: '.stat-card.clickable' }] },
     { id: 'library-font-smallest', title: 'The library with the smallest text', variant: { fontSize: 13 }, captures: 'one' },
     { id: 'library-font-largest', title: 'The library with the largest text', variant: { fontSize: 19 }, captures: 'one' },
   ]),
