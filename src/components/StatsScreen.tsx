@@ -1,7 +1,7 @@
 // Library statistics (آمار): the same numbers the MCP tool reports.
 import { motion } from 'motion/react';
 import Icon from './Icon';
-import { AnimatedNumber } from './ui';
+import { AnimatedNumber, StatCard } from './ui';
 import { formatCount, formatSize } from '../lib/format';
 import type { Strings } from '../i18n';
 import type { LibraryStats } from '../lib/types';
@@ -48,38 +48,18 @@ export default function StatsScreen({
       <h1 className="screen-title">{t.statsTitle}</h1>
 
       <div className="stat-row" style={{ marginTop: '1.1rem' }}>
-        <div className="stat-card">
-          <span className="stat-icon"><Icon name="file-text" size={20} /></span>
-          <span className="stat-main">
-            <span className="stat-value">
-              <AnimatedNumber value={stats.fileCount} format={(n) => formatCount(n, fa)} />
-            </span>
-            <span className="stat-label">{t.filesCount}</span>
-          </span>
-        </div>
-        <div className="stat-card">
-          <span className="stat-icon"><Icon name="archive" size={20} /></span>
-          <span className="stat-main">
-            <span className="stat-value">{formatSize(stats.totalBytes, fa)}</span>
-            <span className="stat-label">{t.totalSize}</span>
-          </span>
-        </div>
-        <div className="stat-card">
-          <span className="stat-icon"><Icon name="sparkles" size={20} /></span>
-          <span className="stat-main">
-            <span className="stat-value">{formatSize(stats.dedupBytesSaved, fa)}</span>
-            <span className="stat-label">{t.savedBytes}</span>
-          </span>
-        </div>
-        <div className="stat-card">
-          <span className="stat-icon"><Icon name="circle-help" size={20} /></span>
-          <span className="stat-main">
-            <span className="stat-value">
-              <AnimatedNumber value={stats.unclassifiedCount} format={(n) => formatCount(n, fa)} />
-            </span>
-            <span className="stat-label">{t.navUnclassified}</span>
-          </span>
-        </div>
+        <StatCard icon="file-text" label={t.filesCount} delay={0}>
+          <AnimatedNumber value={stats.fileCount} format={(n) => formatCount(n, fa)} />
+        </StatCard>
+        <StatCard icon="archive" label={t.totalSize} delay={0.06}>
+          {formatSize(stats.totalBytes, fa)}
+        </StatCard>
+        <StatCard icon="sparkles" label={t.savedBytes} delay={0.12}>
+          {formatSize(stats.dedupBytesSaved, fa)}
+        </StatCard>
+        <StatCard icon="circle-help" label={t.navUnclassified} delay={0.18}>
+          <AnimatedNumber value={stats.unclassifiedCount} format={(n) => formatCount(n, fa)} />
+        </StatCard>
       </div>
 
       <div className="stats-grid">

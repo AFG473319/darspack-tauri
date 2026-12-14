@@ -1,5 +1,5 @@
-// Small shared widgets: animated counters, kind tiles/badges, flag pills.
-import { useEffect, useRef } from 'react';
+// Small shared widgets: animated counters, stat cards, kind tiles/badges, flag pills.
+import { useEffect, useRef, type ReactNode } from 'react';
 import { motion, useMotionValue, useSpring, useTransform } from 'motion/react';
 import Icon from './Icon';
 import { useTheme } from '../lib/theme-context';
@@ -36,6 +36,58 @@ export function AnimatedNumber({
   }, [mv, text, value]);
 
   return <span ref={ref}>{format(0)}</span>;
+}
+
+/**
+ * One figure in a statistics strip: an icon tile beside a stacked
+ * value over its label. A card with `onClick` is a real button and
+ * carries the `clickable` class plus a forward chevron; a card
+ * without one is plain content, not a disabled button.
+ */
+export function StatCard({
+  icon,
+  label,
+  delay = 0,
+  onClick,
+  children,
+}: {
+  icon: string;
+  label: string;
+  delay?: number;
+  onClick?: () => void;
+  children: ReactNode;
+}) {
+  const className = `stat-card${onClick ? ' clickable' : ''}`;
+  const entrance = {
+    className,
+    initial: { opacity: 0, y: 16 },
+    animate: { opacity: 1, y: 0 },
+    transition: { delay, type: 'spring' as const, stiffness: 300, damping: 28 },
+  };
+  const body = (
+    <>
+      <span className="stat-icon">
+        <Icon name={icon} size={20} />
+      </span>
+      <span className="stat-main">
+        <span className="stat-value">{children}</span>
+        <span className="stat-label" title={label}>
+          {label}
+        </span>
+      </span>
+      {onClick && (
+        <span className="stat-go" aria-hidden="true">
+          <Icon name="chevron-down" size={16} />
+        </span>
+      )}
+    </>
+  );
+  if (!onClick) return <motion.div {...entrance}>{body}</motion.div>;
+  return (
+    <motion.button type="button" {...entrance} onClick={onClick}>
+      {body}
+    </motion.button>
+  );
 }
 
 /** Coloured tile with the kind's icon (list rows, detail header). */
