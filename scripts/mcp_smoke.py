@@ -3,7 +3,8 @@
 
 The Rust unit tests drive the server in-process. This script exercises
 the real binary the way a client does: --version, --selftest,
---print-config (both formats), then a live stdio JSON-RPC session
+--print-config (both formats), --print-agent-prompt, then a live
+stdio JSON-RPC session
 (initialize -> notifications/initialized -> tools/list -> ping) over
 pipes, against a throwaway empty library folder. Any mismatch exits
 non-zero so CI fails instead of shipping a broken sidecar.
@@ -102,6 +103,24 @@ def main():
         if not argv or not Path(argv[0]).is_file():
             fail(f"--print-config (opencode) command does not exist: {argv!r}")
         print("print-config ok (mcp + opencode)")
+
+        # --print-agent-prompt must carry this machine's resolved
+        # command, the library just passed, and the verify steps.
+        prompt = run_text(binary, "--print-agent-prompt", "--library", tmp)
+        for needle in (
+            "darspack-mcp",
+            "--library",
+            tmp,
+            "--selftest",
+            "--print-config",
+            "mcp add darspack",
+            "mcpServers",
+            "darspack_get_stats",
+            "darspack_backup_library",
+        ):
+            if needle not in prompt:
+                fail(f"agent prompt is missing {needle!r}")
+        print("print-agent-prompt ok")
 
         # Live stdio JSON-RPC session over pipes.
         requests = [
