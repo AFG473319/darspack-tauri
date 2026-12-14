@@ -96,6 +96,21 @@ export type TrashEntry = {
   deletedAt: string | null;
 };
 
+/** MCP setup texts resolved for this machine (`mcp_setup_info`). */
+export type McpSetupInfo = {
+  available: boolean;
+  note: string;
+  serverPath: string;
+  libraryPath: string;
+  commandLine: string;
+  selftestLine: string;
+  opencodeAddLine: string;
+  claudeAddLine: string;
+  prompt: string;
+  mcpConfigJson: string;
+  opencodeConfigJson: string;
+};
+
 export type LanInfo = {
   running: boolean;
   pin: string;

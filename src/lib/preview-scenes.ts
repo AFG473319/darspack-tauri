@@ -23,6 +23,7 @@ import type {
 /** The backend commands a scene can slow down or make fail. */
 export type ScriptedCommand =
   | 'appInfo'
+  | 'getMcpSetupInfo'
   | 'openLibrary'
   | 'listFiles'
   | 'seedSampleLibrary'

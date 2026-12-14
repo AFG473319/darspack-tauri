@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use tauri::Manager;
 
 use crate::core::library::{FileRow, ImportReport, Library, LibrarySummary, TrashEntry, UpdateMeta};
+use crate::core::mcp_launch;
 use crate::core::package::{self, ExportInfo, VerifyReport};
 use crate::core::settings::AppSettings;
 use crate::lan::{self, LanInfo, LanShared};
@@ -42,6 +43,46 @@ pub fn app_info(app: tauri::AppHandle) -> AppInfo {
         library_path,
         platform: std::env::consts::OS.to_string(),
     }
+}
+
+/// Everything the help window needs to describe MCP setup for this
+/// machine: the resolved server command, ready-to-paste prompt and
+/// client configurations. Purely descriptive — nothing is written,
+/// started or registered here.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpSetupInfo {
+    pub available: bool,
+    pub note: String,
+    pub server_path: String,
+    pub library_path: String,
+    pub command_line: String,
+    pub selftest_line: String,
+    pub opencode_add_line: String,
+    pub claude_add_line: String,
+    pub prompt: String,
+    pub mcp_config_json: String,
+    pub opencode_config_json: String,
+}
+
+#[tauri::command]
+pub fn mcp_setup_info(app: tauri::AppHandle) -> Result<McpSetupInfo, String> {
+    let lib = lib_for(&app)?;
+    let library = lib.root().to_path_buf();
+    let launch = mcp_launch::resolve_launch(&library);
+    Ok(McpSetupInfo {
+        available: launch.available,
+        note: launch.note.clone(),
+        server_path: launch.command.clone(),
+        library_path: library.to_string_lossy().into_owned(),
+        command_line: launch.command_line(),
+        selftest_line: launch.selftest_line(),
+        opencode_add_line: launch.opencode_add_line(),
+        claude_add_line: launch.claude_add_line(),
+        prompt: mcp_launch::build_agent_prompt(&launch),
+        mcp_config_json: mcp_launch::config_json(&mcp_launch::build_mcp_config(&launch)),
+        opencode_config_json: mcp_launch::config_json(&mcp_launch::build_opencode_config(&launch)),
+    })
 }
 
 /// Open (creating if needed) the configured library and return its summary.
