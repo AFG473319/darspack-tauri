@@ -102,7 +102,9 @@ export type LanInfo = {
   port: number;
   urls: string[];
   qrSvg: string;
-  /** Unix seconds when sharing auto-stops; null while off. */
+  /** Whether the 30-minute auto-stop is armed for this session. */
+  autoStop: boolean;
+  /** Unix seconds when sharing auto-stops; null while off or unarmed. */
   expiresAt: number | null;
 };
 

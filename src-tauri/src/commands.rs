@@ -269,7 +269,6 @@ pub fn get_library_path(app: tauri::AppHandle) -> Result<String, String> {
     Ok(lib.root().to_string_lossy().into_owned())
 }
 
-/// Start LAN sharing on the configured library (fresh PIN, 30-minute TTL).
 #[tauri::command]
 pub fn get_stats(app: tauri::AppHandle) -> Result<crate::core::stats::Stats, String> {
     let lib = lib_for(&app)?;
@@ -343,13 +342,22 @@ pub fn set_detect_from_content(app: tauri::AppHandle, value: bool) -> Result<boo
     Ok(value)
 }
 
+/// Start LAN sharing on the configured library (fresh PIN). The
+/// 30-minute auto-stop is armed unless `auto_stop` is false.
 #[tauri::command]
 pub fn lan_start(
     app: tauri::AppHandle,
     state: tauri::State<'_, LanShared>,
+    auto_stop: Option<bool>,
 ) -> Result<LanInfo, String> {
     let lib = lib_for(&app)?;
-    lan::start(&state, lib.root().to_path_buf())
+    lan::start(&state, lib.root().to_path_buf(), auto_stop.unwrap_or(true))
+}
+
+/// Arm or disarm the 30-minute auto-stop of the running session.
+#[tauri::command]
+pub fn lan_set_auto_stop(state: tauri::State<'_, LanShared>, auto_stop: bool) -> LanInfo {
+    lan::set_auto_stop(&state, auto_stop)
 }
 
 #[tauri::command]

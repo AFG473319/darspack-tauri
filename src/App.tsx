@@ -196,16 +196,17 @@ export default function App() {
 
   const lanRunning = lanInfo?.running ?? false;
   const lanExpiresAt = lanInfo?.expiresAt ?? null;
+  const lanAutoStop = lanInfo?.autoStop ?? true;
 
   // One-second tick so the auto-off countdown visibly counts.
   useEffect(() => {
-    if (!lanRunning) return undefined;
+    if (!lanRunning || !lanAutoStop) return undefined;
     const id = window.setInterval(
       () => setNowSec(Math.floor(Date.now() / 1000)),
       1000,
     );
     return () => window.clearInterval(id);
-  }, [lanRunning]);
+  }, [lanRunning, lanAutoStop]);
 
   const handleLanStop = async (): Promise<void> => {
     setLanBusy(true);
@@ -655,13 +656,15 @@ export default function App() {
                 <span className="lan-pulse" aria-hidden="true" />
                 <span className="lan-banner-text">
                   <strong>{t.lanOnBanner}</strong>
-                  {lanExpiresAt != null && (
+                  {lanExpiresAt != null ? (
                     <span>
                       {t.lanAutoOff}{' '}
                       <span className="mono">
                         {formatRemaining(lanExpiresAt - nowSec, fa)}
                       </span>
                     </span>
+                  ) : (
+                    !lanAutoStop && <span>{t.lanNoAutoOff}</span>
                   )}
                 </span>
                 <span className="lan-banner-spacer" />

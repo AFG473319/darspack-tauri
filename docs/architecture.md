@@ -90,7 +90,9 @@ tests (Rust)          inline #[cfg(test)] modules, mirroring Python test names
    configured library via `core/settings.rs`.
 4. **LAN + sync:** `lan.rs` — tiny_http server bound
    only while sharing is on, per-session 6-digit PIN with rolling
-   lockout, 30-minute auto-stop; the embedded single-page phone client;
+   lockout, optional 30-minute auto-stop (armed by default, can be
+   turned off for the session before starting or while running);
+   the embedded single-page phone client;
    the Python §6 browser endpoints (`/api/search`, `/api/subjects`,
    `/api/file/<id>` with Range resume, `/api/upload`) plus the mobile
    sync family (`/api/sync-manifest`, `/api/sync-upload`,
@@ -130,7 +132,7 @@ tests (Rust)          inline #[cfg(test)] modules, mirroring Python test names
    region plus minimize/maximize/close, permission-scoped in
    `capabilities/default.json`); a persistent banner mirrors the
    Python app's LAN indicator while sharing is on, with the
-   auto-off countdown fed by `LanInfo.expiresAt`; the share dialog
+   auto-off countdown fed by `LanInfo.expiresAt` when armed; the share dialog
    lays PIN, addresses and QR side by side so it fits without
    scrolling. The MCP sidecar is smoke-tested over real stdio in
    every CI build job (`scripts/mcp_smoke.py`).

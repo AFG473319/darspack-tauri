@@ -129,7 +129,9 @@ const STRINGS_FA = {
   shareStop: 'خاموش کردن اشتراک‌گذاری',
   sharePin: 'رمز ورود گوشی‌ها',
   shareHint:
-    'گوشی و کامپیوتر باید روی یک وای‌فای باشند. اشتراک‌گذاری بعد از ۳۰ دقیقه خودکار خاموش می‌شود.',
+    'گوشی و کامپیوتر باید روی یک وای‌فای باشند. اشتراک‌گذاری روشن می‌ماند تا خاموشش کنید؛ با گزینه‌ی زیر می‌توانید خاموش‌شدن خودکار بعد از ۳۰ دقیقه را هم روشن کنید.',
+  shareAutoStop: 'خاموش‌شدن خودکار بعد از ۳۰ دقیقه',
+  lanNoAutoOff: 'بدون خاموش‌شدن خودکار',
   shareScanHint: 'با دوربین گوشی اسکن کنید',
   lanOnBanner: 'اشتراک‌گذاری در شبکه روشن است',
   lanAutoOff: 'خاموش‌شدن خودکار تا',
@@ -308,7 +310,9 @@ const STRINGS_EN: Strings = {
   shareStop: 'Stop sharing',
   sharePin: 'Phone PIN',
   shareHint:
-    'Phone and computer must be on the same Wi-Fi. Sharing stops automatically after 30 minutes.',
+    'Phone and computer must be on the same Wi-Fi. Sharing stays on until you turn it off; the option below can also turn it off automatically after 30 minutes.',
+  shareAutoStop: 'Turn off automatically after 30 minutes',
+  lanNoAutoOff: 'No automatic turn-off',
   shareScanHint: 'Scan with your phone camera',
   lanOnBanner: 'LAN sharing is on',
   lanAutoOff: 'Auto-off in',

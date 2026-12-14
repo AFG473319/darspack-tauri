@@ -177,20 +177,25 @@ const MOCK_LAN_OFF: LanInfo = {
   port: 0,
   urls: [],
   qrSvg: '',
+  autoStop: true,
   expiresAt: null,
 };
 
 /** Sharing info as a scene scripts it; a plain preview shows placeholders. */
-function mockLan(scene: PreviewScene | null, running: boolean): LanInfo {
+function mockLan(scene: PreviewScene | null, running: boolean, autoStop?: boolean): LanInfo {
   if (!running) return MOCK_LAN_OFF;
   const lan = scene?.lan;
+  const armed = autoStop ?? lan?.autoStop ?? true;
   return {
     running: true,
     pin: lan?.pin ?? '000000',
     port: lan?.port ?? 0,
     urls: lan?.urls ?? ['(browser preview)'],
     qrSvg: scene?.qrStandIn ?? '',
-    expiresAt: Math.floor(Date.now() / 1000) + (lan?.remainingSec ?? 30 * 60),
+    autoStop: armed,
+    expiresAt: armed
+      ? Math.floor(Date.now() / 1000) + (lan?.remainingSec ?? 30 * 60)
+      : null,
   };
 }
 
@@ -705,9 +710,16 @@ export async function lanStatus(): Promise<LanInfo> {
   return mockLan(scene, scene?.lan?.running ?? false);
 }
 
-export async function lanStart(): Promise<LanInfo> {
-  if (IS_TAURI) return invoke<LanInfo>('lan_start');
-  return mockLan(await scripted('lanStart'), true);
+export async function lanStart(autoStop = true): Promise<LanInfo> {
+  if (IS_TAURI) return invoke<LanInfo>('lan_start', { autoStop });
+  return mockLan(await scripted('lanStart'), true, autoStop);
+}
+
+/** Arm or disarm the 30-minute auto-stop of the running session. */
+export async function lanSetAutoStop(autoStop: boolean): Promise<LanInfo> {
+  if (IS_TAURI) return invoke<LanInfo>('lan_set_auto_stop', { autoStop });
+  const scene = await scripted('lanSetAutoStop');
+  return mockLan(scene, scene?.lan?.running ?? true, autoStop);
 }
 
 export async function lanStop(): Promise<LanInfo> {

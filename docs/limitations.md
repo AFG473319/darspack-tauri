@@ -15,8 +15,8 @@ Honest list, updated whenever a real flaw is found.
   backup + restore-to-empty-folder). Exports run synchronously on a
   worker — very large exports show no progress bar yet.
 - **LAN sharing is wired** (phone page + mobile sync, PIN + lockout,
-  30-minute auto-stop). Plain HTTP on the LAN without TLS, like the
-  Python app.
+  optional 30-minute auto-stop, on by default). Plain HTTP on the LAN
+  without TLS, like the Python app.
 - **Content detection is wired** (opt-in; desktop + package imports
   only, like the Python app). Plain-text sampling tries UTF-8 then
   Latin-1 (no cp1256 table); PDF text uses the same Tj/TJ stream

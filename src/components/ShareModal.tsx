@@ -25,6 +25,9 @@ export default function ShareModal({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+  // The auto-stop choice made before starting; while running, the
+  // session's own `autoStop` is the value that counts.
+  const [autoStopPref, setAutoStopPref] = useState(true);
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
 
   useEffect(() => {
@@ -43,14 +46,15 @@ export default function ShareModal({
   }, []);
 
   const runningNow = info?.running ?? false;
+  const armedNow = runningNow && info?.expiresAt != null;
   useEffect(() => {
-    if (!runningNow) return undefined;
+    if (!armedNow) return undefined;
     const id = window.setInterval(
       () => setNowSec(Math.floor(Date.now() / 1000)),
       1000,
     );
     return () => window.clearInterval(id);
-  }, [runningNow]);
+  }, [armedNow]);
 
   const run = async (fn: () => Promise<LanInfo>): Promise<void> => {
     setBusy(true);
@@ -79,6 +83,28 @@ export default function ShareModal({
   };
 
   const running = info?.running ?? false;
+
+  // Before starting this only sets the preference the start carries;
+  // while running it flips the live session (PIN and addresses stay).
+  const autoStopControl = (
+    <label className="share-auto-stop">
+      <input
+        type="checkbox"
+        className="bulk-check"
+        checked={running ? (info?.autoStop ?? autoStopPref) : autoStopPref}
+        disabled={busy}
+        onChange={(e) => {
+          const next = e.target.checked;
+          if (running) {
+            void run(() => api.lanSetAutoStop(next));
+          } else {
+            setAutoStopPref(next);
+          }
+        }}
+      />
+      {t.shareAutoStop}
+    </label>
+  );
 
   return (
     <motion.div
@@ -110,11 +136,13 @@ export default function ShareModal({
             <p className="modal-sub">{t.loading}</p>
           ) : !running ? (
             <div style={{ textAlign: 'center', paddingBlock: '1rem' }}>
+              {autoStopControl}
               <motion.button
                 type="button"
                 className="btn btn-primary btn-hero"
                 disabled={busy}
-                onClick={() => void run(api.lanStart)}
+                style={{ marginTop: '1rem' }}
+                onClick={() => void run(() => api.lanStart(autoStopPref))}
                 whileHover={{ scale: 1.04 }}
                 whileTap={{ scale: 0.96 }}
               >
@@ -131,14 +159,17 @@ export default function ShareModal({
                 <div className="share-pin mono" dir="ltr">
                   {info.pin}
                 </div>
-                {info.expiresAt != null && (
+                {info.expiresAt != null ? (
                   <div className="share-remaining">
                     {t.lanAutoOff}{' '}
                     <span className="mono">
                       {formatRemaining(info.expiresAt - nowSec, fa)}
                     </span>
                   </div>
+                ) : (
+                  <div className="share-remaining">{t.lanNoAutoOff}</div>
                 )}
+                {autoStopControl}
 
                 <div className="share-urls">
                   {info.urls.map((url) => (

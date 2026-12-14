@@ -31,6 +31,7 @@ pub fn run() {
             commands::lan_start,
             commands::lan_stop,
             commands::lan_status,
+            commands::lan_set_auto_stop,
             commands::get_detect_from_content,
             commands::set_detect_from_content,
             commands::get_stats,

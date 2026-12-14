@@ -1,8 +1,10 @@
 //! Opt-in LAN sharing (اشتراک‌گذاری در شبکه).
 //!
 //! A small HTTP server bound to all interfaces *only while sharing is
-//! on*, off by default, never exposed beyond the LAN, and stopped by
-//! itself after 30 minutes. Every `/api/*` call needs the per-session
+//! on*, off by default, never exposed beyond the LAN. When the
+//! auto-stop option is on (the default) it stops by itself after
+//! 30 minutes; with it off it stays on until stopped manually.
+//! Every `/api/*` call needs the per-session
 //! 6-digit PIN (`?pin=`); 5 wrong attempts from one IP lock it out for
 //! 30 seconds. Plain HTTP on the LAN is a documented limitation (the
 //! threat model is casual classmates, not attackers).
@@ -76,8 +78,11 @@ pub struct LanInfo {
     pub port: u16,
     pub urls: Vec<String>,
     pub qr_svg: String,
-    /// Unix seconds when the 30-minute auto-stop fires (null when off),
-    /// so the UI can count down instead of just saying "on".
+    /// Whether the 30-minute auto-stop is armed for this session.
+    pub auto_stop: bool,
+    /// Unix seconds when the 30-minute auto-stop fires; null while off
+    /// or when `auto_stop` is false, so the UI can count down instead
+    /// of just saying "on".
     pub expires_at: Option<u64>,
 }
 
@@ -87,7 +92,9 @@ struct Inner {
     port: u16,
     root: PathBuf,
     failures: HashMap<String, Vec<Instant>>,
-    started: Option<Instant>,
+    /// When the auto-stop fires; `None` while off or when the
+    /// auto-stop option is disabled for this session.
+    deadline: Option<Instant>,
     stop: Option<Arc<AtomicBool>>,
 }
 
@@ -99,7 +106,7 @@ impl Default for Inner {
             port: 0,
             root: PathBuf::new(),
             failures: HashMap::new(),
-            started: None,
+            deadline: None,
             stop: None,
         }
     }
@@ -160,17 +167,18 @@ fn info_locked(g: &Inner) -> LanInfo {
         String::new()
     };
     let expires_at = if g.running {
-        g.started.and_then(|started| {
-            let elapsed = started.elapsed();
-            if elapsed >= SHARE_TTL {
-                None
+        g.deadline.and_then(|deadline| {
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()?
+                .as_secs();
+            let now = Instant::now();
+            let remaining = if deadline > now {
+                deadline.duration_since(now).as_secs()
             } else {
-                let remaining = SHARE_TTL - elapsed;
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .ok()
-                    .map(|now| now.as_secs() + remaining.as_secs())
-            }
+                0
+            };
+            Some(now_unix + remaining)
         })
     } else {
         None
@@ -181,14 +189,17 @@ fn info_locked(g: &Inner) -> LanInfo {
         port: g.port,
         urls,
         qr_svg,
+        auto_stop: g.deadline.is_some(),
         expires_at,
     }
 }
 
 /// Start sharing on the configured library root. A fresh PIN is
 /// generated per start; starting while already running is a no-op
-/// that returns the current info.
-pub fn start(shared: &LanShared, root: PathBuf) -> Result<LanInfo, String> {
+/// that returns the current info. When `auto_stop` is true the
+/// session stops by itself after 30 minutes; when false it stays
+/// on until [`stop`] is called.
+pub fn start(shared: &LanShared, root: PathBuf, auto_stop: bool) -> Result<LanInfo, String> {
     let mut g = shared.inner.lock().unwrap();
     if g.running {
         return Ok(info_locked(&g));
@@ -210,7 +221,11 @@ pub fn start(shared: &LanShared, root: PathBuf) -> Result<LanInfo, String> {
     g.port = port;
     g.root = root;
     g.failures.clear();
-    g.started = Some(Instant::now());
+    g.deadline = if auto_stop {
+        Some(Instant::now() + SHARE_TTL)
+    } else {
+        None
+    };
     g.stop = Some(stop.clone());
     let inner = shared.inner.clone();
     std::thread::spawn(move || serve_loop(server, inner, stop));
@@ -223,8 +238,25 @@ pub fn stop(shared: &LanShared) -> LanInfo {
         flag.store(true, Ordering::SeqCst);
     }
     g.running = false;
-    g.started = None;
+    g.deadline = None;
     g.stop = None;
+    info_locked(&g)
+}
+
+/// Turn the 30-minute auto-stop on or off for the running session,
+/// without restarting the server (PIN and port stay the same).
+/// Turning it on arms a fresh 30-minute deadline from now; setting
+/// the value it already has leaves the current deadline untouched.
+pub fn set_auto_stop(shared: &LanShared, auto_stop: bool) -> LanInfo {
+    let mut g = shared.inner.lock().unwrap();
+    if g.running {
+        let armed = g.deadline.is_some();
+        if auto_stop && !armed {
+            g.deadline = Some(Instant::now() + SHARE_TTL);
+        } else if !auto_stop && armed {
+            g.deadline = None;
+        }
+    }
     info_locked(&g)
 }
 
@@ -247,12 +279,12 @@ fn serve_loop(server: Server, inner: Arc<Mutex<Inner>>, stop: Arc<AtomicBool>) {
                 }
                 let expired = {
                     let g = inner.lock().unwrap();
-                    g.started.map_or(false, |t| t.elapsed() >= SHARE_TTL)
+                    g.deadline.map_or(false, |d| Instant::now() >= d)
                 };
                 if expired {
                     let mut g = inner.lock().unwrap();
                     g.running = false;
-                    g.started = None;
+                    g.deadline = None;
                     g.stop = None;
                     break;
                 }
@@ -1623,8 +1655,10 @@ mod tests {
         let root = lib.root().to_path_buf();
 
         let shared = LanShared::default();
-        let info = start(&shared, root.clone()).unwrap();
+        let info = start(&shared, root.clone(), true).unwrap();
         assert!(info.running);
+        assert!(info.auto_stop);
+        assert!(info.expires_at.is_some());
         assert_eq!(info.pin.len(), 6);
         assert!(info.port > 0);
         assert!(!info.urls.is_empty());
@@ -1704,6 +1738,60 @@ mod tests {
     }
 
     #[test]
+    fn auto_stop_can_be_turned_off_and_on_without_restarting() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-lanauto-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = Library::new(base.join("library"));
+        {
+            let _conn = lib.connect().unwrap();
+        }
+        let shared = LanShared::default();
+
+        // Started with the auto-stop off: no deadline is reported.
+        let info = start(&shared, lib.root().to_path_buf(), false).unwrap();
+        assert!(info.running);
+        assert!(!info.auto_stop);
+        assert_eq!(info.expires_at, None);
+
+        // Turning it on arms a fresh deadline; PIN and port stay put.
+        let armed = set_auto_stop(&shared, true);
+        assert!(armed.running);
+        assert!(armed.auto_stop);
+        let expires = armed.expires_at.expect("armed session has a deadline");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(
+            expires > now && expires <= now + 30 * 60,
+            "expires: {expires}"
+        );
+        assert_eq!(armed.pin, info.pin);
+        assert_eq!(armed.port, info.port);
+
+        // Setting the same value again keeps the existing deadline
+        // (the reported second may wobble by one as time passes).
+        let rearmed = set_auto_stop(&shared, true);
+        let rearmed_expires = rearmed.expires_at.expect("still armed");
+        assert!(rearmed_expires.abs_diff(expires) <= 1);
+
+        // Turning it off clears the deadline without stopping.
+        let disarmed = set_auto_stop(&shared, false);
+        assert!(disarmed.running);
+        assert!(!disarmed.auto_stop);
+        assert_eq!(disarmed.expires_at, None);
+        assert_eq!(disarmed.pin, info.pin);
+        assert_eq!(disarmed.port, info.port);
+
+        let stopped = stop(&shared);
+        assert!(!stopped.running);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn upload_name_helpers() {
         assert_eq!(
             upload_basename("C:\\dir\\جزوه ریاضی.pdf"),
@@ -1728,7 +1816,7 @@ mod tests {
             let _conn = lib.connect().unwrap();
         }
         let shared = LanShared::default();
-        let info = start(&shared, lib.root().to_path_buf()).unwrap();
+        let info = start(&shared, lib.root().to_path_buf(), true).unwrap();
 
         // Browser upload (phone page) with a Persian name carrying
         // spaces and parentheses.

@@ -44,6 +44,7 @@ export type ScriptedCommand =
   | 'lanStatus'
   | 'lanStart'
   | 'lanStop'
+  | 'lanSetAutoStop'
   | 'submitFeedback'
   | 'relocateLibrary'
   | 'restoreBackup';
@@ -84,6 +85,8 @@ export type LanScript = {
   pin?: string;
   port?: number;
   urls?: string[];
+  /** Whether the 30-minute auto-stop is armed (defaults to armed). */
+  autoStop?: boolean;
   /** Seconds left before sharing turns itself off. */
   remainingSec?: number;
 };
@@ -559,6 +562,12 @@ const SCENES: Omit<PreviewScene, 'qrStandIn'>[] = [
     libraryPath: SHARED_PATH,
     files: sampleFiles(),
     lan: { running: true, ...DEFAULT_LAN, remainingSec: 47 },
+  },
+  {
+    id: 'lan-unlimited',
+    libraryPath: SHARED_PATH,
+    files: sampleFiles(),
+    lan: { running: true, ...DEFAULT_LAN, autoStop: false },
   },
   {
     id: 'import',
