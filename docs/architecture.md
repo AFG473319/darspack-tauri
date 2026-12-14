@@ -39,7 +39,8 @@ tests (Rust)          inline #[cfg(test)] modules, mirroring Python test names
 ## How it fits together
 
 - **Commands are stateless per call.** Each command opens the catalog at
-  the default library path, ensures the schema (create-if-missing +
+  the configured library path (the settings override, or the default
+  folder when none is set), ensures the schema (create-if-missing +
   ordered migrations via `PRAGMA user_version`, currently v2), runs its
   query, and closes.
 - **Opening a file** (`open_file`) resolves the stored path, checks the
@@ -55,6 +56,23 @@ tests (Rust)          inline #[cfg(test)] modules, mirroring Python test names
   stay identical, so a library folder can be copied over deliberately and
   will open unchanged. Subjects are **not** preset-seeded — the Python
   app dropped that; subjects appear once used.
+- **Changing the library location.** The configured folder lives in
+  `settings.json` in the OS config folder (`core/settings.rs`, written
+  atomically; a damaged file still yields its library path when a
+  readable one survives, and an override naming a file falls back to
+  the default). Two operations change it, and both validate before
+  writing anything: *move* copies the library into an empty or new
+  folder — catalogued files hash-verified on arrival, the trash
+  folders and root feedback files copied, the catalog delivered by a
+  `VACUUM INTO` snapshot, then the copy reopened and verified row for
+  row before settings switch; a failed move removes its partial
+  destination and leaves the old library untouched. *Open* switches
+  without copying, accepting only a folder with a readable catalog or
+  a completely empty folder. Same-folder and nested-folder choices
+  are refused, a non-empty destination is never overwritten, and both
+  operations are refused while LAN sharing is on (the server keeps
+  serving the folder it started on). One location change runs at a
+  time.
 - **Flag, never touch.** `dedup.rs` computes per-file issue flags
   (exact-duplicate groups R1, same-name conflicts R2, same-content
   different-name R3) for display. Nothing is deleted or overwritten
