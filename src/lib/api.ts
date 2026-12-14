@@ -28,6 +28,7 @@ import type {
   LibraryFile,
   LibraryStats,
   LibrarySummary,
+  McpSetupInfo,
   SubjectCount,
   TrashEntry,
   UpdateFileMetaPayload,
@@ -203,6 +204,42 @@ export async function appInfo(): Promise<AppInfo> {
     version: scene?.version ?? '0.1.0',
     libraryPath: scene?.libraryPath ?? '(browser preview)',
     platform: 'browser',
+  };
+}
+
+/** Resolved MCP setup texts for this machine; placeholders in preview. */
+export async function getMcpSetupInfo(): Promise<McpSetupInfo> {
+  if (IS_TAURI) return invoke<McpSetupInfo>('mcp_setup_info');
+  await scripted('getMcpSetupInfo');
+  const serverPath = 'darspack-mcp (browser preview)';
+  const commandLine = `${serverPath} --library (browser preview)`;
+  return {
+    available: true,
+    note: '',
+    serverPath,
+    libraryPath: '(browser preview)',
+    commandLine,
+    selftestLine: `${commandLine} --selftest`,
+    opencodeAddLine: `opencode mcp add darspack -- ${commandLine}`,
+    claudeAddLine: `claude mcp add darspack -- ${commandLine}`,
+    prompt: [
+      '# Connect to DarsPack MCP Server',
+      '',
+      '(browser preview — the installed app fills in the real paths)',
+      '',
+      commandLine,
+      `${commandLine} --selftest`,
+    ].join('\n'),
+    mcpConfigJson: JSON.stringify(
+      { mcpServers: { darspack: { command: serverPath, args: ['--library', '(browser preview)'] } } },
+      null,
+      2,
+    ),
+    opencodeConfigJson: JSON.stringify(
+      { mcp: { servers: { darspack: { type: 'local', command: [serverPath, '--library', '(browser preview)'] } } } },
+      null,
+      2,
+    ),
   };
 }
 

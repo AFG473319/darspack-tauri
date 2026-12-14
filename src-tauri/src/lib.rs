@@ -9,6 +9,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
+            commands::mcp_setup_info,
             commands::open_library,
             commands::list_files,
             commands::open_file,

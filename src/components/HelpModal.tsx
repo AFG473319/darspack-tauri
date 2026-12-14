@@ -1,7 +1,10 @@
 // Help center (راهنما) — the in-app setup prompt for AI agents, plus
 // the keyboard shortcuts, in the user's own words.
+import { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
 import Icon from './Icon';
+import { getMcpSetupInfo } from '../lib/api';
+import type { McpSetupInfo } from '../lib/types';
 import type { Strings } from '../i18n';
 
 const SHORTCUTS: [string, string][] = [
@@ -16,6 +19,55 @@ const SHORTCUTS: [string, string][] = [
 ];
 
 export default function HelpModal({ t, onClose }: { t: Strings; onClose: () => void }) {
+  const [setup, setSetup] = useState<McpSetupInfo | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    getMcpSetupInfo()
+      .then((info) => {
+        if (alive) setSetup(info);
+      })
+      .catch(() => {
+        if (alive) setLoadFailed(true);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const copyText = (key: string, text: string): void => {
+    if (!navigator.clipboard?.writeText) return;
+    void navigator.clipboard
+      .writeText(text)
+      .then(() => {
+        setCopiedKey(key);
+        window.setTimeout(() => {
+          setCopiedKey((prev) => (prev === key ? null : prev));
+        }, 1800);
+      })
+      .catch(() => undefined);
+  };
+
+  const commandRow = (key: string, label: string, command: string) => (
+    <>
+      <p className="help-mcp-label">{label}</p>
+      <div className="help-mcp-row">
+        <code className="help-mcp-cmd">{command}</code>
+        <button
+          type="button"
+          className="icon-btn"
+          title={t.helpMcpCopyCommand}
+          aria-label={t.helpMcpCopyCommand}
+          onClick={() => copyText(key, command)}
+        >
+          <Icon name={copiedKey === key ? 'check' : 'copy'} size={16} />
+        </button>
+      </div>
+    </>
+  );
+
   return (
     <motion.div
       className="modal-backdrop"
@@ -29,7 +81,7 @@ export default function HelpModal({ t, onClose }: { t: Strings; onClose: () => v
     >
       <motion.div
         className="modal-panel"
-        style={{ width: 'min(38rem, 94vw)' }}
+        style={{ width: 'min(44rem, 94vw)' }}
         initial={{ opacity: 0, y: 24, scale: 0.97 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
         exit={{ opacity: 0, y: 12, scale: 0.98 }}
@@ -43,7 +95,46 @@ export default function HelpModal({ t, onClose }: { t: Strings; onClose: () => v
           <section className="help-section">
             <h3><Icon name="sparkles" size={16} />{t.helpAgent}</h3>
             <p>{t.helpAgentBody}</p>
-            <pre className="help-code">darspack-mcp --selftest</pre>
+            {loadFailed ? (
+              <p className="help-mcp-note">{t.helpMcpError}</p>
+            ) : setup == null ? (
+              <p>{t.helpMcpLoading}</p>
+            ) : (
+              <>
+                {!setup.available && (
+                  <p className="help-mcp-note">{t.helpMcpUnavailable}</p>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => copyText('prompt', setup.prompt)}
+                >
+                  <Icon name={copiedKey === 'prompt' ? 'check' : 'copy'} size={16} />
+                  {copiedKey === 'prompt' ? t.copied : t.helpMcpCopyPrompt}
+                </button>
+                <pre className="help-code help-mcp-prompt">{setup.prompt}</pre>
+                {setup.available && (
+                  <>
+                    {commandRow('selftest', t.helpMcpVerify, setup.selftestLine)}
+                    {commandRow('opencode', t.helpMcpRegisterOpenCode, setup.opencodeAddLine)}
+                    {commandRow('claude', t.helpMcpRegisterClaude, setup.claudeAddLine)}
+                    <p className="help-mcp-label">{t.helpMcpJson}</p>
+                    <div className="help-mcp-row">
+                      <pre className="help-code help-mcp-json">{setup.mcpConfigJson}</pre>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        title={t.helpMcpCopyCommand}
+                        aria-label={t.helpMcpCopyCommand}
+                        onClick={() => copyText('json', setup.mcpConfigJson)}
+                      >
+                        <Icon name={copiedKey === 'json' ? 'check' : 'copy'} size={16} />
+                      </button>
+                    </div>
+                  </>
+                )}
+              </>
+            )}
           </section>
           <section className="help-section">
             <h3><Icon name="list" size={16} />{t.helpShortcuts}</h3>
