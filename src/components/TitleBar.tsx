@@ -16,7 +16,7 @@ import type { Strings } from '../i18n';
 function MinimizeGlyph() {
   return (
     <svg width="13" height="13" viewBox="0 0 13 13" aria-hidden="true">
-      <path d="M1.5 6.5h10" stroke="currentColor" strokeWidth="1.1" />
+      <path d="M1.5 6.5h10" stroke="currentColor" strokeWidth="1" />
     </svg>
   );
 }
@@ -25,35 +25,37 @@ function MaximizeGlyph() {
   return (
     <svg width="13" height="13" viewBox="0 0 13 13" aria-hidden="true">
       <rect
-        x="2"
-        y="2"
-        width="9"
-        height="9"
+        x="1.5"
+        y="1.5"
+        width="10"
+        height="10"
         fill="none"
         stroke="currentColor"
-        strokeWidth="1.1"
+        strokeWidth="1"
       />
     </svg>
   );
 }
 
 function RestoreGlyph() {
+  // The rear square is drawn only outside the front square, so no
+  // stroke crosses the front square's interior.
   return (
     <svg width="13" height="13" viewBox="0 0 13 13" aria-hidden="true">
-      <rect
-        x="4.2"
-        y="1.4"
-        width="7.4"
-        height="7.4"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.1"
-      />
       <path
-        d="M8.8 4.8v6.8H1.4V4.2h3.4"
+        d="M4.5 4.5V1.5H11.5V8.5H8.5"
         fill="none"
         stroke="currentColor"
-        strokeWidth="1.1"
+        strokeWidth="1"
+      />
+      <rect
+        x="1.5"
+        y="4.5"
+        width="7"
+        height="7"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1"
       />
     </svg>
   );
