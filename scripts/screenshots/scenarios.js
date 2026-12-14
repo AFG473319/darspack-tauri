@@ -238,6 +238,8 @@ export const SCENARIOS = [
     { id: 'settings-move-typed', title: 'Settings: another folder typed in for the library', steps: [{ click: nav(5) }, { click: '#relocate-dest' }, { type: RELOCATE_PATH }], expect: ['.relocate-block'] },
     { id: 'settings-moved', title: 'The library moved to another folder', scene: 'relocate-ok', steps: [{ click: nav(5) }, { click: '#relocate-dest' }, { type: RELOCATE_PATH }, { click: '.relocate-block .btn' }], expect: ['.toast'] },
     { id: 'settings-move-refused', title: 'A library that could not be moved', scene: 'flaky', steps: [{ click: nav(5) }, { click: '#relocate-dest' }, { type: RELOCATE_PATH }, { click: '.relocate-block .btn' }], expect: ['.toast.error'] },
+    { id: 'settings-switched', title: 'Another folder opened as the library', scene: 'relocate-ok', steps: [{ click: nav(5) }, { click: '#relocate-dest' }, { type: RELOCATE_PATH }, { click: { css: '.relocate-block .btn', index: 2 } }], expect: ['.toast'] },
+    { id: 'settings-switch-refused', title: 'A folder that could not be opened as the library', scene: 'flaky', steps: [{ click: nav(5) }, { click: '#relocate-dest' }, { type: RELOCATE_PATH }, { click: { css: '.relocate-block .btn', index: 2 } }], expect: ['.toast.error'] },
     { id: 'settings-restore-refused', title: 'A backup that could not be restored', steps: [{ click: nav(5) }, { click: { css: '.about-link', index: 1 } }], expect: ['.toast.error'] },
     { id: 'settings-restored', title: 'A backup restored', scene: 'restore-ok', steps: [{ click: nav(5) }, { click: { css: '.about-link', index: 1 } }], expect: ['.toast', '.file-row'] },
   ]),

@@ -48,6 +48,8 @@ export type ScriptedCommand =
   | 'lanSetAutoStop'
   | 'submitFeedback'
   | 'relocateLibrary'
+  | 'switchLibrary'
+  | 'pickLibraryFolder'
   | 'restoreBackup';
 
 export type CommandBehaviour = {
@@ -699,6 +701,8 @@ const SCENES: Omit<PreviewScene, 'qrStandIn'>[] = [
       lanStart: { error: LAN_REFUSED },
       submitFeedback: { error: REFUSED },
       relocateLibrary: { error: REFUSED },
+      switchLibrary: { error: REFUSED },
+      pickLibraryFolder: { error: REFUSED },
     },
   },
 ];

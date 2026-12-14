@@ -4,6 +4,7 @@
 // tokens; the selected ring slides between cards (layoutId). Everything
 // here writes straight to App state (persisted in localStorage) — the UI
 // repaints instantly, which is half the delight of the screen.
+import { useState } from 'react';
 import { motion } from 'motion/react';
 import Icon from './Icon';
 import { FAMILIES, FAMILY_ORDER } from '../theme';
@@ -69,6 +70,8 @@ export default function SettingsScreen({
   detect,
   onDetectChange,
   onRelocate,
+  onSwitchLibrary,
+  onPickFolder,
 }: {
   t: Strings;
   fa: boolean;
@@ -85,8 +88,41 @@ export default function SettingsScreen({
   onRestoreBackup: () => void;
   detect: boolean;
   onDetectChange: (b: boolean) => void;
-  onRelocate: (dest: string) => Promise<void>;
+  onRelocate: (dest: string) => Promise<boolean>;
+  onSwitchLibrary: (dest: string) => Promise<boolean>;
+  onPickFolder: () => Promise<string | null>;
 }) {
+  const [busy, setBusy] = useState(false);
+  const destInput = (): HTMLInputElement | null =>
+    document.getElementById('relocate-dest') as HTMLInputElement | null;
+  const runLocationChange = async (
+    action: (dest: string) => Promise<boolean>,
+  ): Promise<void> => {
+    const el = destInput();
+    const dest = el?.value.trim() ?? '';
+    if (!dest || busy) return;
+    setBusy(true);
+    try {
+      const ok = await action(dest);
+      if (ok && el) el.value = '';
+    } finally {
+      setBusy(false);
+    }
+  };
+  const chooseFolder = async (): Promise<void> => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const picked = await onPickFolder();
+      const el = destInput();
+      if (picked && el) {
+        el.value = picked;
+        el.focus();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <div className="screen-pad settings-screen">
       <motion.h1
@@ -271,19 +307,37 @@ export default function SettingsScreen({
             id="relocate-dest"
             placeholder={libraryPath}
             dir="ltr"
+            disabled={busy}
             style={{ width: '100%', marginBottom: '0.6rem' }}
           />
           <button
             type="button"
             className="btn btn-ghost"
-            onClick={() => {
-              const el = document.getElementById('relocate-dest') as HTMLInputElement | null;
-              const dest = el?.value.trim() ?? '';
-              if (dest) void onRelocate(dest);
-            }}
+            disabled={busy}
+            onClick={() => void runLocationChange(onRelocate)}
           >
             <Icon name="folder-open" size={16} />
             {t.relocationTitle}
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={busy}
+            style={{ marginInlineStart: '0.4rem' }}
+            onClick={() => void chooseFolder()}
+          >
+            {t.relocationChoose}
+          </button>
+          <p className="modal-sub" style={{ marginTop: '0.9rem' }}>
+            {t.switchLibraryHint}
+          </p>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={busy}
+            onClick={() => void runLocationChange(onSwitchLibrary)}
+          >
+            {t.switchLibraryTitle}
           </button>
         </div>
         <button

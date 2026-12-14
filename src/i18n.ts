@@ -186,9 +186,13 @@ const STRINGS_FA = {
   sortSubject: 'درس',
   dropToImport: 'فایل‌ها را اینجا بیندازید تا اضافه شوند',
   relocationTitle: 'انتقال کتابخانه',
-  relocationHint: 'پوشه‌ی دیگری انتخاب کنید؛ فایل‌ها کپی و سپس تأیید می‌شوند.',
+  relocationHint: 'یک پوشه‌ی خالی یا تازه انتخاب کنید؛ فایل‌ها کپی و تأیید می‌شوند و کتابخانه‌ی کنونی دست‌نخورده می‌ماند.',
   relocationDone: 'کتابخانه جابهجا شد',
   relocationSame: 'همان پوشه انتخاب شد',
+  relocationChoose: 'انتخاب پوشه…',
+  switchLibraryTitle: 'باز کردن پوشه‌ی دیگر به‌عنوان کتابخانه',
+  switchLibraryHint: 'پوشه‌ای که کتابخانه است یا پوشه‌ای خالی انتخاب کنید؛ چیزی کپی نمی‌شود و کتابخانه‌ی کنونی سر جایش می‌ماند.',
+  switchDone: 'کتابخانه عوض شد',
 };
 
 export type Strings = {
@@ -377,9 +381,13 @@ const STRINGS_EN: Strings = {
   sortSubject: 'Subject',
   dropToImport: 'Drop files here to add them',
   relocationTitle: 'Move library',
-  relocationHint: 'Pick another folder; files are copied and verified before the switch.',
+  relocationHint: 'Pick an empty or new folder; files are copied and verified, and the current library is left untouched.',
   relocationDone: 'Library moved',
   relocationSame: 'Same folder selected',
+  relocationChoose: 'Choose folder…',
+  switchLibraryTitle: 'Open another folder as the library',
+  switchLibraryHint: 'Pick a folder that is a library, or an empty folder; nothing is copied and the current library stays where it is.',
+  switchDone: 'Library changed',
 };
 
 export const STRINGS: Record<Lang, Strings> = {
