@@ -143,6 +143,7 @@ export const SCENARIOS = [
     { id: 'selection-copies', title: 'Every copy in the library selected at once', scene: 'library-issues', steps: [{ click: rowCheck(0) }, { click: dock(0) }], expect: ['.selection-dock'] },
     { id: 'selection-cleared', title: 'The selection cleared', steps: [{ click: rowCheck(0) }, { click: rowCheck(1) }, { click: dock(4) }, { wait: '.selection-dock', gone: true }] },
     { id: 'menu', title: 'The menu of a file', steps: [{ rightClick: row(2) }], sizes: true, themes: 'all' },
+    { id: 'menu-item-hovered', title: 'The menu of a file, an entry under the pointer', steps: [{ rightClick: row(2) }, { hover: ctx(0) }] },
     { id: 'menu-danger-hovered', title: 'The menu of a file, the deleting entry under the pointer', steps: [{ rightClick: row(2) }, { hover: '.ctx-menu .ctx-item.danger' }] },
     { id: 'menu-closed', title: 'The menu of a file, closed by a click next to it', steps: [{ rightClick: row(2) }, { click: '.ctx-overlay' }, { wait: '.ctx-menu', gone: true }] },
     { id: 'menu-details', title: 'The details opened from the menu', steps: [{ rightClick: row(2) }, { click: ctx(1) }], expect: ['.detail-pane'] },
