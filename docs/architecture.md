@@ -111,8 +111,11 @@ tests (Rust)          inline #[cfg(test)] modules, mirroring Python test names
    the Rust Jalali conversion used to stamp school years.
 6. **MCP server:** `src/bin/darspack-mcp.rs` — a
    headless stdio JSON-RPC 2.0 binary (16 tools, same names/shapes as
-   the Python server), bundled as a Tauri sidecar next to the app
-   (`bundle.externalBin` in `tauri.conf.json`).
+   the Python server), bundled beside the app through the package's
+   second `src/bin` target — the Tauri CLI bundles every bin target
+   of the package, so the sidecar needs no extra bundler entry
+   (declaring the same file under `bundle.externalBin` as well would
+   install it twice and fail MSI packaging).
    `core/mcp_launch.rs` resolves the sidecar path and the configured
    library once and builds the setup prompt and client configs shared
    by the help window and the CLI: `--selftest` prints a

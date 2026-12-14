@@ -43,9 +43,10 @@ use its full path.
 | `darspack.exe` / `darspack` | windowed | the Tauri desktop app |
 | `darspack-mcp.exe` / `darspack-mcp` | console | the MCP server over stdio |
 
-The installer bundles (`bundle.externalBin`) and the portable
-archives ship the server next to the app. Configurations must point
-at the server:
+The installers and the portable archives ship the server next to
+the app: the Tauri CLI bundles every binary target of the package,
+which includes the sidecar. Configurations must point at the
+server:
 
 - the windowed app has no usable stdin/stdout, so stdio clients
   would wait forever;

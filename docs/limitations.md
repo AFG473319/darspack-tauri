@@ -25,8 +25,9 @@ Honest list, updated whenever a real flaw is found.
 - **MCP server is wired** (`darspack-mcp` sidecar binary, stdio JSON-RPC;
   see `docs/mcp.md`). It opens the configured library like the GUI,
   and the `--selftest` / `--print-config` / `--print-agent-prompt`
-  reports resolve that same library. The installers bundle the
-  sidecar next to the app (`bundle.externalBin`); the portable
+  reports resolve that same library. The installers ship the
+  sidecar next to the app through the package's second `src/bin`
+  target, which the Tauri CLI bundles automatically; the portable
   archives ship both executables. One packaging caveat: inside the
   Linux AppImage the sidecar only exists under the mounted AppImage
   path, which has no stable address for a client configuration — use
