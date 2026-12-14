@@ -4,6 +4,7 @@
 import { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
 import Icon from './Icon';
+import SubjectSelect from './SubjectSelect';
 import * as api from '../lib/api';
 import type { Strings } from '../i18n';
 
@@ -109,12 +110,16 @@ export default function FeedbackModal({
                 ))}
               </div>
             </div>
-            <label className="field">
+            <div className="field">
               <span className="field-label">{t.feedbackCategory}</span>
-              <select value={category} onChange={(e) => setCategory(e.target.value)}>
-                {t.feedbackCategories.map((c) => <option key={c} value={c}>{c}</option>)}
-              </select>
-            </label>
+              <SubjectSelect
+                block
+                options={t.feedbackCategories.map((c) => ({ value: c, label: c }))}
+                value={category}
+                onChange={setCategory}
+                ariaLabel={t.feedbackCategory}
+              />
+            </div>
             <label className="field">
               <span className="field-label">{t.feedbackMessage}</span>
               <textarea value={message} onChange={(e) => setMessage(e.target.value)} rows={4} />

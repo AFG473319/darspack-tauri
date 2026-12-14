@@ -130,7 +130,6 @@ body,
 .btn,
 .search-box,
 input,
-select,
 textarea,
 .family-card,
 .segmented,
@@ -153,7 +152,6 @@ button {
 
 button:focus-visible,
 input:focus-visible,
-select:focus-visible,
 textarea:focus-visible,
 a:focus-visible {
   outline: 2px solid var(--accent);
@@ -521,7 +519,6 @@ a:focus-visible {
 }
 
 input,
-select,
 textarea {
   font-family: inherit;
   font-size: 0.95rem;
@@ -537,17 +534,10 @@ textarea::placeholder {
   color: var(--faint);
 }
 input:focus,
-select:focus,
 textarea:focus {
   border-color: var(--accent);
   outline: none;
   box-shadow: none;
-}
-
-select {
-  appearance: none;
-  padding-inline-end: 2rem;
-  cursor: pointer;
 }
 
 /* ---------- library screen ---------- */
@@ -719,6 +709,13 @@ select {
 
 .dropdown-wrap {
   position: relative;
+}
+
+.dropdown-block {
+  width: 100%;
+}
+.dropdown-block .dropdown-btn {
+  width: 100%;
 }
 
 .dropdown-btn {
@@ -2459,7 +2456,6 @@ kbd {
   border-bottom-width: 1px;
 }
 input,
-select,
 textarea {
   background: var(--surface2);
   border: 1px solid var(--border);
@@ -2467,7 +2463,6 @@ textarea {
   padding: 0.55rem 0.85rem;
 }
 input:focus,
-select:focus,
 textarea:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent);
@@ -2764,8 +2759,7 @@ textarea:focus {
   min-width: 0;
 }
 .field input,
-.field textarea,
-.field select {
+.field textarea {
   width: 100%;
   min-width: 0;
 }

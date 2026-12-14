@@ -255,6 +255,7 @@ export const SCENARIOS = [
     { id: 'help', title: 'Help', steps: [{ click: foot(0) }], sizes: true, themes: 'all' },
     { id: 'help-by-key', title: 'Help, opened by its key', steps: [{ press: 'F1' }], expect: ['.help-section'] },
     { id: 'feedback-empty', title: 'Feedback, nothing written yet', steps: [{ click: foot(1) }], expect: ['.star-btn'] },
+    { id: 'feedback-topic', title: 'Feedback: the topic list open', steps: [{ click: foot(1) }, { click: '.modal-panel .dropdown-btn' }], expect: ['.dropdown-pop'] },
     { id: 'feedback-rated', title: 'Feedback: four stars given', steps: [{ click: foot(1) }, { click: { css: '.star-btn', index: 3 } }], expect: ['.star-btn.on'] },
     { id: 'feedback-written', title: 'Feedback ready to send', steps: feedbackForm, sizes: true, themes: 'all', expect: ['.modal-panel .modal-foot .btn-primary:not(:disabled)'] },
     { id: 'feedback-sending', title: 'Feedback being sent', scene: 'slow', steps: [...feedbackForm, { click: save }], expect: ['.modal-foot .btn-primary:disabled'], settle: 80 },
