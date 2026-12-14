@@ -66,10 +66,11 @@ builds the Windows and Linux bundles.
 ## Notes for future maintainers
 
 - The MCP sidecar (`darspack-mcp`) is a second binary target in the
-  same Cargo package: the bundler includes it beside the main app
-  automatically (`default-run` names the main binary). Build jobs
-  pre-build it with `cargo build --release --bin darspack-mcp`; the
-  check job stubs its `binaries/` path so tauri-build's resource
+  same Cargo package, declared under `bundle.externalBin` in
+  `tauri.conf.json` (`default-run` names the main binary). Build jobs
+  pre-build it with `cargo build --release --bin darspack-mcp` and
+  stage the real binary into `src-tauri/binaries/` before bundling;
+  the check job stubs that path so tauri-build's externalBin
   validation passes during `cargo test`.
 - No lockfiles are committed yet, so CI uses `npm install`. Committing
   `package-lock.json` + `Cargo.lock` and switching to frozen installs is a
