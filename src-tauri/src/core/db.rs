@@ -117,6 +117,14 @@ pub fn connect(db_path: &Path) -> Result<Connection, rusqlite::Error> {
     Ok(conn)
 }
 
+/// Open an existing catalog for read-only checks (no file creation, no
+/// journal-mode or schema changes). Used to tell a real library folder
+/// from any other folder holding a file named `catalog.db` before the
+/// app switches to it.
+pub fn open_existing(db_path: &Path) -> Result<Connection, rusqlite::Error> {
+    Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+}
+
 /// Create all tables if missing, then migrate; safe on every open.
 pub fn init_schema(conn: &mut Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch(SCHEMA)?;
