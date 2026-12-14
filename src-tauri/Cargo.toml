@@ -1,6 +1,6 @@
 [package]
 name = "darspack"
-version = "0.1.0"
+version = "0.2.0"
 description = "DarsPack — offline, Persian-first organizer for school files"
 authors = ["Arian-Arvin"]
 edition = "2021"
