@@ -39,8 +39,17 @@ Honest list, updated whenever a real flaw is found.
 - **Feedback posts only when an endpoint is configured** (empty by
   default = local-only). The draft/entries live in the library folder;
   the optional POST runs on an async command with an 8-second timeout.
-- **Library relocation** copies and verifies catalogued files, then
-  points settings at the new folder. It never deletes the old folder.
+- **Moving or opening another library folder** is wired. Move copies
+  catalogued files (hash-verified twice), the trash folders and the
+  root feedback files into an empty or new folder, and switches only
+  after the copy reopens and matches row for row; a failed move
+  removes the partial destination. Open-as-library accepts a folder
+  with a readable catalog, or an empty folder, and copies nothing.
+  A non-empty destination is refused instead of overwritten, and the
+  current folder is never deleted. Both operations are refused while
+  LAN sharing is on, because the server keeps serving the folder it
+  started on. A running MCP server does the same: restart it after
+  changing the library folder so it re-reads the setting.
 - **Drag-and-drop import** uses the dropped paths in the installed app;
   in the browser preview it can only report an import attempt.
 - **Frontend preferences** (theme family/mode, language, font size) live

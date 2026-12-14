@@ -55,7 +55,11 @@ server:
 
 `src-tauri/src/core/mcp_launch.rs` resolves the working command once;
 the help window, `--print-config`, `--print-agent-prompt` and
-`--selftest` all describe that same command.
+`--selftest` all describe that same command. Those reports resolve
+the configured library the same way the server does, so a printed
+config follows a library moved in the desktop app. A server that is
+already running keeps the library it started with: restart it after
+changing the library folder in the app.
 
 ---
 
