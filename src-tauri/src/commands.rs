@@ -8,7 +8,8 @@
 //! the UI thread.
 
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use tauri::Manager;
 
 use crate::core::library::{FileRow, ImportReport, Library, LibrarySummary, TrashEntry, UpdateMeta};
@@ -23,6 +24,34 @@ fn config_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 
 fn lib_for(app: &tauri::AppHandle) -> Result<Library, String> {
     Ok(Library::configured(&config_dir(app)?))
+}
+
+/// One library-location change at a time. A relocation is long, and
+/// a second change started during it (double click, a retry) would
+/// race the first one's destination checks and settings write.
+static LIBRARY_SWITCH_LOCK: Mutex<()> = Mutex::new(());
+
+fn library_switch_guard() -> Result<MutexGuard<'static, ()>, String> {
+    match LIBRARY_SWITCH_LOCK.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            Err("تغییر کتابخانه در حال انجام است؛ کمی صبر کن.".to_string())
+        }
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
+    }
+}
+
+/// The LAN server keeps serving the library it was started on, so a
+/// location change while it runs would strand phones on the old
+/// folder while the app itself moved on. Refuse until sharing stops.
+fn ensure_lan_stopped(state: &LanShared) -> Result<(), String> {
+    if lan::status(state).running {
+        return Err(
+            "اشتراک‌گذاری شبکه روشن است؛ پیش از تغییر کتابخانه آن را خاموش کن."
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -287,21 +316,30 @@ pub async fn export_backup(app: tauri::AppHandle, dest: String) -> Result<Export
 }
 
 /// Restore a backup into an empty destination folder, then point the
-/// app's configured library at it.
+/// app's configured library at it. The restored folder is opened and
+/// summarized BEFORE settings switch to it, so a backup whose catalog
+/// cannot be read never becomes the configured library.
 #[tauri::command]
 pub async fn restore_backup(
     app: tauri::AppHandle,
+    state: tauri::State<'_, LanShared>,
     zip_path: String,
     dest: String,
 ) -> Result<LibrarySummary, String> {
-    package::restore_backup(std::path::Path::new(&zip_path), std::path::Path::new(&dest))?;
+    let _guard = library_switch_guard()?;
+    ensure_lan_stopped(&state)?;
+    let dest_root = crate::core::library::absolute_lexical(Path::new(dest.trim()));
+    package::restore_backup(Path::new(&zip_path), &dest_root)?;
+    let restored = Library::new(dest_root.clone());
+    let summary = {
+        let conn = restored.connect()?;
+        restored.summary(&conn)?
+    };
     let dir = config_dir(&app)?;
     let mut settings = AppSettings::load(&dir);
-    settings.library_path = Some(dest);
+    settings.library_path = Some(dest_root.to_string_lossy().into_owned());
     settings.save(&dir)?;
-    let lib = lib_for(&app)?;
-    let conn = lib.connect()?;
-    lib.summary(&conn)
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -411,68 +449,58 @@ pub fn lan_status(state: tauri::State<'_, LanShared>) -> LanInfo {
     lan::status(&state)
 }
 
-/// Copy the current library to a new folder, verify every file's hash,
-/// then switch the configured library. Nothing is deleted from the old
-/// folder — the user removes it when happy.
+/// Copy the current library to a new folder, verify the copy end to
+/// end, then switch the configured library. Nothing is deleted from
+/// the old folder — the user removes it when happy. The heavy lifting
+/// (destination checks, snapshot, hashing, cleanup on failure) lives
+/// in the core so it runs under unit tests.
 #[tauri::command]
-pub fn relocate_library(app: tauri::AppHandle, dest: String) -> Result<String, String> {
-    use crate::core::library::hash_file;
-    use std::path::PathBuf;
-
-    let dest_root = PathBuf::from(&dest);
-    if dest_root == lib_for(&app)?.root() {
-        return Err("همان پوشه انتخاب شد".to_string());
+pub fn relocate_library(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, LanShared>,
+    dest: String,
+) -> Result<String, String> {
+    let _guard = library_switch_guard()?;
+    ensure_lan_stopped(&state)?;
+    let dest = dest.trim();
+    if dest.is_empty() {
+        return Err("پوشه‌ی مقصد خالی است".to_string());
     }
     let lib = lib_for(&app)?;
-    let src_root = lib.root().to_path_buf();
-    let src_files = src_root.join("files");
-    let dest_files = dest_root.join("files");
-    std::fs::create_dir_all(&dest_files).map_err(|e| e.to_string())?;
-
-    let conn = lib.connect()?;
-    let rows: Vec<(String, String)> = {
-        let mut stmt = conn
-            .prepare("SELECT stored_name, sha256 FROM files")
-            .map_err(|e| e.to_string())?;
-        let collected = stmt
-            .query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        collected
-    };
-    for (stored_name, expected_sha) in &rows {
-        let src = src_files.join(stored_name);
-        let dst = dest_files.join(stored_name);
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        std::fs::copy(&src, &dst).map_err(|e| e.to_string())?;
-        let actual = hash_file(&dst)?;
-        if actual != *expected_sha {
-            let _ = std::fs::remove_file(&dst);
-            return Err(format!("بررسی ناموفق بود: {stored_name}"));
-        }
-    }
-    // Copy the catalog last, after every file verified.
-    std::fs::copy(src_root.join("catalog.db"), dest_root.join("catalog.db"))
-        .map_err(|e| e.to_string())?;
-
+    let new_root = crate::core::library::relocate_to(&lib, Path::new(dest))?;
     let dir = config_dir(&app)?;
     let mut settings = AppSettings::load(&dir);
-    settings.library_path = Some(dest.clone());
+    settings.library_path = Some(new_root.to_string_lossy().into_owned());
     settings.save(&dir)?;
-    Ok(dest)
+    Ok(new_root.to_string_lossy().into_owned())
 }
 
-/// Set (or clear, with null) the configured library folder override.
+/// Open another folder as the library (no copying): an existing
+/// library folder opens as-is, an empty folder becomes a new library.
+/// Passing null (or an empty string) clears the override and returns
+/// to the platform default folder. The target is validated before
+/// settings change, so a bad path can never brick the next launch.
 #[tauri::command]
-pub fn set_library_path(app: tauri::AppHandle, path: Option<String>) -> Result<String, String> {
+pub fn set_library_path(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, LanShared>,
+    path: Option<String>,
+) -> Result<String, String> {
+    let _guard = library_switch_guard()?;
+    ensure_lan_stopped(&state)?;
     let dir = config_dir(&app)?;
     let mut settings = AppSettings::load(&dir);
-    settings.library_path = path.filter(|p| !p.trim().is_empty());
+    match path.filter(|p| !p.trim().is_empty()) {
+        Some(p) => {
+            let current = lib_for(&app)?.root().to_path_buf();
+            let validated =
+                crate::core::library::validate_switch_target(&current, Path::new(p.trim()))?;
+            settings.library_path = Some(validated.to_string_lossy().into_owned());
+        }
+        None => {
+            settings.library_path = None;
+        }
+    }
     settings.save(&dir)?;
     Ok(settings
         .effective_library_path()

@@ -13,7 +13,7 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::db;
 use super::dedup::{compute_issues, FileIssue};
@@ -1089,6 +1089,494 @@ pub fn default_library_path() -> PathBuf {
     }
 }
 
+// --- changing the library location -----------------------------------------
+//
+// Two operations share one rule set: the configured library folder is
+// only ever switched to a folder that has been checked first, and a
+// failed check leaves settings (and the old library) untouched.
+//
+// - `relocate_to` copies the current library into a NEW empty folder:
+//   catalogued files are copied and hash-verified, the trash folders
+//   and the feedback files at the library root travel with it, and the
+//   catalog arrives through a WAL-safe `VACUUM INTO` snapshot (the
+//   same pattern the full backup uses). The destination is verified
+//   end to end — reopened, row-for-row compared, every file hashed
+//   again — before it is handed back for the settings switch. The old
+//   folder is never modified or deleted.
+// - `validate_switch_target` checks a folder to OPEN as the library
+//   without copying anything: an existing library (a readable catalog
+//   with the expected tables) or an empty folder that becomes a new
+//   library on first open. Anything else is refused, so pointing the
+//   app at an unrelated folder cannot pollute it with a catalog.
+
+/// Root-level files an app run can leave next to `catalog.db`. They
+/// travel with a relocation; `catalog.db-wal`/`-shm` never do (the
+/// snapshot supersedes them) and neither does a `settings.json`
+/// copied from elsewhere (settings live in the config folder now; a
+/// stale one could point back at the old library).
+const RELOCATED_ROOT_FILES: [&str; 3] = [
+    "feedback.jsonl",
+    "feedback_pending.json",
+    "feedback_draft.json",
+];
+
+/// Make a path absolute against the current folder and collapse `.`
+/// and `..` segments lexically, without touching the filesystem or
+/// rewriting the spelling the way canonicalization would. Relative
+/// library paths stored by older flows resolve the same way on every
+/// read within a process.
+pub(crate) fn absolute_lexical(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy().into_owned();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
+/// Absolute form for COMPARISONS only: the longest existing ancestor
+/// is canonicalized (resolving symlinks and junctions) and the
+/// missing tail appended, so two spellings of one folder — different
+/// case, trailing separators, `.` segments, a link — compare equal.
+fn normalized_absolute(path: &Path) -> PathBuf {
+    let absolute = absolute_lexical(path);
+    let mut ancestor = absolute.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !ancestor.as_os_str().is_empty() && !ancestor.exists() {
+        match ancestor.file_name() {
+            Some(name) => tail.push(name.to_os_string()),
+            None => break,
+        }
+        if !ancestor.pop() {
+            break;
+        }
+    }
+    let mut base = match std::fs::canonicalize(&ancestor) {
+        Ok(p) => strip_verbatim_prefix(p),
+        Err(_) => ancestor,
+    };
+    for name in tail.iter().rev() {
+        base.push(name);
+    }
+    base
+}
+
+fn component_key(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|c| {
+            let text = c.as_os_str().to_string_lossy().into_owned();
+            if cfg!(windows) {
+                text.to_lowercase()
+            } else {
+                text
+            }
+        })
+        .collect()
+}
+
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    component_key(a) == component_key(b)
+}
+
+/// True when `child` sits strictly below `parent` (component-wise, so
+/// `/data/lib` is not inside `/data/lib2`).
+fn is_within(child: &Path, parent: &Path) -> bool {
+    let child_key = component_key(child);
+    let parent_key = component_key(parent);
+    child_key.len() > parent_key.len() && child_key[..parent_key.len()] == parent_key[..]
+}
+
+/// Refuse the two relations that would corrupt a location change:
+/// the same folder twice, and either folder nested inside the other
+/// (a destination inside the current library would mix two libraries
+/// in one tree; the same goes the other way round).
+fn check_location_relation(current: &Path, target: &Path) -> Result<(), String> {
+    let current_norm = normalized_absolute(current);
+    let target_norm = normalized_absolute(target);
+    if paths_equal(&current_norm, &target_norm) {
+        return Err("همان پوشه انتخاب شد".to_string());
+    }
+    if is_within(&target_norm, &current_norm) || is_within(&current_norm, &target_norm) {
+        return Err(
+            "پوشه‌ی مقصد داخل کتابخانه‌ی کنونی است یا کتابخانه‌ی کنونی داخل آن؛ \
+             یک پوشه‌ی جدا انتخاب کن."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// A stored name must be one plain file name: no separators, no
+/// parent references. Rows come from a catalog file that can be
+/// copied around by hand, so a name like `../x` must never be able
+/// to steer a copy outside the destination folder.
+fn is_plain_stored_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && Path::new(name).components().count() == 1
+}
+
+/// Copy every regular file below `src_dir` into `dest_dir`,
+/// preserving the relative layout. Directory symlinks are not
+/// followed (a link cycle in a trash folder must not loop forever);
+/// a symlink to a file is copied as its content.
+fn copy_tree_files(src_dir: &Path, dest_dir: &Path) -> Result<usize, String> {
+    fn walk(src: &Path, dst: &Path, count: &mut usize) -> Result<(), String> {
+        std::fs::create_dir_all(dst).map_err(err_text)?;
+        let read = std::fs::read_dir(src).map_err(err_text)?;
+        let mut entries: Vec<_> = read.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in &entries {
+            let path = entry.path();
+            let target = dst.join(entry.file_name());
+            let file_type = entry.file_type().map_err(err_text)?;
+            if file_type.is_dir() {
+                walk(&path, &target, count)?;
+            } else if file_type.is_file()
+                || (file_type.is_symlink() && path.is_file())
+            {
+                std::fs::copy(&path, &target).map_err(err_text)?;
+                *count += 1;
+            }
+        }
+        Ok(())
+    }
+    let mut count = 0usize;
+    walk(src_dir, dest_dir, &mut count)?;
+    Ok(count)
+}
+
+fn snapshot_file_name() -> String {
+    format!(".catalog-snapshot-{}.db", std::process::id())
+}
+
+/// Undo a failed relocation at the destination. The destination was
+/// verified empty (or absent) before anything was written, so every
+/// entry in it is ours: remove them all and, when the folder already
+/// existed, leave it empty again.
+fn cleanup_partial_dest(dest_root: &Path, dest_existed: bool) {
+    if !dest_existed {
+        let _ = std::fs::remove_dir_all(dest_root);
+        return;
+    }
+    let _ = std::fs::remove_dir_all(dest_root.join("files"));
+    let snapshot = snapshot_file_name();
+    let mut root_files: Vec<String> = vec![
+        "catalog.db".to_string(),
+        snapshot.clone(),
+        format!("{snapshot}-wal"),
+        format!("{snapshot}-shm"),
+    ];
+    root_files.extend(RELOCATED_ROOT_FILES.iter().map(|n| n.to_string()));
+    for name in &root_files {
+        let _ = std::fs::remove_file(dest_root.join(name));
+    }
+}
+
+/// Copy the whole library at `src` into `dest` (a folder that does
+/// not exist yet, or an empty one) and verify the copy. Returns the
+/// destination root on success; the caller switches the configured
+/// library only then. On any failure the partial destination is
+/// removed and the source library is left exactly as it was.
+pub fn relocate_to(src: &Library, dest: &Path) -> Result<PathBuf, String> {
+    if dest.as_os_str().is_empty() {
+        return Err("پوشه‌ی مقصد خالی است".to_string());
+    }
+    let src_root = src.root().to_path_buf();
+    let dest_root = absolute_lexical(dest);
+    check_location_relation(&src_root, &dest_root)?;
+
+    let dest_existed = match std::fs::metadata(&dest_root) {
+        Ok(meta) if meta.is_dir() => true,
+        Ok(_) => return Err("مسیر مقصد پوشه نیست".to_string()),
+        Err(_) => false,
+    };
+    if dest_existed {
+        let mut read =
+            std::fs::read_dir(&dest_root).map_err(err_text)?;
+        if read.next().is_some() {
+            return Err(
+                "پوشه‌ی مقصد خالی نیست؛ برای جابه‌جایی یک پوشه‌ی خالی یا تازه \
+                 انتخاب کن. برای باز کردن یک کتابخانه‌ی موجود، آن را باز کن."
+                    .to_string(),
+            );
+        }
+    }
+
+    let src_files = src_root.join("files");
+    let dest_files = dest_root.join("files");
+    if let Err(e) = std::fs::create_dir_all(&dest_files) {
+        cleanup_partial_dest(&dest_root, dest_existed);
+        return Err(err_text(e));
+    }
+
+    // Consistent catalog snapshot first (VACUUM INTO is the WAL-safe
+    // copy); the copy below is driven by the snapshot's rows, so a
+    // file imported into the source mid-copy cannot sneak in half.
+    let snapshot_path = dest_root.join(snapshot_file_name());
+    let snapshot_tmp = snapshot_path.to_string_lossy().into_owned();
+    let escaped = snapshot_tmp.replace('\'', "''");
+    let copy_result = (|| -> Result<Vec<(String, String, String)>, String> {
+        let conn = src.connect()?;
+        conn.execute_batch(&format!("VACUUM INTO '{escaped}'"))
+            .map_err(err_text)?;
+        drop(conn);
+        let rows: Vec<(String, String, String)> = {
+            let snap_conn = db::connect(&snapshot_path).map_err(err_text)?;
+            let mut stmt = snap_conn
+                .prepare(
+                    "SELECT stored_name, sha256, original_name FROM files ORDER BY id",
+                )
+                .map_err(err_text)?;
+            let collected = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(err_text)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(err_text)?;
+            collected
+        };
+        Ok(rows)
+    })();
+    let rows = match copy_result {
+        Ok(rows) => rows,
+        Err(e) => {
+            cleanup_partial_dest(&dest_root, dest_existed);
+            return Err(e);
+        }
+    };
+    // The snapshot connection is closed; drop any sidecar files it
+    // left so the rename below moves one self-contained catalog.
+    let _ = std::fs::remove_file(format!("{snapshot_tmp}-wal"));
+    let _ = std::fs::remove_file(format!("{snapshot_tmp}-shm"));
+
+    // Preflight: every catalogued file must be present under a plain
+    // stored name BEFORE anything is copied, so a broken source
+    // fails fast instead of halfway through a long copy.
+    for (stored_name, _sha, original_name) in &rows {
+        if !is_plain_stored_name(stored_name) {
+            cleanup_partial_dest(&dest_root, dest_existed);
+            return Err(format!(
+                "نام ذخیره‌شده‌ی نامعتبر در کاتالوگ: {original_name}"
+            ));
+        }
+        if !src_files.join(stored_name).is_file() {
+            cleanup_partial_dest(&dest_root, dest_existed);
+            return Err(format!("فایل روی دیسک نیست: {original_name}"));
+        }
+    }
+
+    // Copy each file and verify its hash at the destination.
+    for (stored_name, expected_sha, _original) in &rows {
+        let src_path = src_files.join(stored_name);
+        let dst_path = dest_files.join(stored_name);
+        if let Err(e) = std::fs::copy(&src_path, &dst_path) {
+            cleanup_partial_dest(&dest_root, dest_existed);
+            return Err(err_text(e));
+        }
+        match hash_file(&dst_path) {
+            Ok(actual) if actual == *expected_sha => {}
+            Ok(_) => {
+                cleanup_partial_dest(&dest_root, dest_existed);
+                return Err(format!("بررسی ناموفق بود: {stored_name}"));
+            }
+            Err(e) => {
+                cleanup_partial_dest(&dest_root, dest_existed);
+                return Err(e);
+            }
+        }
+    }
+
+    // The trash folders travel too, or deleted files would silently
+    // vanish from the new library's trash.
+    for sub in [".trash", ".trash_meta"] {
+        let src_sub = src_files.join(sub);
+        if src_sub.is_dir() {
+            if let Err(e) = copy_tree_files(&src_sub, &dest_files.join(sub)) {
+                cleanup_partial_dest(&dest_root, dest_existed);
+                return Err(e);
+            }
+        }
+    }
+
+    // Feedback files at the library root travel as well.
+    let mut feedback_sizes: Vec<(&str, u64)> = Vec::new();
+    for name in RELOCATED_ROOT_FILES {
+        let src_path = src_root.join(name);
+        if src_path.is_file() {
+            let size = match std::fs::metadata(&src_path) {
+                Ok(m) => m.len(),
+                Err(e) => {
+                    cleanup_partial_dest(&dest_root, dest_existed);
+                    return Err(err_text(e));
+                }
+            };
+            if let Err(e) = std::fs::copy(&src_path, dest_root.join(name)) {
+                cleanup_partial_dest(&dest_root, dest_existed);
+                return Err(err_text(e));
+            }
+            feedback_sizes.push((name, size));
+        }
+    }
+
+    // The catalog lands last, under its real name, only now that
+    // every file it references is verified in place.
+    if let Err(e) = std::fs::rename(&snapshot_path, dest_root.join("catalog.db")) {
+        cleanup_partial_dest(&dest_root, dest_existed);
+        return Err(err_text(e));
+    }
+
+    // Verify the destination as an independent library: reopen it,
+    // compare its rows with the snapshot's, hash every file again,
+    // and count the trash entries on both sides.
+    let source_trash_count = src.list_trash().len();
+    let verify_result = (|| -> Result<(), String> {
+        let dest_lib = Library::new(dest_root.clone());
+        let dest_conn = dest_lib.connect()?;
+        if dest_lib.summary(&dest_conn)?.total != rows.len() as i64 {
+            return Err("بررسی کاتالوگ مقصد ناموفق بود".to_string());
+        }
+        let dest_rows: Vec<(String, String)> = {
+            let mut stmt = dest_conn
+                .prepare("SELECT stored_name, sha256 FROM files ORDER BY id")
+                .map_err(err_text)?;
+            let collected = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(err_text)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(err_text)?;
+            collected
+        };
+        let expected: Vec<(String, String)> = rows
+            .iter()
+            .map(|(stored, sha, _)| (stored.clone(), sha.clone()))
+            .collect();
+        if dest_rows != expected {
+            return Err("بررسی کاتالوگ مقصد ناموفق بود".to_string());
+        }
+        for (stored_name, expected_sha) in &dest_rows {
+            let actual = hash_file(&dest_files.join(stored_name))?;
+            if actual != *expected_sha {
+                return Err(format!("بررسی ناموفق بود: {stored_name}"));
+            }
+        }
+        if dest_lib.list_trash().len() != source_trash_count {
+            return Err("بررسی زباله‌ی مقصد ناموفق بود".to_string());
+        }
+        for (name, size) in &feedback_sizes {
+            let copied = std::fs::metadata(dest_root.join(name)).map_err(err_text)?;
+            if copied.len() != *size {
+                return Err("بررسی فایل‌های مقصد ناموفق بود".to_string());
+            }
+        }
+        let detail = format!("{} files", rows.len());
+        let _ = db::log(&dest_conn, "relocate", &detail);
+        Ok(())
+    })();
+    if let Err(e) = verify_result {
+        cleanup_partial_dest(&dest_root, dest_existed);
+        return Err(e);
+    }
+
+    Ok(dest_root)
+}
+
+/// Check a folder to OPEN as the library (no copying): it must be an
+/// existing folder holding a readable library catalog, or a folder
+/// with nothing in it (which becomes a new library on first open).
+/// Returns the absolute folder to store in settings.
+pub fn validate_switch_target(current: &Path, target: &Path) -> Result<PathBuf, String> {
+    if target.as_os_str().is_empty() {
+        return Err("پوشه‌ی کتابخانه خالی است".to_string());
+    }
+    let target_root = absolute_lexical(target);
+    let meta = std::fs::metadata(&target_root)
+        .map_err(|_| format!("این پوشه وجود ندارد: {}", target_root.display()))?;
+    if !meta.is_dir() {
+        return Err("این مسیر پوشه نیست".to_string());
+    }
+    check_location_relation(current, &target_root)?;
+
+    let catalog = target_root.join("catalog.db");
+    if catalog.is_file() {
+        // Read-only-shape check: open the existing file without
+        // creating tables or changing its journal mode, and refuse
+        // anything that is not a catalog with the expected tables.
+        let conn = db::open_existing(&catalog).map_err(|e| {
+            format!("این پوشه کتابخانه‌ی خوانایی نیست: {e}")
+        })?;
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .map_err(|e| format!("این پوشه کتابخانه‌ی خوانایی نیست: {e}"))?;
+        if integrity != "ok" {
+            return Err("کاتالوگ این پوشه خراب است و باز نمی‌شود".to_string());
+        }
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(files)")
+            .map_err(|e| format!("این پوشه کتابخانه‌ی خوانایی نیست: {e}"))?;
+        let columns = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| format!("این پوشه کتابخانه‌ی خوانایی نیست: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("این پوشه کتابخانه‌ی خوانایی نیست: {e}"))?;
+        drop(stmt);
+        drop(conn);
+        for required in ["stored_name", "original_name", "sha256"] {
+            if !columns.iter().any(|c| c == required) {
+                return Err(
+                    "این پوشه کتابخانه نیست؛ catalog.db آن از شکل دیگری است"
+                        .to_string(),
+                );
+            }
+        }
+        return Ok(target_root);
+    }
+
+    // No catalog: only a completely empty folder may become a new
+    // library. A folder with other content stays untouched.
+    let mut read = std::fs::read_dir(&target_root).map_err(err_text)?;
+    if read.next().is_some() {
+        return Err(
+            "این پوشه کتابخانه نیست؛ یک پوشه‌ی دارای catalog.db یا یک پوشه‌ی خالی انتخاب کن"
+                .to_string(),
+        );
+    }
+    Ok(target_root)
+}
+
 // --- sample library contents (synthetic study text, fixed fixtures) --------
 
 struct SampleSpec {
@@ -1439,5 +1927,167 @@ mod tests {
         assert!(!dir.join("files/.trash").join(&trash2[0].trash_name).exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relocate_copies_verified_library_with_trash() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-relocatetest-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = Library::new(base.join("library"));
+        let mut conn = src.connect().unwrap();
+        src.seed_sample(&mut conn).unwrap();
+        // One file waits in the trash; it must travel with the move.
+        let victim = src.list_files(&conn).unwrap().remove(0);
+        src.delete_files(&mut conn, &[victim.id]).unwrap();
+        // A feedback file at the root travels too.
+        std::fs::write(src.root().join("feedback.jsonl"), "{\"x\":1}\n").unwrap();
+        let source_total = src.summary(&conn).unwrap().total;
+        let source_trash = src.list_trash().len();
+        drop(conn);
+
+        let dest = base.join("elsewhere").join("moved-library");
+        let landed = relocate_to(&src, &dest).unwrap();
+        assert!(landed.ends_with("moved-library"));
+
+        let dest_lib = Library::new(dest.clone());
+        let dest_conn = dest_lib.connect().unwrap();
+        assert_eq!(dest_lib.summary(&dest_conn).unwrap().total, source_total);
+        assert_eq!(dest_lib.list_trash().len(), source_trash);
+        for f in dest_lib.list_files(&dest_conn).unwrap() {
+            let copied = dest.join("files").join(&f.stored_name);
+            assert!(copied.is_file(), "{}", f.stored_name);
+            assert_eq!(hash_file(&copied).unwrap(), f.sha256);
+        }
+        assert_eq!(
+            std::fs::read_to_string(dest.join("feedback.jsonl")).unwrap(),
+            "{\"x\":1}\n"
+        );
+        // The source library is untouched and still opens.
+        let src_conn = src.connect().unwrap();
+        assert_eq!(src.summary(&src_conn).unwrap().total, source_total);
+        assert_eq!(src.list_trash().len(), source_trash);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn relocate_refuses_unsafe_destinations() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-relocatesafe-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = Library::new(base.join("library"));
+        let conn = src.connect().unwrap();
+        drop(conn);
+
+        // Same folder, spelled differently.
+        let same = base.join("library").join(".");
+        assert!(relocate_to(&src, &same).is_err());
+        // Destination inside the source library.
+        assert!(relocate_to(&src, &base.join("library/nested")).is_err());
+        // Source inside the destination.
+        assert!(relocate_to(&src, &base).is_err());
+        // A non-empty folder must never be overwritten.
+        let occupied = base.join("occupied");
+        std::fs::create_dir_all(&occupied).unwrap();
+        std::fs::write(occupied.join("keep.txt"), "keep").unwrap();
+        assert!(relocate_to(&src, &occupied).is_err());
+        assert_eq!(
+            std::fs::read_to_string(occupied.join("keep.txt")).unwrap(),
+            "keep"
+        );
+        // A destination that is a file, not a folder.
+        let a_file = base.join("a-file");
+        std::fs::write(&a_file, "x").unwrap();
+        assert!(relocate_to(&src, &a_file).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn relocate_refuses_missing_source_file_without_partial_dest() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-relocatemissing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = Library::new(base.join("library"));
+        let mut conn = src.connect().unwrap();
+        src.seed_sample(&mut conn).unwrap();
+        let gone = src.list_files(&conn).unwrap().remove(0);
+        std::fs::remove_file(
+            src.root().join("files").join(&gone.stored_name),
+        )
+        .unwrap();
+        drop(conn);
+
+        let dest = base.join("moved");
+        assert!(relocate_to(&src, &dest).is_err());
+        // Nothing partial is left behind at the destination.
+        assert!(!dest.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn switch_target_accepts_library_and_empty_folder_only() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-switchtest-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let current = Library::new(base.join("current"));
+        let conn = current.connect().unwrap();
+        drop(conn);
+
+        // The current folder itself, and a folder inside it.
+        assert!(validate_switch_target(current.root(), current.root()).is_err());
+        assert!(validate_switch_target(
+            current.root(),
+            &base.join("current/inner")
+        )
+        .is_err());
+        // A missing folder.
+        assert!(validate_switch_target(
+            current.root(),
+            &base.join("does-not-exist")
+        )
+        .is_err());
+        // A non-empty folder without a catalog.
+        let junk = base.join("junk");
+        std::fs::create_dir_all(&junk).unwrap();
+        std::fs::write(junk.join("note.txt"), "x").unwrap();
+        assert!(validate_switch_target(current.root(), &junk).is_err());
+        // A folder whose catalog.db is not a catalog at all.
+        let bogus = base.join("bogus");
+        std::fs::create_dir_all(&bogus).unwrap();
+        std::fs::write(bogus.join("catalog.db"), "not sqlite").unwrap();
+        assert!(validate_switch_target(current.root(), &bogus).is_err());
+
+        // An existing library opens.
+        let other = Library::new(base.join("other-library"));
+        let mut conn = other.connect().unwrap();
+        other.seed_sample(&mut conn).unwrap();
+        drop(conn);
+        let accepted = validate_switch_target(current.root(), other.root()).unwrap();
+        assert!(accepted.ends_with("other-library"));
+
+        // An empty folder becomes a new library.
+        let empty = base.join("empty-folder");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(validate_switch_target(current.root(), &empty).is_ok());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn absolute_lexical_collapses_dot_segments() {
+        let joined = absolute_lexical(Path::new("a/b/../c/./d"));
+        assert!(joined.ends_with(Path::new("a").join("c").join("d")));
+        assert!(joined.is_absolute());
     }
 }
