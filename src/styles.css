@@ -615,7 +615,6 @@ textarea:focus {
   border-radius: 0.75rem;
   background: var(--accent-soft);
   color: var(--accent);
-  transition: background-color 0.18s ease, color 0.18s ease;
 }
 
 .stat-main {
@@ -655,7 +654,6 @@ textarea:focus {
   margin-inline-start: auto;
   color: var(--faint);
   opacity: 0;
-  transition: opacity 0.18s ease;
 }
 [dir='ltr'] .stat-go svg { transform: rotate(-90deg); }
 [dir='rtl'] .stat-go svg { transform: rotate(90deg); }
