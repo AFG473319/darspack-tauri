@@ -26,7 +26,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::io::{BufRead, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] = [
@@ -48,6 +48,24 @@ const READ_ONLY_TOOLS: [&str; 8] = [
     "darspack_verify_package",
     "darspack_get_stats",
 ];
+
+// Tools that change catalog rows, move stored files, or write a
+// caller-named destination file. Listed in tools/list with
+// readOnlyHint false and destructiveHint true.
+const DESTRUCTIVE_TOOLS: [&str; 7] = [
+    "darspack_classify_file",
+    "darspack_batch_classify",
+    "darspack_import_file",
+    "darspack_trash_file",
+    "darspack_restore_trash_file",
+    "darspack_export_package",
+    "darspack_backup_library",
+];
+
+// Writes that create a new row without changing or removing
+// existing data. Listed with readOnlyHint false and
+// destructiveHint false.
+const NON_DESTRUCTIVE_WRITE_TOOLS: [&str; 1] = ["darspack_add_subject"];
 
 const LIMIT_MIN: i64 = 1;
 const LIMIT_MAX: i64 = 200;
@@ -82,6 +100,447 @@ fn parse_file_id(value: Option<&Value>) -> Option<i64> {
             .or_else(|| num.as_f64().map(|f| f as i64)),
         _ => None,
     }
+}
+
+/// Copy of the plain-name rule in the library crate
+/// (`is_plain_stored_name` there): one plain file name, no
+/// separators, no drive or colon parts, no parent references, no
+/// trailing dot or space. That predicate is crate-private to
+/// the library crate and is not visible to this separate binary
+/// crate, so the same rule is repeated here and must be kept in
+/// sync with the library copy.
+fn is_plain_stored_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains(':')
+        && name.trim_end_matches(['.', ' ']) == name
+        && Path::new(name).components().count() == 1
+}
+
+/// A file named by id, content hash, or exact original name.
+/// Lookup order is id first, then sha256, then original_name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FileRef {
+    Id(i64),
+    Sha256(String),
+    OriginalName(String),
+}
+
+fn normalize_sha256_arg(value: Option<&Value>) -> Result<Option<String>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim().to_lowercase();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("sha256 must be 64 hexadecimal characters".to_string());
+            }
+            Ok(Some(trimmed))
+        }
+        Some(_) => Err("sha256 must be a string".to_string()),
+    }
+}
+
+fn file_ref_from_args(args: &Value) -> Result<Option<FileRef>, String> {
+    let mut id_present = false;
+    let mut parsed_id: Option<i64> = None;
+    for key in ["file_id", "id"] {
+        if let Some(v) = args.get(key) {
+            if v.is_null() {
+                continue;
+            }
+            id_present = true;
+            parsed_id = parse_file_id(Some(v));
+            break;
+        }
+    }
+    if id_present {
+        return match parsed_id {
+            Some(id) => Ok(Some(FileRef::Id(id))),
+            None => Err("file_id is required and must be an integer".to_string()),
+        };
+    }
+    if let Some(sha) = normalize_sha256_arg(args.get("sha256"))? {
+        return Ok(Some(FileRef::Sha256(sha)));
+    }
+    match args.get("original_name") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Err("original_name must be a non-empty string".to_string())
+            } else {
+                Ok(Some(FileRef::OriginalName(trimmed.to_string())))
+            }
+        }
+        Some(_) => Err("original_name must be a string".to_string()),
+    }
+}
+
+fn describe_file_ref(reference: &FileRef) -> String {
+    match reference {
+        FileRef::Id(id) => format!("File with id {id} not found"),
+        FileRef::Sha256(sha) => format!("File with sha256 {sha} not found"),
+        FileRef::OriginalName(name) => format!("File with original_name {name} not found"),
+    }
+}
+
+fn lookup_id_by_sha256(
+    conn: &Connection,
+    sha256: &str,
+    newest_first: bool,
+) -> Result<Option<i64>, String> {
+    let order = if newest_first { "DESC" } else { "ASC" };
+    let sql = format!(
+        "SELECT id FROM files WHERE sha256 = ?1 ORDER BY id {order} LIMIT 1"
+    );
+    conn.query_row(&sql, params![sha256], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())
+}
+
+fn lookup_id_by_original_name(
+    conn: &Connection,
+    original_name: &str,
+    newest_first: bool,
+) -> Result<Option<i64>, String> {
+    let order = if newest_first { "DESC" } else { "ASC" };
+    let sql = format!(
+        "SELECT id FROM files WHERE original_name = ?1 ORDER BY id {order} LIMIT 1"
+    );
+    conn.query_row(&sql, params![original_name], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())
+}
+
+fn lookup_id_by_stored_name(
+    conn: &Connection,
+    stored_name: &str,
+    newest_first: bool,
+) -> Result<Option<i64>, String> {
+    let order = if newest_first { "DESC" } else { "ASC" };
+    let sql = format!(
+        "SELECT id FROM files WHERE stored_name = ?1 ORDER BY id {order} LIMIT 1"
+    );
+    conn.query_row(&sql, params![stored_name], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())
+}
+
+fn resolve_file_id(conn: &Connection, reference: &FileRef) -> Result<Option<i64>, String> {
+    match reference {
+        FileRef::Id(id) => Ok(Some(*id)),
+        FileRef::Sha256(sha) => lookup_id_by_sha256(conn, sha, false),
+        FileRef::OriginalName(name) => lookup_id_by_original_name(conn, name, false),
+    }
+}
+
+/// One search-result item for an exact file id, in the same field
+/// shape `tool_search_files` builds for text results.
+fn search_item_for_file_id(conn: &Connection, fid: i64) -> Result<Option<Value>, String> {
+    let row: Option<(
+        i64,
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = conn
+        .query_row(
+            "SELECT f.id, f.original_name, s.name, f.chapter, f.lesson, f.kind, \
+             f.school_year, f.note \
+             FROM files f LEFT JOIN subjects s ON s.id = f.subject_id \
+             WHERE f.id = ?1",
+            params![fid],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(row.map(
+        |(id, original_name, subject_name, chapter, lesson, kind, school_year, note)| {
+            json!({
+                "id": id,
+                "original_name": original_name,
+                "subject_name": subject_name,
+                "chapter": chapter,
+                "lesson": lesson,
+                "kind": kind,
+                "school_year": school_year,
+                "note": note,
+            })
+        },
+    ))
+}
+
+/// Shared wording for tools that need an existing catalog.
+fn missing_library_error(root: &Path) -> String {
+    format!(
+        "Library not found at {}: catalog.db does not exist there; \
+         open or create the library in the app first, or pass a different --library path",
+        root.display()
+    )
+}
+
+fn trash_entry_sha256(library_root: &Path, trash_name: &str) -> Option<String> {
+    if !is_plain_stored_name(trash_name) {
+        return None;
+    }
+    let trash_path = library_root
+        .join("files")
+        .join(".trash")
+        .join(trash_name);
+    if let Ok(sha) = hash_file(&trash_path) {
+        return Some(sha);
+    }
+    let meta_path = library_root
+        .join("files")
+        .join(".trash_meta")
+        .join(format!("{trash_name}.json"));
+    let text = std::fs::read_to_string(meta_path).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    value
+        .get("sha256")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_lowercase())
+}
+
+fn lexical_absolute(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy().into_owned();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
+/// Absolute form for comparisons only: the longest existing
+/// ancestor is canonicalized and the missing tail appended, so a
+/// destination that does not exist yet still compares by the
+/// folder it would land in.
+fn normalized_for_compare(path: &Path) -> PathBuf {
+    let absolute = lexical_absolute(path);
+    let mut ancestor = absolute.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !ancestor.as_os_str().is_empty() && !ancestor.exists() {
+        match ancestor.file_name() {
+            Some(name) => tail.push(name.to_os_string()),
+            None => break,
+        }
+        if !ancestor.pop() {
+            break;
+        }
+    }
+    let mut base = match std::fs::canonicalize(&ancestor) {
+        Ok(p) => strip_verbatim_prefix(p),
+        Err(_) => ancestor,
+    };
+    for name in tail.iter().rev() {
+        base.push(name);
+    }
+    base
+}
+
+fn path_component_key(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|c| {
+            let text = c.as_os_str().to_string_lossy().into_owned();
+            if cfg!(windows) {
+                text.to_lowercase()
+            } else {
+                text
+            }
+        })
+        .collect()
+}
+
+fn paths_equal_for_compare(a: &Path, b: &Path) -> bool {
+    path_component_key(a) == path_component_key(b)
+}
+
+fn path_within_or_equal(child: &Path, parent: &Path) -> bool {
+    let child_key = path_component_key(child);
+    let parent_key = path_component_key(parent);
+    child_key.len() >= parent_key.len() && child_key[..parent_key.len()] == parent_key[..]
+}
+
+fn settings_file_path() -> PathBuf {
+    platform_config_dir().join("settings.json")
+}
+
+/// Refuse a write destination inside the library root, and refuse
+/// a destination that is the catalog file or the settings file.
+/// The check is lexical plus longest-existing-ancestor
+/// canonicalization, so it works for destinations that do not
+/// exist yet and creates nothing.
+fn check_destination_outside_library(
+    library_root: &Path,
+    destination: &Path,
+    settings_file: &Path,
+) -> Result<(), String> {
+    let root_norm = normalized_for_compare(library_root);
+    let dest_norm = normalized_for_compare(destination);
+    if path_within_or_equal(&dest_norm, &root_norm) {
+        return Err(format!(
+            "Destination {} is inside the library folder {}; choose a folder outside the library",
+            destination.display(),
+            library_root.display()
+        ));
+    }
+    let protected: Vec<PathBuf> = vec![
+        root_norm.join("catalog.db"),
+        root_norm.join("catalog.db-wal"),
+        root_norm.join("catalog.db-shm"),
+        root_norm.join("catalog.db-journal"),
+        normalized_for_compare(settings_file),
+    ];
+    for candidate in &protected {
+        if paths_equal_for_compare(&dest_norm, candidate) {
+            return Err(format!(
+                "Destination {} would overwrite a protected library file; choose a different destination",
+                destination.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Selftest catalog check: (present, error). An absent catalog in
+/// an existing folder is a fresh library folder and reports no
+/// error here; a present catalog must open read-only, pass the
+/// integrity check, and hold the expected files columns.
+fn catalog_selftest(library: &Path) -> (bool, Option<String>) {
+    let catalog = library.join("catalog.db");
+    let present = std::fs::symlink_metadata(&catalog).is_ok();
+    if !present {
+        return (false, None);
+    }
+    if !catalog.is_file() {
+        return (
+            true,
+            Some(format!(
+                "Catalog path {} exists but is not a file",
+                catalog.display()
+            )),
+        );
+    }
+    let conn = match db::open_existing(&catalog) {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                true,
+                Some(format!(
+                    "Could not open catalog {}: {e}",
+                    catalog.display()
+                )),
+            )
+        }
+    };
+    let integrity: Result<String, rusqlite::Error> =
+        conn.query_row("PRAGMA integrity_check", [], |r| r.get(0));
+    match integrity {
+        Ok(v) if v == "ok" => {}
+        Ok(v) => {
+            return (
+                true,
+                Some(format!(
+                    "Catalog {} failed integrity check: {v}",
+                    catalog.display()
+                )),
+            )
+        }
+        Err(e) => {
+            return (
+                true,
+                Some(format!(
+                    "Catalog {} could not be checked: {e}",
+                    catalog.display()
+                )),
+            )
+        }
+    }
+    let columns: Vec<String> = {
+        let mut stmt = match conn.prepare("PRAGMA table_info(files)") {
+            Ok(s) => s,
+            Err(e) => {
+                return (
+                    true,
+                    Some(format!(
+                        "Catalog {} could not be checked: {e}",
+                        catalog.display()
+                    )),
+                )
+            }
+        };
+        match stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .map_err(|e| e.to_string())
+            .and_then(|rows| rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string()))
+        {
+            Ok(c) => c,
+            Err(e) => {
+                return (
+                    true,
+                    Some(format!(
+                        "Catalog {} could not be checked: {e}",
+                        catalog.display()
+                    )),
+                )
+            }
+        }
+    };
+    for required in ["stored_name", "original_name", "sha256"] {
+        if !columns.iter().any(|c| c == required) {
+            return (
+                true,
+                Some(format!(
+                    "Catalog {} is not a DarsPack catalog: missing files column {required}",
+                    catalog.display()
+                )),
+            );
+        }
+    }
+    (true, None)
 }
 
 fn is_valid_chapter_lesson(value: Option<&Value>) -> bool {
@@ -134,7 +593,7 @@ fn tools_schema() -> Vec<Value> {
         }),
         json!({
             "name": "darspack_search_files",
-            "description": "Search files in DarsPack catalog using Persian-normalized queries and optional filters.",
+            "description": "Search files in DarsPack catalog using Persian-normalized queries and optional filters. Optional file_id, sha256, or original_name gives an exact single-file lookup (that order) instead of text search; query and filters are ignored for an exact lookup.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -142,28 +601,37 @@ fn tools_schema() -> Vec<Value> {
                     "subject": {"type": "string", "description": "Filter by subject name"},
                     "kind": {"type": "string", "enum": ["جزوه", "نمونه‌سوال", "کاربرگ", "تکلیف", "سایر"], "description": "Material kind"},
                     "limit": {"type": "integer", "default": 20},
+                    "file_id": {"type": "integer", "description": "Exact lookup by file id; when set, returns only that file"},
+                    "id": {"type": "integer", "description": "Alias for file_id"},
+                    "sha256": {"type": "string", "description": "Exact lookup by content hash (64 hex characters); used when file_id is not set"},
+                    "original_name": {"type": "string", "description": "Exact lookup by original file name; used when neither file_id nor sha256 is set"},
                 },
             },
         }),
         json!({
             "name": "darspack_preview_file",
-            "description": "Extract text snippet and metadata preview from a stored DarsPack file to determine its subject/chapter/kind.",
+            "description": "Extract text snippet and metadata preview from a stored DarsPack file to determine its subject/chapter/kind. Name the file by file_id, sha256, or exact original_name (that order).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "file_id": {"type": "integer", "description": "The file ID in DarsPack"},
+                    "file_id": {"type": "integer", "description": "The file ID in DarsPack (preferred when known)"},
+                    "id": {"type": "integer", "description": "Alias for file_id"},
+                    "sha256": {"type": "string", "description": "Content hash (64 hex characters); used when file_id is not set"},
+                    "original_name": {"type": "string", "description": "Exact original file name; used when neither file_id nor sha256 is set"},
                     "max_chars": {"type": "integer", "default": 1500},
                 },
-                "required": ["file_id"],
             },
         }),
         json!({
             "name": "darspack_classify_file",
-            "description": "Classify or update metadata for a file in DarsPack (subject, chapter, lesson, kind, school_year, tags, note).",
+            "description": "Classify or update metadata for a file in DarsPack (subject, chapter, lesson, kind, school_year, tags, note). Name the file by file_id, sha256, or exact original_name (that order).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "file_id": {"type": "integer", "description": "The file ID to classify"},
+                    "file_id": {"type": "integer", "description": "The file ID to classify (preferred when known)"},
+                    "id": {"type": "integer", "description": "Alias for file_id"},
+                    "sha256": {"type": "string", "description": "Content hash (64 hex characters); used when file_id is not set"},
+                    "original_name": {"type": "string", "description": "Exact original file name; used when neither file_id nor sha256 is set"},
                     "subject": {"type": "string", "description": "Subject name in Persian (e.g. «ریاضی»)"},
                     "chapter": {"type": ["integer", "null"], "description": "Chapter number (فصل, 1..40)"},
                     "lesson": {"type": ["integer", "null"], "description": "Lesson number (درس, 1..40)"},
@@ -172,7 +640,7 @@ fn tools_schema() -> Vec<Value> {
                     "tags": {"type": "array", "items": {"type": "string"}, "description": "Tags list (e.g. ['نوبت اول', 'نهایی'])"},
                     "note": {"type": ["string", "null"], "description": "Additional note"},
                 },
-                "required": ["file_id", "subject"],
+                "required": ["subject"],
             },
         }),
         json!({
@@ -187,6 +655,9 @@ fn tools_schema() -> Vec<Value> {
                             "type": "object",
                             "properties": {
                                 "file_id": {"type": "integer"},
+                                "id": {"type": "integer"},
+                                "sha256": {"type": "string", "description": "Content hash (64 hex characters); used when file_id is not set"},
+                                "original_name": {"type": "string", "description": "Exact original file name; used when neither file_id nor sha256 is set"},
                                 "subject": {"type": "string"},
                                 "chapter": {"type": ["integer", "null"]},
                                 "lesson": {"type": ["integer", "null"]},
@@ -194,7 +665,7 @@ fn tools_schema() -> Vec<Value> {
                                 "school_year": {"type": ["string", "null"]},
                                 "tags": {"type": "array", "items": {"type": "string"}},
                             },
-                            "required": ["file_id", "subject"],
+                            "required": ["subject"],
                         },
                     }
                 },
@@ -215,13 +686,15 @@ fn tools_schema() -> Vec<Value> {
         }),
         json!({
             "name": "darspack_trash_file",
-            "description": "Move a file from active catalog to .trash (safe delete, preserves original and sidecar metadata).",
+            "description": "Move a file from active catalog to .trash (safe delete, preserves original and sidecar metadata). Name the file by file_id, sha256, or exact original_name (that order).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "file_id": {"type": "integer", "description": "The file ID in DarsPack"}
+                    "file_id": {"type": "integer", "description": "The file ID in DarsPack (preferred when known)"},
+                    "id": {"type": "integer", "description": "Alias for file_id"},
+                    "sha256": {"type": "string", "description": "Content hash (64 hex characters); used when file_id is not set"},
+                    "original_name": {"type": "string", "description": "Exact original file name; used when neither file_id nor sha256 is set"}
                 },
-                "required": ["file_id"],
             },
         }),
         json!({
@@ -231,13 +704,14 @@ fn tools_schema() -> Vec<Value> {
         }),
         json!({
             "name": "darspack_restore_trash_file",
-            "description": "Restore a deleted file from .trash back into the active catalog with its tags and metadata.",
+            "description": "Restore a deleted file from .trash back into the active catalog with its tags and metadata. Name the entry by trash_name, sha256, or exact original_name (that order); for sha256 and original_name the newest matching trash entry is used.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "trash_name": {"type": "string", "description": "The trash filename (from darspack_list_trash)"}
+                    "trash_name": {"type": "string", "description": "The trash filename (from darspack_list_trash); preferred when known"},
+                    "sha256": {"type": "string", "description": "Content hash (64 hex characters) of the trashed file; used when trash_name is not set"},
+                    "original_name": {"type": "string", "description": "Exact original file name; used when neither trash_name nor sha256 is set"}
                 },
-                "required": ["trash_name"],
             },
         }),
         json!({
@@ -252,7 +726,7 @@ fn tools_schema() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "file_ids": {"type": "array", "items": {"type": "integer"}, "description": "List of file IDs to include in the package"},
-                    "output_path": {"type": "string", "description": "Absolute output path for the .zip file"},
+                    "output_path": {"type": "string", "description": "Absolute output path for the .zip file; must be outside the library folder"},
                 },
                 "required": ["file_ids", "output_path"],
             },
@@ -274,7 +748,7 @@ fn tools_schema() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "output_dir": {"type": "string", "description": "Directory to save the backup ZIP. If omitted, uses Desktop/user home."}
+                    "output_dir": {"type": "string", "description": "Directory to save the backup ZIP; must be outside the library folder. If omitted, uses Desktop/user home."}
                 },
             },
         }),
@@ -378,19 +852,45 @@ fn extract_preview(path: &Path, max_chars: usize) -> String {
 pub struct McpServer {
     root: PathBuf,
     conn: Option<Connection>,
+    read_conn: Option<Connection>,
 }
 
 impl McpServer {
     pub fn new(root: PathBuf) -> Self {
-        McpServer { root, conn: None }
+        McpServer {
+            root,
+            conn: None,
+            read_conn: None,
+        }
     }
 
+    /// Write connection: opens the catalog creating and migrating
+    /// it when needed. Mutating tools use this one.
     fn conn(&mut self) -> Result<&mut Connection, String> {
         if self.conn.is_none() {
             let lib = Library::new(self.root.clone());
             self.conn = Some(lib.connect()?);
         }
         Ok(self.conn.as_mut().unwrap())
+    }
+
+    /// Read connection for pure-read tools: opens the existing
+    /// catalog only, through `db::open_existing`, so a read never
+    /// creates the library folder or migrates the schema. A
+    /// missing catalog is a clear error instead of an empty,
+    /// freshly created library.
+    fn read_conn(&mut self) -> Result<&mut Connection, String> {
+        if self.read_conn.is_none() {
+            let catalog = self.root.join("catalog.db");
+            if !self.root.is_dir() || !catalog.is_file() {
+                return Err(missing_library_error(&self.root));
+            }
+            let conn = db::open_existing(&catalog).map_err(|e| {
+                format!("Could not open catalog {}: {e}", catalog.display())
+            })?;
+            self.read_conn = Some(conn);
+        }
+        Ok(self.read_conn.as_mut().unwrap())
     }
 
     fn lib(&self) -> Library {
@@ -404,7 +904,7 @@ impl McpServer {
     // --- tools ---
 
     fn tool_list_subjects(&mut self) -> Result<Value, String> {
-        let conn = self.conn()?;
+        let conn = self.read_conn()?;
         let mut stmt = conn
             .prepare("SELECT id, name FROM subjects ORDER BY name")
             .map_err(|e| e.to_string())?;
@@ -438,7 +938,7 @@ impl McpServer {
     fn tool_get_unclassified_files(&mut self, args: &Value) -> Result<Value, String> {
         let limit = clamp_int(args.get("limit"), 50, LIMIT_MIN, LIMIT_MAX);
         let (rows, vocab, hints) = {
-            let conn = self.conn()?;
+            let conn = self.read_conn()?;
             let rows = search::search(conn, "", None, None, true, limit)?;
             let mut stmt = conn
                 .prepare("SELECT name FROM subjects ORDER BY name")
@@ -478,13 +978,35 @@ impl McpServer {
     }
 
     fn tool_search_files(&mut self, args: &Value) -> Result<Value, String> {
+        // Exact lookup first: file_id, then sha256, then
+        // original_name. An exact lookup returns at most the one
+        // named file, instead of running the text search.
+        let reference = match file_ref_from_args(args) {
+            Ok(r) => r,
+            Err(e) => return Ok(err_obj(&e)),
+        };
+        if let Some(reference) = reference {
+            let conn = self.read_conn()?;
+            let resolved = resolve_file_id(conn, &reference)?;
+            let item = match resolved {
+                Some(fid) => search_item_for_file_id(conn, fid)?,
+                None => None,
+            };
+            return Ok(match item {
+                Some(item) => json!({"results": [item]}),
+                None => {
+                    json!({"results": [], "note": describe_file_ref(&reference)})
+                }
+            });
+        }
+
         let query = value_to_loose_string(args.get("query"));
         let limit = clamp_int(args.get("limit"), 20, LIMIT_MIN, LIMIT_MAX);
 
         let subject_id: Option<i64> = match args.get("subject") {
             None | Some(Value::Null) => None,
             Some(Value::String(subject_name)) => {
-                let conn = self.conn()?;
+                let conn = self.read_conn()?;
                 let found = conn
                     .query_row(
                         "SELECT id FROM subjects WHERE normalized = ?1",
@@ -509,7 +1031,7 @@ impl McpServer {
             Some(_) => return Ok(json!({"results": []})),
         };
 
-        let conn = self.conn()?;
+        let conn = self.read_conn()?;
         let rows = search::search(conn, &query, subject_id, kind.as_deref(), false, limit)?;
         let items: Vec<Value> = rows
             .iter()
@@ -530,14 +1052,25 @@ impl McpServer {
     }
 
     fn tool_preview_file(&mut self, args: &Value) -> Result<Value, String> {
-        let Some(fid) = parse_file_id(args.get("file_id")) else {
-            return Ok(err_obj("file_id is required and must be an integer"));
+        let reference = match file_ref_from_args(args) {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                return Ok(err_obj("file_id is required and must be an integer"));
+            }
+            Err(e) => return Ok(err_obj(&e)),
+        };
+        let fid = {
+            let conn = self.read_conn()?;
+            match resolve_file_id(conn, &reference)? {
+                Some(id) => id,
+                None => return Ok(err_obj(&describe_file_ref(&reference))),
+            }
         };
         if fid < 0 {
             return Ok(err_obj(&format!("File with id {fid} not found")));
         }
         let row: Option<(String, String, i64, String)> = {
-            let conn = self.conn()?;
+            let conn = self.read_conn()?;
             conn.query_row(
                 "SELECT original_name, stored_name, size_bytes, sha256 FROM files WHERE id = ?1",
                 params![fid],
@@ -549,6 +1082,11 @@ impl McpServer {
         let Some((original_name, stored_name, size_bytes, sha256)) = row else {
             return Ok(err_obj(&format!("File with id {fid} not found")));
         };
+        if !is_plain_stored_name(&stored_name) {
+            return Ok(err_obj(&format!(
+                "File with id {fid} has an invalid stored name"
+            )));
+        }
         let max_chars = clamp_int(
             args.get("max_chars"),
             1500,
@@ -568,8 +1106,12 @@ impl McpServer {
     }
 
     fn tool_classify_file(&mut self, args: &Value) -> Result<Value, String> {
-        let Some(fid) = parse_file_id(args.get("file_id")) else {
-            return Ok(err_obj("file_id is required and must be an integer"));
+        let reference = match file_ref_from_args(args) {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                return Ok(err_obj("file_id is required and must be an integer"));
+            }
+            Err(e) => return Ok(err_obj(&e)),
         };
         let subject = args
             .get("subject")
@@ -646,6 +1188,10 @@ impl McpServer {
 
         // Fetch first: never create the subject for a missing file.
         let conn = self.conn()?;
+        let fid = match resolve_file_id(conn, &reference)? {
+            Some(id) => id,
+            None => return Ok(err_obj(&describe_file_ref(&reference))),
+        };
         let current = conn
             .query_row(
                 "SELECT original_name, chapter, lesson, kind, school_year, note \
@@ -741,7 +1287,10 @@ impl McpServer {
             match self.tool_classify_file(item) {
                 Ok(v) => results.push(v),
                 Err(e) => results.push(json!({
-                    "file_id": item.get("file_id").cloned().unwrap_or(Value::Null),
+                    "file_id": item
+                        .get("file_id")
+                        .cloned()
+                        .unwrap_or_else(|| item.get("id").cloned().unwrap_or(Value::Null)),
                     "error": e,
                 })),
             }
@@ -818,8 +1367,19 @@ impl McpServer {
     }
 
     fn tool_trash_file(&mut self, args: &Value) -> Result<Value, String> {
-        let Some(fid) = parse_file_id(args.get("file_id")) else {
-            return Ok(err_obj("file_id is required and must be an integer"));
+        let reference = match file_ref_from_args(args) {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                return Ok(err_obj("file_id is required and must be an integer"));
+            }
+            Err(e) => return Ok(err_obj(&e)),
+        };
+        let fid = {
+            let conn = self.conn()?;
+            match resolve_file_id(conn, &reference)? {
+                Some(id) => id,
+                None => return Err(describe_file_ref(&reference)),
+            }
         };
         let row: Option<(String, String)> = {
             let conn = self.conn()?;
@@ -853,19 +1413,24 @@ impl McpServer {
     }
 
     fn tool_list_trash(&mut self) -> Result<Value, String> {
+        if !self.root.is_dir() || !self.root.join("catalog.db").is_file() {
+            return Err(missing_library_error(&self.root));
+        }
         let lib = self.lib();
         let entries = lib.list_trash();
         let meta_dir = self.files_dir().join(".trash_meta");
         let trash_dir = self.files_dir().join(".trash");
         let mut items: Vec<Value> = Vec::new();
         for entry in &entries {
+            if !is_plain_stored_name(&entry.trash_name) {
+                continue;
+            }
             let meta_path = meta_dir.join(format!("{}.json", entry.trash_name));
             let meta: Value = std::fs::read_to_string(&meta_path)
                 .ok()
                 .and_then(|t| serde_json::from_str(&t).ok())
                 .unwrap_or_else(|| json!({}));
-            let sha: Option<String> = hash_file(&trash_dir.join(&entry.trash_name))
-                .ok()
+            let sha: Option<String> = trash_entry_sha256(&self.root, &entry.trash_name)
                 .or_else(|| meta.get("sha256").and_then(|s| s.as_str()).map(str::to_string));
             let deleted_at = match &entry.deleted_at {
                 Some(d) if !d.is_empty() => d.clone(),
@@ -899,17 +1464,69 @@ impl McpServer {
     }
 
     fn tool_restore_trash_file(&mut self, args: &Value) -> Result<Value, String> {
-        let raw_name = args.get("trash_name").and_then(|v| v.as_str()).unwrap_or("");
-        if raw_name.trim().is_empty() {
-            return Ok(err_obj("trash_name is required and must be a non-empty string"));
-        }
-        let trash_name = raw_name.trim().to_string();
+        // Entry order: trash_name, then sha256, then
+        // original_name. The sha256 and original_name forms use
+        // the newest matching trash entry (list_trash order).
         let lib = self.lib();
-        let original_name = lib
-            .list_trash()
-            .iter()
-            .find(|e| e.trash_name == trash_name)
-            .map(|e| e.original_name.clone());
+        let entries = lib.list_trash();
+        let raw_name = args.get("trash_name").and_then(|v| v.as_str()).unwrap_or("");
+        let matched = if !raw_name.trim().is_empty() {
+            let wanted = raw_name.trim().to_string();
+            entries.iter().find(|e| e.trash_name == wanted).cloned()
+        } else if args.get("trash_name").is_some()
+            && !args.get("trash_name").map_or(false, |v| v.is_null())
+            && !args.get("trash_name").map_or(false, |v| v.is_string())
+        {
+            return Ok(err_obj("trash_name is required and must be a non-empty string"));
+        } else {
+            match normalize_sha256_arg(args.get("sha256")) {
+                Ok(Some(sha)) => entries
+                    .iter()
+                    .find(|e| trash_entry_sha256(&self.root, &e.trash_name).as_deref() == Some(sha.as_str()))
+                    .cloned(),
+                Ok(None) => match args.get("original_name") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) if !s.trim().is_empty() => {
+                        let wanted = s.trim().to_string();
+                        entries
+                            .iter()
+                            .find(|e| e.original_name == wanted)
+                            .cloned()
+                    }
+                    Some(Value::String(_)) => {
+                        return Ok(err_obj(
+                            "original_name must be a non-empty string",
+                        ));
+                    }
+                    Some(_) => {
+                        return Ok(err_obj("original_name must be a string"));
+                    }
+                },
+                Err(e) => return Ok(err_obj(&e)),
+            }
+        };
+        let Some(entry) = matched else {
+            let shown = if !raw_name.trim().is_empty() {
+                raw_name.trim().to_string()
+            } else if let Some(sha) = args.get("sha256").and_then(|v| v.as_str()) {
+                sha.trim().to_lowercase()
+            } else if let Some(name) = args.get("original_name").and_then(|v| v.as_str()) {
+                name.trim().to_string()
+            } else {
+                String::new()
+            };
+            if shown.is_empty() {
+                return Ok(err_obj(
+                    "trash_name is required and must be a non-empty string",
+                ));
+            }
+            return Err(format!("Trash file not found: {shown}"));
+        };
+        if !is_plain_stored_name(&entry.trash_name) {
+            return Err(format!("Trash file not found: {}", entry.trash_name));
+        }
+        let trash_name = entry.trash_name.clone();
+        let original_name = entry.original_name.clone();
         let restored = {
             let conn = self.conn()?;
             lib.restore_trash(conn, &[trash_name.clone()])?
@@ -917,16 +1534,24 @@ impl McpServer {
         if restored == 0 {
             return Err(format!("Trash file not found: {trash_name}"));
         }
-        let original_name = original_name.unwrap_or_else(|| trash_name.clone());
         let file_id: Option<i64> = {
             let conn = self.conn()?;
-            conn.query_row(
-                "SELECT id FROM files WHERE original_name = ?1 ORDER BY id DESC LIMIT 1",
-                params![original_name],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?
+            let by_stored = if entry.stored_name.is_empty() {
+                None
+            } else {
+                lookup_id_by_stored_name(conn, &entry.stored_name, true)?
+            };
+            match by_stored {
+                Some(id) => Some(id),
+                None => conn
+                    .query_row(
+                        "SELECT id FROM files WHERE original_name = ?1 ORDER BY id DESC LIMIT 1",
+                        params![original_name],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?,
+            }
         };
         Ok(json!({
             "status": "success",
@@ -936,7 +1561,7 @@ impl McpServer {
     }
 
     fn tool_check_duplicates(&mut self) -> Result<Value, String> {
-        let conn = self.conn()?;
+        let conn = self.read_conn()?;
         let serialize = |rows: &[(i64, String, i64, String, String)]| -> Vec<Value> {
             rows.iter()
                 .map(|(id, name, size, sha, imported)| {
@@ -1056,6 +1681,13 @@ impl McpServer {
             return Ok(err_obj("file_ids cannot be empty"));
         }
         let out_path = PathBuf::from(output_path);
+        if let Err(e) = check_destination_outside_library(
+            &self.root,
+            &out_path,
+            &settings_file_path(),
+        ) {
+            return Ok(err_obj(&e));
+        }
         if let Some(parent) = out_path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -1114,8 +1746,15 @@ impl McpServer {
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| PathBuf::from("."))
             });
-        std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
         let out_file = backup_filename(&out_dir);
+        if let Err(e) = check_destination_outside_library(
+            &self.root,
+            &out_file,
+            &settings_file_path(),
+        ) {
+            return Ok(err_obj(&e));
+        }
+        std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
         let lib = self.lib();
         let info = package::backup_library(&lib, &out_file)?;
         {
@@ -1139,7 +1778,7 @@ impl McpServer {
     }
 
     fn tool_get_stats(&mut self) -> Result<Value, String> {
-        let conn = self.conn()?;
+        let conn = self.read_conn()?;
         let per_subject: Vec<Value> = {
             let mut stmt = conn
                 .prepare(
@@ -1286,12 +1925,24 @@ impl McpServer {
                     .into_iter()
                     .map(|mut entry| {
                         let name = entry.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                        if READ_ONLY_TOOLS.contains(&name) {
+                        let annotations = if READ_ONLY_TOOLS.contains(&name) {
+                            Some(json!({"readOnlyHint": true}))
+                        } else if DESTRUCTIVE_TOOLS.contains(&name) {
+                            Some(json!({
+                                "readOnlyHint": false,
+                                "destructiveHint": true,
+                            }))
+                        } else if NON_DESTRUCTIVE_WRITE_TOOLS.contains(&name) {
+                            Some(json!({
+                                "readOnlyHint": false,
+                                "destructiveHint": false,
+                            }))
+                        } else {
+                            None
+                        };
+                        if let Some(annotations) = annotations {
                             if let Some(obj_mut) = entry.as_object_mut() {
-                                obj_mut.insert(
-                                    "annotations".to_string(),
-                                    json!({"readOnlyHint": true}),
-                                );
+                                obj_mut.insert("annotations".to_string(), annotations);
                             }
                         }
                         entry
@@ -1420,24 +2071,14 @@ fn resolve_library(arg: Option<String>) -> PathBuf {
             return PathBuf::from(env_path);
         }
     }
-    let settings = AppSettings::load(&platform_config_dir());
-    if let Some(p) = settings.library_path.filter(|s| !s.trim().is_empty()) {
-        return PathBuf::from(p);
-    }
-    // Python-app compat: a settings.json inside the default library
-    // folder may point at a custom "library" folder.
-    let default_lib = darspack_lib::core::library::default_library_path();
-    let py_settings = default_lib.join("settings.json");
-    if let Ok(text) = std::fs::read_to_string(&py_settings) {
-        if let Ok(value) = serde_json::from_str::<Value>(&text) {
-            if let Some(lib) = value.get("library").and_then(|v| v.as_str()) {
-                if !lib.trim().is_empty() {
-                    return PathBuf::from(lib);
-                }
-            }
-        }
-    }
-    default_lib
+    // Configured-folder resolution matches the desktop app:
+    // `AppSettings::load` reads the current settings file field by
+    // field, and `effective_library_path` applies the same rules
+    // the app uses (a configured folder wins, a configured path
+    // that is a file falls back to the default folder, a relative
+    // configured path is made absolute, and the platform default
+    // folder is used when nothing is configured).
+    AppSettings::load(&platform_config_dir()).effective_library_path()
 }
 
 /// Launch triple for this running binary: the `--print-*` and
@@ -1479,8 +2120,12 @@ fn build_selftest_report(library_arg: Option<String>) -> (Value, i32) {
         .unwrap_or(false);
     let tools_ok = !tool_names.is_empty();
     let library_exists = library.is_dir();
+    // A catalog inside an existing folder must be a readable,
+    // intact catalog; an existing folder with no catalog yet is a
+    // fresh library folder and passes (the check creates nothing).
+    let (catalog_present, catalog_error) = catalog_selftest(&library);
     let command_line = launch.command_line();
-    let ok = ping_ok && tools_ok;
+    let ok = ping_ok && tools_ok && library_exists && catalog_error.is_none();
     let report = json!({
         "ok": ok,
         "server": "darspack-mcp",
@@ -1500,7 +2145,14 @@ fn build_selftest_report(library_arg: Option<String>) -> (Value, i32) {
                 "check": "library_present",
                 "ok": library_exists,
                 "path": library.to_string_lossy(),
-                "note": "not required for connecting; the app creates it on first run",
+                "note": "library folder must exist; a catalog inside it is checked when present and is never created here",
+            },
+            {
+                "check": "catalog",
+                "ok": library_exists && catalog_error.is_none(),
+                "present": catalog_present,
+                "path": library.join("catalog.db").to_string_lossy(),
+                "error": catalog_error,
             },
         ],
         "note": "",
@@ -1642,6 +2294,16 @@ fn main() {
             "{}",
             serde_json::to_string_pretty(&report).unwrap_or_default()
         );
+        if code != 0 {
+            eprintln!(
+                "darspack-mcp --selftest failed for library {}: \
+                 see the failed checks in the report",
+                report
+                    .get("library")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+            );
+        }
         std::process::exit(code);
     }
     if print_prompt {
@@ -1707,7 +2369,25 @@ mod tests {
         let search_tool = tools.iter().find(|t| t["name"] == "darspack_search_files").unwrap();
         assert_eq!(search_tool["annotations"]["readOnlyHint"], true);
         let classify_tool = tools.iter().find(|t| t["name"] == "darspack_classify_file").unwrap();
-        assert!(classify_tool.get("annotations").is_none());
+        assert_eq!(classify_tool["annotations"]["readOnlyHint"], false);
+        assert_eq!(classify_tool["annotations"]["destructiveHint"], true);
+        // Every registered tool carries annotations matching its
+        // class: pure reads are read-only, mutating tools are not,
+        // and only the destructive set is flagged destructive.
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            if READ_ONLY_TOOLS.contains(&name) {
+                assert_eq!(tool["annotations"]["readOnlyHint"], true, "{name}");
+            } else if DESTRUCTIVE_TOOLS.contains(&name) {
+                assert_eq!(tool["annotations"]["readOnlyHint"], false, "{name}");
+                assert_eq!(tool["annotations"]["destructiveHint"], true, "{name}");
+            } else if NON_DESTRUCTIVE_WRITE_TOOLS.contains(&name) {
+                assert_eq!(tool["annotations"]["readOnlyHint"], false, "{name}");
+                assert_eq!(tool["annotations"]["destructiveHint"], false, "{name}");
+            } else {
+                panic!("tool {name} is in no annotation class");
+            }
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1797,6 +2477,393 @@ mod tests {
             "jsonrpc": "2.0", "method": "initialize", "params": {}
         }));
         assert!(resp.is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn file_ref_precedence_and_validation() {
+        let sha = "a".repeat(64);
+        // id wins over sha256 and original_name.
+        assert_eq!(
+            file_ref_from_args(&json!({
+                "file_id": 5, "sha256": sha.as_str(), "original_name": "x.txt"
+            }))
+            .unwrap(),
+            Some(FileRef::Id(5))
+        );
+        // The id alias is accepted too.
+        assert_eq!(
+            file_ref_from_args(&json!({"id": 7})).unwrap(),
+            Some(FileRef::Id(7))
+        );
+        // sha256 wins over original_name and is lowercased.
+        assert_eq!(
+            file_ref_from_args(&json!({
+                "sha256": "A".repeat(64), "original_name": "x.txt"
+            }))
+            .unwrap(),
+            Some(FileRef::Sha256(sha.clone()))
+        );
+        // Name fallback keeps name-based calls working.
+        assert_eq!(
+            file_ref_from_args(&json!({"original_name": "  x.txt "})).unwrap(),
+            Some(FileRef::OriginalName("x.txt".to_string()))
+        );
+        // An empty sha256 falls through to the name.
+        assert_eq!(
+            file_ref_from_args(&json!({
+                "sha256": " ", "original_name": "x.txt"
+            }))
+            .unwrap(),
+            Some(FileRef::OriginalName("x.txt".to_string()))
+        );
+        assert_eq!(file_ref_from_args(&json!({})).unwrap(), None);
+        let bad_sha = file_ref_from_args(&json!({"sha256": "abc"})).unwrap_err();
+        assert!(bad_sha.contains("64 hexadecimal"), "{bad_sha}");
+        let bad_id = file_ref_from_args(&json!({"file_id": true})).unwrap_err();
+        assert!(bad_id.contains("file_id"), "{bad_id}");
+    }
+
+    #[test]
+    fn file_ref_lookup_by_id_sha_and_name() {
+        let (mut server, base) = test_server("fileref");
+        let unclassified = call_tool(
+            &mut server,
+            "darspack_get_unclassified_files",
+            json!({}),
+        );
+        let target = unclassified["files"][0]["id"].as_i64().unwrap();
+        let original_name = unclassified["files"][0]["original_name"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let by_id = call_tool(
+            &mut server,
+            "darspack_preview_file",
+            json!({"file_id": target}),
+        );
+        let sha = by_id["sha256"].as_str().unwrap().to_string();
+        assert_eq!(by_id["id"], target);
+
+        let by_sha = call_tool(
+            &mut server,
+            "darspack_preview_file",
+            json!({"sha256": sha.to_uppercase()}),
+        );
+        assert_eq!(by_sha["id"], target);
+
+        let by_name = call_tool(
+            &mut server,
+            "darspack_preview_file",
+            json!({"original_name": original_name.as_str()}),
+        );
+        assert_eq!(by_name["id"], target);
+
+        let missing = call_tool(
+            &mut server,
+            "darspack_preview_file",
+            json!({"sha256": "0".repeat(64)}),
+        );
+        assert!(
+            missing["error"].as_str().unwrap().contains("sha256"),
+            "{missing}"
+        );
+
+        // Search exact lookup: id wins over a different sha256.
+        let exact_sha = call_tool(
+            &mut server,
+            "darspack_search_files",
+            json!({"sha256": sha.as_str()}),
+        );
+        assert_eq!(exact_sha["results"].as_array().unwrap().len(), 1);
+        assert_eq!(exact_sha["results"][0]["id"], target);
+        let exact_id = call_tool(
+            &mut server,
+            "darspack_search_files",
+            json!({"file_id": target, "sha256": "0".repeat(64)}),
+        );
+        assert_eq!(exact_id["results"].as_array().unwrap().len(), 1);
+        assert_eq!(exact_id["results"][0]["id"], target);
+        let exact_missing = call_tool(
+            &mut server,
+            "darspack_search_files",
+            json!({"sha256": "0".repeat(64)}),
+        );
+        assert_eq!(exact_missing["results"].as_array().unwrap().len(), 0);
+
+        // Classify and batch classify by sha256 / name.
+        let classified = call_tool(
+            &mut server,
+            "darspack_classify_file",
+            json!({"sha256": sha.as_str(), "subject": "هنر"}),
+        );
+        assert_eq!(classified["status"], "success");
+        assert_eq!(classified["file_id"], target);
+        let batched = call_tool(
+            &mut server,
+            "darspack_batch_classify",
+            json!({"items": [{"original_name": original_name.as_str(), "subject": "ریاضی"}]}),
+        );
+        assert_eq!(batched["processed"], 1);
+        assert_eq!(batched["results"][0]["status"], "success");
+        assert_eq!(batched["results"][0]["file_id"], target);
+
+        // Trash by sha256, then restore by sha256.
+        let trashed = call_tool(
+            &mut server,
+            "darspack_trash_file",
+            json!({"sha256": sha.as_str()}),
+        );
+        assert_eq!(trashed["status"], "success");
+        let restored = call_tool(
+            &mut server,
+            "darspack_restore_trash_file",
+            json!({"sha256": sha.as_str()}),
+        );
+        assert_eq!(restored["status"], "success");
+        assert!(restored["file_id"].as_i64().unwrap() > 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn destination_confinement_helper() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-mcp-dest-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let library = base.join("library");
+        let outside = base.join("outside");
+        let config = base.join("config");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        let settings = config.join("settings.json");
+
+        // Inside the library, including a destination that does
+        // not exist yet and the library folder itself.
+        let inside = check_destination_outside_library(
+            &library,
+            &library.join("exports").join("pkg.zip"),
+            &settings,
+        );
+        assert!(inside.unwrap_err().contains("inside the library"));
+        assert!(!library.join("exports").exists());
+        assert!(
+            check_destination_outside_library(&library, &library, &settings).is_err()
+        );
+        // The catalog file and its sidecars are inside the library.
+        assert!(
+            check_destination_outside_library(
+                &library,
+                &library.join("catalog.db"),
+                &settings,
+            )
+            .is_err()
+        );
+        // The settings file outside the library is protected too,
+        // also when reached through a parent segment.
+        let settings_hit = check_destination_outside_library(
+            &library,
+            &outside.join("..").join("config").join("settings.json"),
+            &settings,
+        );
+        assert!(settings_hit.unwrap_err().contains("protected"));
+        // Outside destinations are allowed, including a sibling
+        // folder whose name starts with the library folder name.
+        assert!(
+            check_destination_outside_library(
+                &library,
+                &outside.join("pkg.zip"),
+                &settings,
+            )
+            .is_ok()
+        );
+        let sibling = base.join("library-backup");
+        assert!(
+            check_destination_outside_library(
+                &library,
+                &sibling.join("pkg.zip"),
+                &settings,
+            )
+            .is_ok()
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn export_and_backup_reject_destinations_inside_library() {
+        let (mut server, base) = test_server("dest-tools");
+        let library = base.join("library");
+        let unclassified = call_tool(
+            &mut server,
+            "darspack_get_unclassified_files",
+            json!({}),
+        );
+        let target = unclassified["files"][0]["id"].as_i64().unwrap();
+
+        let export_out = library.join("new-exports").join("pkg.zip");
+        let exported = call_tool(
+            &mut server,
+            "darspack_export_package",
+            json!({
+                "file_ids": [target],
+                "output_path": export_out.to_string_lossy(),
+            }),
+        );
+        assert!(
+            exported["error"].as_str().unwrap().contains("inside the library"),
+            "{exported}"
+        );
+        assert!(!library.join("new-exports").exists());
+
+        let backup_dir = library.join("new-backups");
+        let backed = call_tool(
+            &mut server,
+            "darspack_backup_library",
+            json!({"output_dir": backup_dir.to_string_lossy()}),
+        );
+        assert!(
+            backed["error"].as_str().unwrap().contains("inside the library"),
+            "{backed}"
+        );
+        assert!(!backup_dir.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_tools_do_not_create_a_missing_library() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-mcptest-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("library");
+        let mut server = McpServer::new(root.clone());
+        let stats = call_tool(&mut server, "darspack_get_stats", json!({}));
+        assert!(
+            stats["error"].as_str().unwrap().contains("Library not found"),
+            "{stats}"
+        );
+        let trash = call_tool(&mut server, "darspack_list_trash", json!({}));
+        assert!(
+            trash["error"].as_str().unwrap().contains("Library not found"),
+            "{trash}"
+        );
+        assert!(!root.exists());
+        // An existing folder without a catalog is not filled either.
+        std::fs::create_dir_all(&root).unwrap();
+        let subjects = call_tool(&mut server, "darspack_list_subjects", json!({}));
+        assert!(
+            subjects["error"]
+                .as_str()
+                .unwrap()
+                .contains("Library not found"),
+            "{subjects}"
+        );
+        assert!(!root.join("catalog.db").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn plain_stored_name_and_preview_guard() {
+        assert!(is_plain_stored_name("000001.pdf"));
+        assert!(!is_plain_stored_name(""));
+        assert!(!is_plain_stored_name(".."));
+        assert!(!is_plain_stored_name("../catalog.db"));
+        assert!(!is_plain_stored_name("a/b.txt"));
+        assert!(!is_plain_stored_name("a\\b.txt"));
+        assert!(!is_plain_stored_name("C:catalog.db"));
+        assert!(!is_plain_stored_name("name."));
+        assert!(!is_plain_stored_name("name "));
+
+        let (mut server, base) = test_server("plainguard");
+        let root = base.join("library");
+        let unclassified = call_tool(
+            &mut server,
+            "darspack_get_unclassified_files",
+            json!({}),
+        );
+        let target = unclassified["files"][0]["id"].as_i64().unwrap();
+        {
+            let conn = Connection::open(root.join("catalog.db")).unwrap();
+            conn.execute(
+                "UPDATE files SET stored_name = ?1 WHERE id = ?2",
+                params!["../outside.txt", target],
+            )
+            .unwrap();
+        }
+        let preview = call_tool(
+            &mut server,
+            "darspack_preview_file",
+            json!({"file_id": target}),
+        );
+        assert!(
+            preview["error"]
+                .as_str()
+                .unwrap()
+                .contains("invalid stored name"),
+            "{preview}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn selftest_exit_codes_for_library_states() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-mcp-selftest-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Missing folder: nonzero, ok false.
+        let missing = base.join("missing");
+        let (report, code) = build_selftest_report(Some(
+            missing.to_string_lossy().into_owned(),
+        ));
+        assert_ne!(code, 0);
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["library_exists"], false);
+
+        // Existing empty folder: ok, exactly as the smoke script
+        // drives a throwaway folder; nothing is created inside it.
+        let empty = base.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let (report, code) =
+            build_selftest_report(Some(empty.to_string_lossy().into_owned()));
+        assert_eq!(code, 0);
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["library_exists"], true);
+        assert!(!empty.join("catalog.db").exists());
+
+        // A present catalog that is not a DarsPack catalog fails.
+        let corrupt = base.join("corrupt");
+        std::fs::create_dir_all(&corrupt).unwrap();
+        std::fs::write(corrupt.join("catalog.db"), b"not a catalog").unwrap();
+        let (report, code) =
+            build_selftest_report(Some(corrupt.to_string_lossy().into_owned()));
+        assert_ne!(code, 0);
+        assert_eq!(report["ok"], false);
+        let checks = report["checks"].as_array().unwrap();
+        let catalog_check = checks
+            .iter()
+            .find(|c| c["check"] == "catalog")
+            .expect("catalog check present");
+        assert_eq!(catalog_check["ok"], false);
+        assert_eq!(catalog_check["present"], true);
+        assert!(!catalog_check["error"].is_null());
+
+        // A seeded library passes.
+        let (server, seeded_base) = test_server("selftest-ok");
+        drop(server);
+        let seeded_root = seeded_base.join("library");
+        let (report, code) = build_selftest_report(Some(
+            seeded_root.to_string_lossy().into_owned(),
+        ));
+        assert_eq!(code, 0);
+        assert_eq!(report["ok"], true);
+        let _ = std::fs::remove_dir_all(&seeded_base);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
