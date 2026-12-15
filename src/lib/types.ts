@@ -159,6 +159,22 @@ export type SkippedDuplicate = {
   duplicateOf: string;
 };
 
+/** One item a batch operation could not complete. */
+export type BatchFailure = {
+  name: string;
+  message: string;
+};
+
+/**
+ * Partial-success result of a batch operation: how many items
+ * completed, plus one entry per failed item. A rejected promise is
+ * reserved for failures before anything changed.
+ */
+export type BatchOutcome = {
+  done: number;
+  failed: BatchFailure[];
+};
+
 export type ImportReport = {
   imported: ImportSuggestion[];
   skipped: SkippedDuplicate[];

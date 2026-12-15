@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use tauri::Manager;
 
-use crate::core::library::{FileRow, ImportReport, Library, LibrarySummary, TrashEntry, UpdateMeta};
+use crate::core::library::{
+    BatchOutcome, FileRow, ImportReport, Library, LibrarySummary, TrashEntry, UpdateMeta,
+};
 use crate::core::mcp_launch;
 use crate::core::package::{self, ExportInfo, VerifyReport};
 use crate::core::settings::AppSettings;
@@ -385,7 +387,7 @@ pub async fn import_files(
 }
 
 #[tauri::command]
-pub async fn delete_files(app: tauri::AppHandle, ids: Vec<i64>) -> Result<usize, String> {
+pub async fn delete_files(app: tauri::AppHandle, ids: Vec<i64>) -> Result<BatchOutcome, String> {
     let lib = lib_for(&app)?;
     run_blocking(move || {
         let mut conn = lib.connect()?;
@@ -398,7 +400,7 @@ pub async fn delete_files(app: tauri::AppHandle, ids: Vec<i64>) -> Result<usize,
 pub async fn restore_trash(
     app: tauri::AppHandle,
     trash_names: Vec<String>,
-) -> Result<usize, String> {
+) -> Result<BatchOutcome, String> {
     let lib = lib_for(&app)?;
     run_blocking(move || {
         let mut conn = lib.connect()?;
@@ -423,7 +425,7 @@ fn validate_trash_names(names: &[String]) -> Result<(), String> {
 pub async fn purge_trash(
     app: tauri::AppHandle,
     trash_names: Vec<String>,
-) -> Result<usize, String> {
+) -> Result<BatchOutcome, String> {
     validate_trash_names(&trash_names)?;
     let lib = lib_for(&app)?;
     run_blocking(move || {
@@ -434,7 +436,7 @@ pub async fn purge_trash(
 }
 
 #[tauri::command]
-pub async fn empty_trash(app: tauri::AppHandle) -> Result<usize, String> {
+pub async fn empty_trash(app: tauri::AppHandle) -> Result<BatchOutcome, String> {
     let lib = lib_for(&app)?;
     run_blocking(move || {
         let mut conn = lib.connect()?;
