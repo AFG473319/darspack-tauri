@@ -500,15 +500,25 @@ export default function App() {
     }
   };
 
-  const handleDeleteFiles = async (ids: number[]): Promise<void> => {
+  const handleDeleteFiles = async (ids: number[]): Promise<boolean> => {
+    let ok = true;
     try {
       await api.deleteFiles(ids);
       setDetailId((prev) => (prev != null && ids.includes(prev) ? null : prev));
-      await refreshData();
-      pushToast(t.movedToTrash);
     } catch (e) {
+      ok = false;
       pushToast(errMsg(e), 'error');
     }
+    // A batch delete can partly succeed before failing, so the list is
+    // refreshed either way; a failed refresh also counts as failure.
+    try {
+      await refreshData();
+    } catch (e) {
+      ok = false;
+      pushToast(errMsg(e), 'error');
+    }
+    if (ok) pushToast(t.movedToTrash);
+    return ok;
   };
 
   const handleBulkApply = async (fields: BulkFields): Promise<SaveFailure[]> => {
@@ -551,35 +561,50 @@ export default function App() {
     return failures;
   };
 
-  const handleRestoreTrash = async (names: string[]): Promise<void> => {
+  const handleRestoreTrash = async (names: string[]): Promise<boolean> => {
+    let ok = true;
     try {
       await api.restoreTrash(names);
-      await refreshData();
-      setTrashTick((n) => n + 1);
-      pushToast(t.restoredFromTrash);
     } catch (e) {
+      ok = false;
       pushToast(errMsg(e), 'error');
     }
+    // Refresh even after a failure so a partly applied restore shows.
+    try {
+      await refreshData();
+    } catch (e) {
+      ok = false;
+      pushToast(errMsg(e), 'error');
+    }
+    setTrashTick((n) => n + 1);
+    if (ok) pushToast(t.restoredFromTrash);
+    return ok;
   };
 
-  const handlePurgeTrash = async (names: string[]): Promise<void> => {
+  const handlePurgeTrash = async (names: string[]): Promise<boolean> => {
+    let ok = true;
     try {
       await api.purgeTrash(names);
-      setTrashTick((n) => n + 1);
-      pushToast(t.purgedFromTrash);
     } catch (e) {
+      ok = false;
       pushToast(errMsg(e), 'error');
     }
+    setTrashTick((n) => n + 1);
+    if (ok) pushToast(t.purgedFromTrash);
+    return ok;
   };
 
-  const handleEmptyTrash = async (): Promise<void> => {
+  const handleEmptyTrash = async (): Promise<boolean> => {
+    let ok = true;
     try {
       await api.emptyTrash();
-      setTrashTick((n) => n + 1);
-      pushToast(t.trashEmptied);
     } catch (e) {
+      ok = false;
       pushToast(errMsg(e), 'error');
     }
+    setTrashTick((n) => n + 1);
+    if (ok) pushToast(t.trashEmptied);
+    return ok;
   };
 
   const handleExportPackage = async (ids: number[]): Promise<void> => {
