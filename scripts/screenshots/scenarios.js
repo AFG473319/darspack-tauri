@@ -152,7 +152,7 @@ export const SCENARIOS = [
     { id: 'menu-select', title: 'A file selected from the menu', steps: [{ rightClick: row(2) }, { click: ctx(2) }], expect: ['.selection-dock'] },
     { id: 'menu-copies', title: 'A file selected together with its copies', scene: 'library-issues', steps: [{ rightClick: row(9) }, { click: ctx(3) }], expect: ['.selection-dock'] },
     { id: 'menu-path-copied', title: 'The library path of a file copied', steps: [{ rightClick: row(2) }, { click: ctx(4) }], expect: ['.toast'] },
-    { id: 'menu-delete', title: 'A file moved to the trash from the menu', steps: [{ rightClick: row(2) }, { click: ctx(5) }], expect: ['.toast'] },
+    { id: 'menu-delete', title: 'A file moved to the trash from the menu', steps: [{ rightClick: row(2) }, { click: ctx(5) }, { click: ctx(5) }], expect: ['.toast'] },
     { id: 'row-hovered', title: 'A file row under the pointer', steps: [{ hover: row(1) }] },
     { id: 'navigation-hovered', title: 'A navigation item under the pointer', steps: [{ hover: nav(2) }] },
     { id: 'main-button-hovered', title: 'The main button under the pointer', steps: [{ hover: '.topbar .btn-primary' }] },
