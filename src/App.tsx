@@ -71,6 +71,20 @@ function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+/** Field-by-field equality for polled LAN status, urls included. */
+function sameLanInfo(a: LanInfo, b: LanInfo): boolean {
+  return (
+    a.running === b.running &&
+    a.pin === b.pin &&
+    a.port === b.port &&
+    a.autoStop === b.autoStop &&
+    a.expiresAt === b.expiresAt &&
+    a.qrSvg === b.qrSvg &&
+    a.urls.length === b.urls.length &&
+    a.urls.every((url, i) => url === b.urls[i])
+  );
+}
+
 /** Split a library path into the quiet parent and the folder name that
  * identifies it in the top bar. */
 function splitPath(full: string): { parent: string; name: string } {
@@ -165,10 +179,13 @@ export default function App() {
     setLoading(true);
     setError('');
     try {
-      const [sum, info] = await Promise.all([api.openLibrary(), api.appInfo()]);
+      const [sum, info, list] = await Promise.all([
+        api.openLibrary(),
+        api.appInfo(),
+        api.listFiles(),
+      ]);
       setSummary(sum);
       setVersion(info.version ?? '');
-      const list = await api.listFiles();
       setFiles(list);
     } catch (e) {
       setError(errMsg(e));
@@ -196,7 +213,10 @@ export default function App() {
 
   const refreshLan = useCallback(async (): Promise<void> => {
     try {
-      setLanInfo(await api.lanStatus());
+      const next = await api.lanStatus();
+      // Keep the previous object when nothing changed so an unchanged
+      // poll does not re-render the whole shell.
+      setLanInfo((prev) => (prev && sameLanInfo(prev, next) ? prev : next));
     } catch {
       // status is informational; the banner simply stays as it was
     }
@@ -501,21 +521,23 @@ export default function App() {
 
   const handleBulkApply = async (fields: BulkFields): Promise<SaveFailure[]> => {
     if (!bulkIds) return [];
+    // Read the fresh list once, before any write, so untouched fields
+    // (note and tags in particular) merge with current values, not
+    // with the snapshot from when the dialog opened. Each successful
+    // write updates the local map, so a repeated id merges against
+    // the value saved by the previous item.
+    const fresh = await api.listFiles();
+    const byId = new Map(fresh.map((f) => [f.id, f] as const));
     const failures = await runSequentially(
       bulkIds.map((id) => {
-        const known = files.find((f) => f.id === id);
+        const known = byId.get(id);
         return {
           id,
           name: known?.originalName ?? `#${id}`,
           run: async () => {
-            // Re-read before each write so untouched fields (note and
-            // tags in particular) merge with current values, not with
-            // the snapshot from when the dialog opened.
-            const fresh = await api.listFiles();
-            setFiles(fresh);
-            const cur = fresh.find((f) => f.id === id);
+            const cur = byId.get(id);
             if (!cur) throw new Error(`#${id}`);
-            await api.updateFileMeta({
+            const updated = await api.updateFileMeta({
               fileId: id,
               subjectName:
                 fields.subjectName !== undefined ? fields.subjectName : (cur.subjectName ?? ''),
@@ -527,6 +549,7 @@ export default function App() {
               note: cur.note,
               tags: [...(fields.tags !== undefined ? fields.tags : cur.tags)],
             });
+            byId.set(id, updated);
           },
         };
       }),
@@ -732,15 +755,19 @@ export default function App() {
     verifyReport,
   ]);
 
+  // Stats and history load only on their own views; entering either
+  // view changes `view` (and therefore this callback), which reloads.
   const loadExtras = useCallback(async (): Promise<void> => {
     try {
-      const [s, h] = await Promise.all([api.getStats(), api.getHistory()]);
-      setStats(s);
-      setHistory(h);
+      if (view === 'stats') {
+        setStats(await api.getStats());
+      } else if (view === 'history') {
+        setHistory(await api.getHistory());
+      }
     } catch {
       // stats are informational; never block the library on them
     }
-  }, []);
+  }, [view]);
 
   useEffect(() => {
     void loadExtras();
