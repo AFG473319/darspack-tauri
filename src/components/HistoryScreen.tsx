@@ -18,6 +18,7 @@ const ACTION_LABELS: Record<string, [string, string]> = {
   sync_meta: ['همگام‌سازی فراداده', 'Metadata sync'],
   seed_sample: ['کتابخانه‌ی نمونه', 'Sample library'],
   migrate: ['به‌روزرسانی پایگاه داده', 'Schema migration'],
+  relocate: ['جابه‌جایی کتابخانه', 'Library relocation'],
   feedback: ['بازخورد', 'Feedback'],
 };
 
