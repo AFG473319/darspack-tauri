@@ -6,7 +6,7 @@
 // enough to scan. Names and sizes are wrapped in <bdi> / dir="ltr" so
 // mixed Persian–Latin text keeps the row's alignment and reads in the
 // right order.
-import { Fragment, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import Icon from './Icon';
 import { KindTile, FlagBadges } from './ui';
 import { persianDigits } from '../lib/normalize';
@@ -36,6 +36,14 @@ export default function FileRow({
   onOpenExternal?: (file: LibraryFile) => void;
   onContextMenu?: (file: LibraryFile, e: ReactMouseEvent) => void;
 }) {
+  const clickTimer = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    return () => {
+      if (clickTimer.current) window.clearTimeout(clickTimer.current);
+    };
+  }, []);
+
   const meta: ReactNode[] = [file.subjectName ?? t.noSubject];
   if (file.chapter != null) {
     meta.push(`${t.chapter} ${fa ? persianDigits(file.chapter) : file.chapter}`);
@@ -49,6 +57,29 @@ export default function FileRow({
     </span>,
   );
   meta.push(formatDateJalali(file.importedAt, fa));
+
+  // A mouse click opens the detail pane after a short delay, so a
+  // double-click can cancel it and open the stored file instead.
+  // Keyboard activation reports detail 0 and opens at once.
+  const handleClick = (e: ReactMouseEvent<HTMLButtonElement>): void => {
+    if (clickTimer.current) window.clearTimeout(clickTimer.current);
+    if (e.detail === 0) {
+      clickTimer.current = undefined;
+      onOpen(file);
+      return;
+    }
+    clickTimer.current = window.setTimeout(() => {
+      clickTimer.current = undefined;
+      onOpen(file);
+    }, 220);
+  };
+
+  const handleDoubleClick = (): void => {
+    if (!onOpenExternal) return;
+    if (clickTimer.current) window.clearTimeout(clickTimer.current);
+    clickTimer.current = undefined;
+    onOpenExternal(file);
+  };
 
   return (
     <li
@@ -75,8 +106,8 @@ export default function FileRow({
       <button
         type="button"
         className="row-main"
-        onClick={() => onOpen(file)}
-        onDoubleClick={() => onOpenExternal?.(file)}
+        onClick={handleClick}
+        onDoubleClick={handleDoubleClick}
       >
         <KindTile kind={file.kind ?? 'سایر'} />
         <span className="row-text">
