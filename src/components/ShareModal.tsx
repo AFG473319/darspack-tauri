@@ -1,13 +1,26 @@
 // LAN sharing window (اشتراک‌گذاری در شبکه): start/stop the phone
 // server, show its PIN and addresses, and the QR code a phone scans
 // to open the library. The PIN is never inside the QR.
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import Icon from './Icon';
 import * as api from '../lib/api';
 import { formatRemaining } from '../lib/format';
 import type { Strings } from '../i18n';
 import type { LanInfo } from '../lib/types';
+
+function isSameLanInfo(a: LanInfo, b: LanInfo): boolean {
+  return (
+    a.running === b.running &&
+    a.pin === b.pin &&
+    a.port === b.port &&
+    a.autoStop === b.autoStop &&
+    a.expiresAt === b.expiresAt &&
+    a.qrSvg === b.qrSvg &&
+    a.urls.length === b.urls.length &&
+    a.urls.every((url, i) => url === b.urls[i])
+  );
+}
 
 export default function ShareModal({
   t,
@@ -29,6 +42,59 @@ export default function ShareModal({
   // session's own `autoStop` is the value that counts.
   const [autoStopPref, setAutoStopPref] = useState(true);
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+
+  // Latest status and callback in refs, so polling can compare against
+  // the current values without re-subscribing on every render.
+  const infoRef = useRef<LanInfo | null>(null);
+  const busyRef = useRef(false);
+  const mountedRef = useRef(false);
+  const inFlightRef = useRef(false);
+  const copyTimerRef = useRef<number | null>(null);
+  const onLanChangeRef = useRef(onLanChange);
+
+  useEffect(() => {
+    onLanChangeRef.current = onLanChange;
+  }, [onLanChange]);
+
+  useEffect(() => {
+    infoRef.current = info;
+  }, [info]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  // Read-only refresh: mirrors a changed status (for example the
+  // session ending at its auto-stop time) into the modal and the shell
+  // banner. It never starts or stops the server.
+  const refreshStatus = useCallback(async (): Promise<void> => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
+    try {
+      const next = await api.lanStatus();
+      // An explicit start/stop already in flight owns the status; a
+      // poll resolving during it may carry an outdated snapshot.
+      if (!mountedRef.current || busyRef.current) return;
+      const prev = infoRef.current;
+      if (prev !== null && isSameLanInfo(prev, next)) return;
+      infoRef.current = next;
+      setInfo(next);
+      onLanChangeRef.current?.(next);
+    } catch {
+      // Poll failures are ignored; the next tick retries.
+    } finally {
+      inFlightRef.current = false;
+    }
+  }, []);
+
+  useEffect(() => {
+    const id = window.setInterval(() => void refreshStatus(), 5000);
+    return () => window.clearInterval(id);
+  }, [refreshStatus]);
 
   useEffect(() => {
     let cancelled = false;
@@ -56,7 +122,16 @@ export default function ShareModal({
     return () => window.clearInterval(id);
   }, [armedNow]);
 
+  // Refresh as soon as the displayed countdown reaches zero instead of
+  // waiting for the next poll tick.
+  const expiresAt = info?.expiresAt ?? null;
+  const expiredNow = armedNow && expiresAt !== null && expiresAt <= nowSec;
+  useEffect(() => {
+    if (expiredNow) void refreshStatus();
+  }, [expiredNow, refreshStatus]);
+
   const run = async (fn: () => Promise<LanInfo>): Promise<void> => {
+    busyRef.current = true;
     setBusy(true);
     setError('');
     try {
@@ -66,6 +141,7 @@ export default function ShareModal({
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
@@ -75,8 +151,13 @@ export default function ShareModal({
       void navigator.clipboard
         .writeText(url)
         .then(() => {
+          if (!mountedRef.current) return;
           setCopiedUrl(url);
-          window.setTimeout(() => setCopiedUrl(null), 1600);
+          if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+          copyTimerRef.current = window.setTimeout(() => {
+            copyTimerRef.current = null;
+            setCopiedUrl(null);
+          }, 1600);
         })
         .catch(() => undefined);
     }
