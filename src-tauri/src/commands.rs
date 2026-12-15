@@ -649,7 +649,6 @@ pub async fn relocate_library(
     state: tauri::State<'_, LanShared>,
     dest: String,
 ) -> Result<String, String> {
-    let guard = library_switch_guard()?;
     ensure_lan_stopped(&state)?;
     let dest = dest.trim().to_string();
     if dest.is_empty() {
@@ -658,7 +657,7 @@ pub async fn relocate_library(
     let lib = lib_for(&app)?;
     let dir = config_dir(&app)?;
     run_blocking(move || {
-        let _guard = guard;
+        let _guard = library_switch_guard()?;
         let new_root = crate::core::library::relocate_to(&lib, Path::new(&dest))?;
         let new_root_text = new_root.to_string_lossy().into_owned();
         AppSettings::update(&dir, |settings| {
@@ -680,11 +679,10 @@ pub async fn set_library_path(
     state: tauri::State<'_, LanShared>,
     path: Option<String>,
 ) -> Result<String, String> {
-    let guard = library_switch_guard()?;
     ensure_lan_stopped(&state)?;
     let dir = config_dir(&app)?;
     run_blocking(move || {
-        let _guard = guard;
+        let _guard = library_switch_guard()?;
         // The target is fully validated before the update below;
         // the closure itself only assigns the validated value. The
         // current folder comes from the informational resolution,
@@ -761,7 +759,9 @@ mod tests {
         let missing = dir.join("gone-library");
         let text = serde_json::json!({"libraryPath": missing.to_string_lossy()}).to_string();
         write_settings(&dir, &text);
-        let err = resolve_library_to_open(&dir).unwrap_err();
+        let err = resolve_library_to_open(&dir)
+            .map(|lib| lib.root().to_path_buf())
+            .unwrap_err();
         let missing_text = missing.to_string_lossy().into_owned();
         assert!(
             err.contains(missing_text.as_str()),
@@ -777,7 +777,9 @@ mod tests {
         let missing = dir.join("gone-library");
         let quoted = serde_json::to_string(&missing.to_string_lossy().into_owned()).unwrap();
         write_settings(&dir, &format!("{{\"libraryPath\": {quoted},"));
-        let err = resolve_library_to_open(&dir).unwrap_err();
+        let err = resolve_library_to_open(&dir)
+            .map(|lib| lib.root().to_path_buf())
+            .unwrap_err();
         assert!(
             err.contains("پیدا نشد"),
             "damaged settings still produce the clear error: {err}"

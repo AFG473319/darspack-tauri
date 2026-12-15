@@ -754,7 +754,7 @@ const BLOCKED_IMPORT_EXTS: &[&str] = &[
 fn has_blocked_import_extension(name: &str) -> bool {
     let trimmed = name.trim_end_matches(['.', ' ']).to_lowercase();
     match trimmed.rfind('.') {
-        Some(dot) if dot > 0 => BLOCKED_IMPORT_EXTS.contains(&trimmed[dot..].as_str()),
+        Some(dot) if dot > 0 => BLOCKED_IMPORT_EXTS.contains(&&trimmed[dot..]),
         _ => false,
     }
 }
@@ -3332,7 +3332,7 @@ mod tests {
         #[cfg(windows)]
         let created = std::os::windows::fs::symlink_dir(&real, &link);
         #[cfg(not(windows))]
-        let created = std::os::unix::fs::symlink_dir(&real, &link);
+        let created = std::os::unix::fs::symlink(&real, &link);
         if created.is_err() {
             // Link creation needs extra privilege on some setups;
             // the import assertions only run where a link exists.

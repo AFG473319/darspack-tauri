@@ -133,7 +133,7 @@ fn is_known_extra_member(name: &str) -> bool {
 fn has_blocked_extension(name: &str) -> bool {
     let trimmed = name.trim_end_matches(['.', ' ']).to_lowercase();
     match trimmed.rfind('.') {
-        Some(dot) if dot > 0 => BLOCKED_PACKAGE_EXTS.contains(&trimmed[dot..].as_str()),
+        Some(dot) if dot > 0 => BLOCKED_PACKAGE_EXTS.contains(&&trimmed[dot..]),
         _ => false,
     }
 }

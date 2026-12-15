@@ -1547,7 +1547,7 @@ fn handle_sync_meta(mut req: Request, root: &Path, gate: &LiveGate) {
     let mut body: Vec<u8> = Vec::new();
     let read_result = {
         let reader = req.as_reader();
-        let mut limited = (&mut reader).take(MAX_SYNC_META as u64 + 1);
+        let mut limited = reader.take(MAX_SYNC_META as u64 + 1);
         limited.read_to_end(&mut body)
     };
     if read_result.is_err() {
