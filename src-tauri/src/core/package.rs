@@ -19,7 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::db;
 use super::library::{
-    is_plain_stored_name, ImportReport, ImportSuggestion, Library, SkippedDuplicate,
+    is_plain_stored_name, next_free_file_id, ImportReport, ImportSuggestion, Library,
+    SkippedDuplicate,
 };
 use super::normalize::match_key;
 
@@ -955,23 +956,29 @@ pub fn import_package(
             continue;
         }
 
-        let id: i64 = match tx.query_row(
-            "SELECT COALESCE(MAX(id), 0) + 1 FROM files",
-            [],
-            |r| r.get(0),
-        ) {
+        // Above both the catalog maximum and every numeric file
+        // prefix on disk: a plain max(id)+1 can reuse a deleted
+        // id whose orphan file still sits at the generated name.
+        let id: i64 = match next_free_file_id(&tx, files_dir) {
             Ok(v) => v,
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp_path);
                 for p in &moved_files {
                     let _ = std::fs::remove_file(p);
                 }
-                return Err(err_text(e));
+                return Err(e);
             }
         };
         let ext = sanitized_extension(&original_name);
         let stored_name = format!("{id:06}{ext}");
         let stored_path = files_dir.join(&stored_name);
+        if stored_path.exists() {
+            // Defense in depth: never overwrite a file that
+            // appeared at the target after the id was allocated.
+            let _ = std::fs::remove_file(&tmp_path);
+            report.failed.push(original_name);
+            continue;
+        }
         if std::fs::rename(&tmp_path, &stored_path).is_err() {
             let _ = std::fs::remove_file(&tmp_path);
             report.failed.push(original_name);
@@ -1788,6 +1795,49 @@ mod tests {
             let name = entry.file_name().to_string_lossy().into_owned();
             assert!(!name.starts_with(".imp_pkg_tmp_"), "leftover temp: {name}");
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_never_overwrites_orphan_of_reused_id() {
+        let (base, _lib, _conn) = setup("orphanimport");
+        let lib2 = Library::new(base.join("library2"));
+        let mut conn2 = lib2.connect().unwrap();
+        // An orphan file at the first generated stored name: a
+        // plain max(id)+1 allocation would reuse id 1 and rename
+        // straight over it.
+        let orphan = lib2.root().join("files").join("000001.txt");
+        std::fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+        std::fs::write(&orphan, b"orphan content").unwrap();
+
+        let data = b"note-body".to_vec();
+        let zip_path = base.join("note.zip");
+        write_package_zip(
+            &zip_path,
+            &[("files/001 - note.txt".to_string(), data.clone())],
+            serde_json::json!([package_entry(
+                "note.txt",
+                "files/001 - note.txt",
+                &data,
+                None,
+                None
+            )]),
+        );
+        let report = import_package(
+            &mut conn2,
+            &lib2.root().join("files"),
+            &zip_path,
+            false,
+        )
+        .unwrap();
+        assert_eq!(report.imported.len(), 1);
+        assert!(report.failed.is_empty());
+        assert_eq!(report.imported[0].file_id, 2);
+        assert_eq!(std::fs::read(&orphan).unwrap(), b"orphan content");
+        assert_eq!(
+            std::fs::read(lib2.root().join("files").join("000002.txt")).unwrap(),
+            data
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

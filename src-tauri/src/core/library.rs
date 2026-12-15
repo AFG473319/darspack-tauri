@@ -520,12 +520,14 @@ impl Library {
                     None => None,
                 };
 
+                let id = next_free_file_id(&tx, &files_dir)?;
                 tx.execute(
-                    "INSERT INTO files(stored_name, original_name, name_norm, size_bytes, \
+                    "INSERT INTO files(id, stored_name, original_name, name_norm, size_bytes, \
                      sha256, imported_at, subject_id, chapter, lesson, school_year, \
                      kind, note, available) \
-                     VALUES ('', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1)",
+                     VALUES (?1, '', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)",
                     params![
+                        id,
                         spec.original_name,
                         match_key(spec.original_name),
                         size,
@@ -540,7 +542,6 @@ impl Library {
                     ],
                 )
                 .map_err(err_text)?;
-                let id = tx.last_insert_rowid();
 
                 let ext = spec
                     .original_name
@@ -550,6 +551,14 @@ impl Library {
                     .unwrap_or("txt");
                 let stored_name = format!("{id:06}.{ext}");
                 let dest_path = files_dir.join(&stored_name);
+                if dest_path.exists() {
+                    // Never overwrite whatever is already at the
+                    // target (an orphan file, a blocking folder).
+                    // The target is not tracked for cleanup, so
+                    // the failure path below cannot remove it;
+                    // only files this seed attempt created are.
+                    return Err("نام ذخیره‌شده‌ی مقصد از قبل وجود دارد".to_string());
+                }
                 created.push(dest_path.clone());
                 std::fs::rename(&tmp_path, &dest_path).map_err(err_text)?;
                 tx.execute(
@@ -818,6 +827,60 @@ fn sanitized_import_extension(original_name: &str) -> String {
         }
         _ => String::new(),
     }
+}
+
+/// The numeric prefix of a generated stored name (`000123` in
+/// `000123.pdf`), or None for any other name. Generated names pad
+/// the id to at least six digits, so a shorter digit run is not
+/// one of ours.
+fn numeric_file_prefix(name: &str) -> Option<i64> {
+    let stem = name.split('.').next()?;
+    if stem.len() < 6 || !stem.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    stem.parse().ok()
+}
+
+/// Highest numeric prefix among the regular files in `files_dir`.
+/// A plain `INTEGER PRIMARY KEY` reuses the largest deleted id,
+/// so a file left behind without a catalog row (an orphan) can
+/// share its `{id:06}` prefix with the next allocation; basing
+/// the next id on this scan keeps generated names clear of every
+/// file already on disk. Directories do not count: they are not
+/// orphan files to preserve, and a blocking directory still
+/// refuses its exact target at the destination-exists check.
+fn highest_file_prefix(files_dir: &Path) -> i64 {
+    let Ok(read) = std::fs::read_dir(files_dir) else {
+        return 0;
+    };
+    let mut highest = 0i64;
+    for entry in read.flatten() {
+        let is_file = entry
+            .file_type()
+            .map(|t| t.is_file())
+            .unwrap_or_else(|_| entry.path().is_file());
+        if !is_file {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(prefix) = numeric_file_prefix(&name) {
+            highest = highest.max(prefix);
+        }
+    }
+    highest
+}
+
+/// Next file id above both the catalog maximum and every numeric
+/// file prefix on disk, so the generated `{id:06}` name cannot
+/// collide with an orphan file. Callers insert the id explicitly
+/// (the schema is unchanged) and still refuse an occupied
+/// destination before renaming, which covers the race between
+/// the scan and the rename.
+pub(crate) fn next_free_file_id(conn: &Connection, files_dir: &Path) -> Result<i64, String> {
+    let db_max: i64 = conn
+        .query_row("SELECT COALESCE(MAX(id), 0) FROM files", [], |r| r.get(0))
+        .map_err(err_text)?;
+    Ok(db_max.max(highest_file_prefix(files_dir)) + 1)
 }
 
 /// Expand picker paths (files and/or folders) into a flat file
@@ -1137,12 +1200,18 @@ impl Library {
                         kind: rkind,
                     });
                 }
+                // Explicit id above both the catalog maximum and
+                // every numeric prefix on disk: SQLite alone may
+                // reuse a deleted id whose orphan file is still
+                // sitting at the generated stored name.
+                let id = next_free_file_id(&tx, &files_dir)?;
                 tx.execute(
-                    "INSERT INTO files(stored_name, original_name, name_norm, size_bytes, \
+                    "INSERT INTO files(id, stored_name, original_name, name_norm, size_bytes, \
                      sha256, imported_at, subject_id, chapter, lesson, school_year, kind, \
                      note, available) \
-                     VALUES ('', ?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?9, '', 0)",
+                     VALUES (?1, '', ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, '', 0)",
                     params![
+                        id,
                         original_name,
                         match_key(&original_name),
                         tmp_len as i64,
@@ -1155,7 +1224,6 @@ impl Library {
                     ],
                 )
                 .map_err(err_text)?;
-                let id = tx.last_insert_rowid();
                 tx.commit().map_err(err_text)?;
                 Ok(ImportDecision::Inserted(id))
             })();
@@ -1217,6 +1285,20 @@ impl Library {
                         sanitized_import_extension(&original_name)
                     );
                     let dest = files_dir.join(&stored_name);
+                    if dest.exists() {
+                        // Defense in depth: never overwrite a file
+                        // that appeared at the target after the id
+                        // was allocated. The orphan stays untouched
+                        // and only this attempt's temp file and
+                        // placeholder row are removed.
+                        let _ = std::fs::remove_file(&tmp_path);
+                        let _ = conn.execute(
+                            "DELETE FROM files WHERE id = ?1",
+                            params![id],
+                        );
+                        report.failed.push(original_name);
+                        continue;
+                    }
                     if std::fs::rename(&tmp_path, &dest).is_err() {
                         let _ = std::fs::remove_file(&tmp_path);
                         let _ = conn.execute(
@@ -1603,27 +1685,33 @@ impl Library {
                     }
                     _ => None,
                 };
-                conn_ref.execute(
-                    "INSERT INTO files(stored_name, original_name, name_norm, size_bytes, \
-                     sha256, imported_at, subject_id, chapter, lesson, school_year, kind, \
-                     note, available) \
-                     VALUES ('', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)",
-                    params![
-                        item.original_name,
-                        match_key(&item.original_name),
-                        item.size_bytes,
-                        item.sha,
-                        item.imported_at,
-                        subject_id,
-                        item.chapter,
-                        item.lesson,
-                        item.school_year,
-                        item.kind,
-                        item.note,
-                    ],
-                )
-                .map_err(err_text)?;
-                let id = conn_ref.last_insert_rowid();
+                // Explicit id above both the catalog maximum and
+                // every numeric prefix on disk, so the generated
+                // fallback name cannot land on an orphan file
+                // whose prefix reuses a deleted id.
+                let id = next_free_file_id(conn_ref, &files_dir)?;
+                conn_ref
+                    .execute(
+                        "INSERT INTO files(id, stored_name, original_name, name_norm, size_bytes, \
+                         sha256, imported_at, subject_id, chapter, lesson, school_year, kind, \
+                         note, available) \
+                         VALUES (?1, '', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0)",
+                        params![
+                            id,
+                            item.original_name,
+                            match_key(&item.original_name),
+                            item.size_bytes,
+                            item.sha,
+                            item.imported_at,
+                            subject_id,
+                            item.chapter,
+                            item.lesson,
+                            item.school_year,
+                            item.kind,
+                            item.note,
+                        ],
+                    )
+                    .map_err(err_text)?;
                 let stored_name = if files_dir.join(&item.orig_stored).exists() {
                     format!(
                         "{id:06}{}",
@@ -1633,6 +1721,15 @@ impl Library {
                     item.orig_stored.clone()
                 };
                 let dest = files_dir.join(&stored_name);
+                if dest.exists() {
+                    // Never overwrite what is at the target; the
+                    // trash file has not moved yet, so removing
+                    // the placeholder row leaves the entry ready
+                    // to retry.
+                    let _ =
+                        conn_ref.execute("DELETE FROM files WHERE id = ?1", params![id]);
+                    return Err("نام ذخیره‌شده‌ی مقصد از قبل وجود دارد".to_string());
+                }
                 if let Err(e) = std::fs::rename(&item.trash_path, &dest) {
                     let _ =
                         conn_ref.execute("DELETE FROM files WHERE id = ?1", params![id]);
@@ -1726,7 +1823,7 @@ impl Library {
             // reported as failed rather than done-and-failed.
             let mut removed = false;
             let mut failure: Option<String> = None;
-            let mut note_removal = |result: std::io::Result<()>,
+            let note_removal = |result: std::io::Result<()>,
                                       removed: &mut bool,
                                       failure: &mut Option<String>| {
                 match result {
@@ -3326,6 +3423,128 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
         assert!(base.join("library/files/000001.txt").is_dir());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_never_overwrites_orphan_of_reused_id() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-orphanimport-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("incoming");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("first.txt"), "orphan content\n").unwrap();
+        std::fs::write(src_dir.join("second.txt"), "new content\n").unwrap();
+
+        let lib = Library::new(base.join("library"));
+        let mut conn = lib.connect().unwrap();
+        let first = lib
+            .import_paths(
+                &mut conn,
+                &[src_dir.join("first.txt").to_string_lossy().into_owned()],
+                Some("1405-1406".to_string()),
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(first.imported.len(), 1);
+        let first_id = first.imported[0].file_id;
+
+        // The row goes away but its file stays: an orphan at the
+        // generated name SQLite would hand out again.
+        conn.execute(
+            "DELETE FROM files WHERE id = ?1",
+            rusqlite::params![first_id],
+        )
+        .unwrap();
+        let orphan = base.join("library/files/000001.txt");
+        assert_eq!(std::fs::read_to_string(&orphan).unwrap(), "orphan content\n");
+
+        let second = lib
+            .import_paths(
+                &mut conn,
+                &[src_dir.join("second.txt").to_string_lossy().into_owned()],
+                Some("1405-1406".to_string()),
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(second.imported.len(), 1);
+        assert!(second.failed.is_empty());
+        let rows = lib.list_files(&conn).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].stored_name, "000002.txt");
+        assert_eq!(
+            std::fs::read_to_string(base.join("library/files").join(&rows[0].stored_name))
+                .unwrap(),
+            "new content\n"
+        );
+        assert_eq!(std::fs::read_to_string(&orphan).unwrap(), "orphan content\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn restore_never_overwrites_orphan_at_original_name() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-orphanrestore-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("incoming");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("keep.txt"), "trashed content\n").unwrap();
+        std::fs::write(src_dir.join("other.txt"), "other content\n").unwrap();
+
+        let lib = Library::new(base.join("library"));
+        let mut conn = lib.connect().unwrap();
+        let report = lib
+            .import_paths(
+                &mut conn,
+                &[
+                    src_dir.join("keep.txt").to_string_lossy().into_owned(),
+                    src_dir.join("other.txt").to_string_lossy().into_owned(),
+                ],
+                Some("1405-1406".to_string()),
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(report.imported.len(), 2);
+        let keep_id = report.imported[0].file_id;
+        let outcome = lib.delete_files(&mut conn, &[keep_id]).unwrap();
+        assert_eq!(outcome.done, 1);
+        let trash_name = lib.list_trash()[0].trash_name.clone();
+
+        // An orphan file now sits at the trashed file's original
+        // stored name, forcing the generated-name fallback.
+        std::fs::write(
+            base.join("library/files/000001.txt"),
+            "orphan content\n",
+        )
+        .unwrap();
+
+        let outcome = lib.restore_trash(&mut conn, &[trash_name]).unwrap();
+        assert_eq!(outcome.done, 1);
+        assert!(outcome.failed.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(base.join("library/files/000001.txt")).unwrap(),
+            "orphan content\n"
+        );
+        let rows = lib.list_files(&conn).unwrap();
+        let restored = rows
+            .iter()
+            .find(|f| f.original_name == "keep.txt")
+            .unwrap();
+        assert_ne!(restored.stored_name, "000001.txt");
+        assert_eq!(
+            std::fs::read_to_string(
+                base.join("library/files").join(&restored.stored_name)
+            )
+            .unwrap(),
+            "trashed content\n"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
