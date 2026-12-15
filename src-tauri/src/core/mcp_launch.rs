@@ -531,7 +531,7 @@ mod tests {
         assert_eq!(quote_part_windows("with space"), "\"with space\"");
         assert_eq!(quote_part_windows(""), "\"\"");
         // Embedded quotes gain a backslash escape.
-        assert_eq!(quote_part_windows(r#"say "hi""#), r##""say \"hi\""##);
+        assert_eq!(quote_part_windows(r#"say "hi""#), r###""say \"hi\""###);
         // A backslash right before a quote is doubled, then the
         // quote itself is escaped.
         assert_eq!(quote_part_windows(r#"a\"b"#), r##""a\\\"b""##);
