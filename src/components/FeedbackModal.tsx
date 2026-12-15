@@ -1,12 +1,19 @@
 // Feedback form (بازخورد): star rating, topic, message, optional contact.
 // The draft auto-saves to disk; submitting saves locally first, then
 // posts if an endpoint is configured — a network failure loses nothing.
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import Icon from './Icon';
 import SubjectSelect from './SubjectSelect';
 import * as api from '../lib/api';
 import type { Strings } from '../i18n';
+
+type DraftValues = {
+  rating: number;
+  category: string;
+  message: string;
+  contact: string;
+};
 
 export default function FeedbackModal({
   t,
@@ -24,31 +31,129 @@ export default function FeedbackModal({
   const [message, setMessage] = useState('');
   const [contact, setContact] = useState('');
   const [saving, setSaving] = useState(false);
-  const [ready, setReady] = useState(false);
+  const [error, setError] = useState('');
+
+  // Latest field values plus save bookkeeping. The refs let a close or
+  // unmount flush the current draft immediately instead of waiting for
+  // the debounce timer, which would lose the last edit.
+  const formRef = useRef<DraftValues>({
+    rating: 0,
+    category: t.feedbackCategories[0],
+    message: '',
+    contact: '',
+  });
+  const touchedRef = useRef<Record<keyof DraftValues, boolean>>({
+    rating: false,
+    category: false,
+    message: false,
+    contact: false,
+  });
+  const readyRef = useRef(false);
+  const dirtyRef = useRef(false);
+  const submittedRef = useRef(false);
+  const timerRef = useRef<number | null>(null);
+
+  const cancelTimer = useCallback((): void => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const flushDraft = useCallback((): void => {
+    cancelTimer();
+    if (!readyRef.current || !dirtyRef.current || submittedRef.current) return;
+    dirtyRef.current = false;
+    void api.saveFeedbackDraft({ ...formRef.current });
+  }, [cancelTimer]);
+
+  const scheduleSave = useCallback((): void => {
+    cancelTimer();
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      flushDraft();
+    }, 500);
+  }, [cancelTimer, flushDraft]);
+
+  const markDirty = (field: keyof DraftValues): void => {
+    touchedRef.current[field] = true;
+    dirtyRef.current = true;
+    scheduleSave();
+  };
+
+  const editRating = (value: number): void => {
+    setRating(value);
+    formRef.current.rating = value;
+    markDirty('rating');
+  };
+
+  const editCategory = (value: string): void => {
+    setCategory(value);
+    formRef.current.category = value;
+    markDirty('category');
+  };
+
+  const editMessage = (value: string): void => {
+    setMessage(value);
+    formRef.current.message = value;
+    markDirty('message');
+  };
+
+  const editContact = (value: string): void => {
+    setContact(value);
+    formRef.current.contact = value;
+    markDirty('contact');
+  };
 
   useEffect(() => {
     let cancelled = false;
     api.getFeedbackDraft().then((draft) => {
       if (cancelled) return;
       const str = (key: string): string => typeof draft[key] === 'string' ? draft[key] as string : '';
-      setRating(typeof draft.rating === 'number' ? draft.rating : 0);
-      setCategory(str('category') || t.feedbackCategories[0]);
-      setMessage(str('message'));
-      setContact(str('contact'));
-      setReady(true);
-    }).catch(() => setReady(true));
+      const loadedRating = typeof draft.rating === 'number' ? draft.rating : 0;
+      const loadedCategory = str('category') || t.feedbackCategories[0];
+      const loadedMessage = str('message');
+      const loadedContact = str('contact');
+      // A field edited before the load finished keeps the edited value;
+      // only untouched fields take the saved draft, so typing early in
+      // the form is never overwritten.
+      if (!touchedRef.current.rating) {
+        setRating(loadedRating);
+        formRef.current.rating = loadedRating;
+      }
+      if (!touchedRef.current.category) {
+        setCategory(loadedCategory);
+        formRef.current.category = loadedCategory;
+      }
+      if (!touchedRef.current.message) {
+        setMessage(loadedMessage);
+        formRef.current.message = loadedMessage;
+      }
+      if (!touchedRef.current.contact) {
+        setContact(loadedContact);
+        formRef.current.contact = loadedContact;
+      }
+      readyRef.current = true;
+      if (dirtyRef.current) scheduleSave();
+    }).catch(() => {
+      if (cancelled) return;
+      readyRef.current = true;
+      if (dirtyRef.current) scheduleSave();
+    });
     return () => { cancelled = true; };
-  }, [t.feedbackCategories]);
+  }, [scheduleSave, t.feedbackCategories]);
 
-  useEffect(() => {
-    if (!ready) return;
-    const timer = window.setTimeout(() => {
-      void api.saveFeedbackDraft({ rating, category, message, contact });
-    }, 500);
-    return () => window.clearTimeout(timer);
-  }, [rating, category, message, contact, ready]);
+  // Flush a pending edit on unmount; the debounce timer alone would
+  // lose edits made in the last 500 ms before closing.
+  useEffect(() => () => flushDraft(), [flushDraft]);
+
+  const closeModal = (): void => {
+    flushDraft();
+    onClose();
+  };
 
   const submit = async (): Promise<void> => {
+    setError('');
     setSaving(true);
     try {
       const result = await api.submitFeedback({
@@ -60,11 +165,18 @@ export default function FeedbackModal({
         contact,
         sentAt: new Date().toISOString().slice(0, 19),
       });
+      // Cancel any pending draft save first so it cannot recreate the
+      // draft that is about to be cleared.
+      cancelTimer();
       await api.clearFeedbackDraft();
+      submittedRef.current = true;
+      dirtyRef.current = false;
       onDone(result.message);
       onClose();
-    } catch {
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
       setSaving(false);
+      if (dirtyRef.current) scheduleSave();
     }
   };
 
@@ -74,7 +186,7 @@ export default function FeedbackModal({
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
       exit={{ opacity: 0 }}
-      onClick={onClose}
+      onClick={closeModal}
       role="dialog"
       aria-modal="true"
       aria-label={t.feedbackTitle}
@@ -92,6 +204,15 @@ export default function FeedbackModal({
           <h2 className="modal-title">{t.feedbackTitle}</h2>
         </div>
         <div className="modal-body">
+          {error && (
+            <div className="flag-box flag-box-conflict" style={{ marginTop: 0, marginBottom: '1rem' }} role="alert">
+              <div className="flag-box-title">
+                <Icon name="triangle-alert" size={15} />
+                {t.saveFailedTitle}
+              </div>
+              <p>{error}</p>
+            </div>
+          )}
           <div className="bulk-fields">
             <div className="bulk-field">
               <span className="field-label">{t.feedbackRating}</span>
@@ -101,7 +222,7 @@ export default function FeedbackModal({
                     key={n}
                     type="button"
                     className={`star-btn ${n <= rating ? 'on' : ''}`}
-                    onClick={() => setRating(n)}
+                    onClick={() => editRating(n)}
                     aria-label={`${n}`}
                   >
                     <Icon name="star" size={24} />
@@ -115,22 +236,22 @@ export default function FeedbackModal({
                 block
                 options={t.feedbackCategories.map((c) => ({ value: c, label: c }))}
                 value={category}
-                onChange={setCategory}
+                onChange={editCategory}
                 ariaLabel={t.feedbackCategory}
               />
             </div>
             <label className="field">
               <span className="field-label">{t.feedbackMessage}</span>
-              <textarea value={message} onChange={(e) => setMessage(e.target.value)} rows={4} />
+              <textarea value={message} onChange={(e) => editMessage(e.target.value)} rows={4} />
             </label>
             <label className="field">
               <span className="field-label">{t.feedbackContact}</span>
-              <input value={contact} onChange={(e) => setContact(e.target.value)} dir="auto" />
+              <input value={contact} onChange={(e) => editContact(e.target.value)} dir="auto" />
             </label>
           </div>
         </div>
         <div className="modal-foot">
-          <button type="button" className="btn btn-ghost" onClick={onClose}>{t.later}</button>
+          <button type="button" className="btn btn-ghost" onClick={closeModal}>{t.later}</button>
           <motion.button
             type="button"
             className="btn btn-primary"
