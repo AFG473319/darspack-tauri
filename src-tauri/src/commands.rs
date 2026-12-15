@@ -3,9 +3,10 @@
 //! Each command resolves the configured library (settings override or
 //! the platform default folder) and opens it fresh — stateless per
 //! call, see `docs/architecture.md`. Argument names arrive camelCase
-//! from JavaScript and map to these snake_case parameters. Heavy
-//! commands (import, packages) are `async` so file IO never blocks
-//! the UI thread.
+//! from JavaScript and map to these snake_case parameters. Commands
+//! that touch SQLite or disk are `async` and run that work through
+//! `run_blocking`, off the UI/main thread and the async runtime
+//! threads; cheap metadata reads stay synchronous.
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -221,17 +222,23 @@ pub fn mcp_setup_info(app: tauri::AppHandle) -> Result<McpSetupInfo, String> {
 
 /// Open (creating if needed) the configured library and return its summary.
 #[tauri::command]
-pub fn open_library(app: tauri::AppHandle) -> Result<LibrarySummary, String> {
+pub async fn open_library(app: tauri::AppHandle) -> Result<LibrarySummary, String> {
     let lib = lib_for(&app)?;
-    let conn = lib.connect()?;
-    lib.summary(&conn)
+    run_blocking(move || {
+        let conn = lib.connect()?;
+        lib.summary(&conn)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn list_files(app: tauri::AppHandle) -> Result<Vec<FileRow>, String> {
+pub async fn list_files(app: tauri::AppHandle) -> Result<Vec<FileRow>, String> {
     let lib = lib_for(&app)?;
-    let conn = lib.connect()?;
-    lib.list_files(&conn)
+    run_blocking(move || {
+        let conn = lib.connect()?;
+        lib.list_files(&conn)
+    })
+    .await
 }
 
 /// Executable and script extensions that need an explicit
@@ -309,34 +316,37 @@ fn temp_open_path(stored_name: &str) -> Result<PathBuf, String> {
 /// into the library copy would silently change the master file
 /// while the catalog hash and size still describe the old bytes.
 #[tauri::command]
-pub fn open_file(
+pub async fn open_file(
     app: tauri::AppHandle,
     file_id: i64,
     confirm_open: Option<bool>,
 ) -> Result<(), String> {
     let lib = lib_for(&app)?;
-    let conn = lib.connect()?;
-    let row = lib
-        .list_files(&conn)?
-        .into_iter()
-        .find(|f| f.id == file_id)
-        .ok_or_else(|| "این فایل در کتابخانه پیدا نشد.".to_string())?;
-    if !crate::core::library::is_plain_stored_name(&row.stored_name) {
-        return Err(format!("نام نامعتبر در کتابخانه: {}", row.stored_name));
-    }
-    let path = lib.root().join("files").join(&row.stored_name);
-    if !path.is_file() {
-        return Err("فایل روی دیسک پیدا نشد؛ شاید جابه‌جا شده است.".to_string());
-    }
-    if let Some(ext) = blocked_open_extension(&row.stored_name, &row.original_name) {
-        if !confirm_open.unwrap_or(false) {
-            return Err(confirm_open_required_error(&ext));
+    run_blocking(move || {
+        let conn = lib.connect()?;
+        // One targeted row lookup instead of listing the whole
+        // library to find this file.
+        let row = lib
+            .file_by_id(&conn, file_id)?
+            .ok_or_else(|| "این فایل در کتابخانه پیدا نشد.".to_string())?;
+        if !crate::core::library::is_plain_stored_name(&row.stored_name) {
+            return Err(format!("نام نامعتبر در کتابخانه: {}", row.stored_name));
         }
-    }
-    let temp_path = temp_open_path(&row.stored_name)?;
-    std::fs::copy(&path, &temp_path)
-        .map_err(|e| format!("کپی فایل برای باز کردن ممکن نشد: {e}"))?;
-    open_with_default_viewer(&temp_path)
+        let path = lib.root().join("files").join(&row.stored_name);
+        if !path.is_file() {
+            return Err("فایل روی دیسک پیدا نشد؛ شاید جابه‌جا شده است.".to_string());
+        }
+        if let Some(ext) = blocked_open_extension(&row.stored_name, &row.original_name) {
+            if !confirm_open.unwrap_or(false) {
+                return Err(confirm_open_required_error(&ext));
+            }
+        }
+        let temp_path = temp_open_path(&row.stored_name)?;
+        std::fs::copy(&path, &temp_path)
+            .map_err(|e| format!("کپی فایل برای باز کردن ممکن نشد: {e}"))?;
+        open_with_default_viewer(&temp_path)
+    })
+    .await
 }
 
 fn open_with_default_viewer(path: &std::path::Path) -> Result<(), String> {
@@ -363,7 +373,7 @@ fn open_with_default_viewer(path: &std::path::Path) -> Result<(), String> {
 
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
-pub fn update_file_meta(
+pub async fn update_file_meta(
     app: tauri::AppHandle,
     file_id: i64,
     subject_name: String,
@@ -375,36 +385,45 @@ pub fn update_file_meta(
     tags: Vec<String>,
 ) -> Result<FileRow, String> {
     let lib = lib_for(&app)?;
-    let mut conn = lib.connect()?;
-    lib.update_meta(
-        &mut conn,
-        &UpdateMeta {
-            file_id,
-            subject_name,
-            chapter,
-            lesson,
-            kind,
-            school_year,
-            note,
-            tags,
-        },
-    )
+    run_blocking(move || {
+        let mut conn = lib.connect()?;
+        lib.update_meta(
+            &mut conn,
+            &UpdateMeta {
+                file_id,
+                subject_name,
+                chapter,
+                lesson,
+                kind,
+                school_year,
+                note,
+                tags,
+            },
+        )
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn seed_sample_library(app: tauri::AppHandle) -> Result<LibrarySummary, String> {
+pub async fn seed_sample_library(app: tauri::AppHandle) -> Result<LibrarySummary, String> {
     let lib = lib_for(&app)?;
-    let mut conn = lib.connect()?;
-    lib.seed_sample(&mut conn)?;
-    lib.summary(&conn)
+    run_blocking(move || {
+        let mut conn = lib.connect()?;
+        lib.seed_sample(&mut conn)?;
+        lib.summary(&conn)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn list_trash(app: tauri::AppHandle) -> Vec<TrashEntry> {
-    match lib_for(&app) {
-        Ok(lib) => lib.list_trash(),
-        Err(_) => Vec::new(),
-    }
+pub async fn list_trash(app: tauri::AppHandle) -> Vec<TrashEntry> {
+    let lib = match lib_for(&app) {
+        Ok(lib) => lib,
+        Err(_) => return Vec::new(),
+    };
+    run_blocking(move || Ok(lib.list_trash()))
+        .await
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -414,9 +433,12 @@ pub async fn import_files(
     school_year: Option<String>,
 ) -> Result<ImportReport, String> {
     let lib = lib_for(&app)?;
-    let mut conn = lib.connect()?;
     let detect = AppSettings::load(&config_dir(&app)?).detect_from_content;
-    lib.import_paths(&mut conn, &paths, school_year, detect, false)
+    run_blocking(move || {
+        let mut conn = lib.connect()?;
+        lib.import_paths(&mut conn, &paths, school_year, detect, false)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -486,33 +508,36 @@ pub async fn export_package(
     file_ids: Vec<i64>,
 ) -> Result<ExportInfo, String> {
     let lib = lib_for(&app)?;
-    let conn = lib.connect()?;
-    let ids = if file_ids.is_empty() {
-        let mut stmt = conn
-            .prepare("SELECT id FROM files ORDER BY id")
-            .map_err(|e| e.to_string())?;
-        let collected = stmt
-            .query_map([], |r| r.get::<_, i64>(0))
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        collected
-    } else {
-        file_ids
-    };
-    package::export_package(
-        &conn,
-        &lib.root().join("files"),
-        &ids,
-        std::path::Path::new(&dest),
-        false,
-        true,
-    )
+    run_blocking(move || {
+        let conn = lib.connect()?;
+        let ids = if file_ids.is_empty() {
+            let mut stmt = conn
+                .prepare("SELECT id FROM files ORDER BY id")
+                .map_err(|e| e.to_string())?;
+            let collected = stmt
+                .query_map([], |r| r.get::<_, i64>(0))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            collected
+        } else {
+            file_ids
+        };
+        package::export_package(
+            &conn,
+            &lib.root().join("files"),
+            &ids,
+            std::path::Path::new(&dest),
+            false,
+            true,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn verify_package(zip_path: String) -> Result<VerifyReport, String> {
-    Ok(package::verify_package(std::path::Path::new(&zip_path)))
+    run_blocking(move || Ok(package::verify_package(std::path::Path::new(&zip_path)))).await
 }
 
 #[tauri::command]
@@ -521,20 +546,33 @@ pub async fn import_package(
     zip_path: String,
 ) -> Result<ImportReport, String> {
     let lib = lib_for(&app)?;
-    let mut conn = lib.connect()?;
     let detect = AppSettings::load(&config_dir(&app)?).detect_from_content;
-    package::import_package(
-        &mut conn,
-        &lib.root().join("files"),
-        std::path::Path::new(&zip_path),
-        detect,
-    )
+    run_blocking(move || {
+        let mut conn = lib.connect()?;
+        package::import_package(
+            &mut conn,
+            &lib.root().join("files"),
+            std::path::Path::new(&zip_path),
+            detect,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn export_backup(app: tauri::AppHandle, dest: String) -> Result<ExportInfo, String> {
     let lib = lib_for(&app)?;
-    package::backup_library(&lib, std::path::Path::new(&dest))
+    run_blocking(move || {
+        // The backup snapshot carries the catalog availability
+        // flags, so refresh them explicitly before it is taken;
+        // the export hashes every file in any case.
+        {
+            let conn = lib.connect()?;
+            lib.reconcile_available(&conn)?;
+        }
+        package::backup_library(&lib, std::path::Path::new(&dest))
+    })
+    .await
 }
 
 /// Restore a backup into an empty destination folder, then point the
@@ -548,22 +586,29 @@ pub async fn restore_backup(
     zip_path: String,
     dest: String,
 ) -> Result<LibrarySummary, String> {
-    let _guard = library_switch_guard()?;
+    // The LAN check reads shared state, so it runs here, before the
+    // blocking closure; no state value crosses into it. The switch
+    // guard is taken inside the closure, with the rest of the
+    // switch, mirroring the other location changes.
     ensure_lan_stopped(&state)?;
     let dest_root = crate::core::library::absolute_lexical(Path::new(dest.trim()));
-    package::restore_backup(Path::new(&zip_path), &dest_root)?;
-    let restored = Library::new(dest_root.clone());
-    validate_catalog_for_switch(&dest_root)?;
-    let summary = {
-        let conn = restored.connect()?;
-        restored.summary(&conn)?
-    };
     let dir = config_dir(&app)?;
-    let restored_path = dest_root.to_string_lossy().into_owned();
-    AppSettings::update(&dir, |settings| {
-        settings.library_path = Some(restored_path.clone());
-    })?;
-    Ok(summary)
+    run_blocking(move || {
+        let _guard = library_switch_guard()?;
+        package::restore_backup(Path::new(&zip_path), &dest_root)?;
+        let restored = Library::new(dest_root.clone());
+        validate_catalog_for_switch(&dest_root)?;
+        let summary = {
+            let conn = restored.connect()?;
+            restored.summary(&conn)?
+        };
+        let restored_path = dest_root.to_string_lossy().into_owned();
+        AppSettings::update(&dir, |settings| {
+            settings.library_path = Some(restored_path.clone());
+        })?;
+        Ok(summary)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -573,17 +618,27 @@ pub fn get_library_path(app: tauri::AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub fn get_stats(app: tauri::AppHandle) -> Result<crate::core::stats::Stats, String> {
+pub async fn get_stats(app: tauri::AppHandle) -> Result<crate::core::stats::Stats, String> {
     let lib = lib_for(&app)?;
-    let conn = lib.connect()?;
-    crate::core::stats::library_stats(&conn)
+    run_blocking(move || {
+        let conn = lib.connect()?;
+        crate::core::stats::library_stats(&conn)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn get_history(app: tauri::AppHandle, limit: Option<i64>) -> Result<Vec<crate::core::stats::ActivityEntry>, String> {
+pub async fn get_history(
+    app: tauri::AppHandle,
+    limit: Option<i64>,
+) -> Result<Vec<crate::core::stats::ActivityEntry>, String> {
     let lib = lib_for(&app)?;
-    let conn = lib.connect()?;
-    crate::core::stats::activity_history(&conn, limit.unwrap_or(200).clamp(1, 2000))
+    let limit = limit.unwrap_or(200).clamp(1, 2000);
+    run_blocking(move || {
+        let conn = lib.connect()?;
+        crate::core::stats::activity_history(&conn, limit)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -594,10 +649,17 @@ pub async fn submit_feedback(
     let lib = lib_for(&app)?;
     // Log first on a short-lived connection (rusqlite's Connection is
     // not Send, so no reference to it may live across the POST await).
-    {
-        let conn = lib.connect()?;
-        let _ = crate::core::db::log(&conn, "feedback", &payload.category);
-    }
+    // The write itself runs on a blocking thread; only owned values
+    // (the library root and the category) cross into the closure.
+    let root = lib.root().to_path_buf();
+    let category = payload.category.clone();
+    run_blocking(move || {
+        let log_lib = Library::new(root);
+        let conn = log_lib.connect()?;
+        let _ = crate::core::db::log(&conn, "feedback", &category);
+        Ok(())
+    })
+    .await?;
     let settings = AppSettings::load(&config_dir(&app)?);
     crate::core::feedback::submit_feedback(
         &lib,
