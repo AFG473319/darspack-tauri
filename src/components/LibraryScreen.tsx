@@ -1,6 +1,6 @@
 // The library: stat cards, search + filters, the ruled file list,
 // selection dock, context menu, and the detail inspector.
-import { useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import Icon from './Icon';
 import FileRow from './FileRow';
@@ -10,8 +10,10 @@ import ContextMenu from './ContextMenu';
 import { AnimatedNumber, StatCard } from './ui';
 import { useTheme } from '../lib/theme-context';
 import { KINDS } from '../theme';
-import { matchKey, persianDigits } from '../lib/normalize';
+import { persianDigits } from '../lib/normalize';
 import { formatCount, formatSize } from '../lib/format';
+import { fileMatchesSearch } from '../lib/search';
+import { duplicateSelectionIds } from '../lib/selection';
 import type { Strings } from '../i18n';
 import type {
   LibraryFile,
@@ -51,6 +53,7 @@ export default function LibraryScreen({
   sortKey,
   setSortKey,
   onDropFiles,
+  nativeDragOver = false,
 }: {
   t: Strings;
   fa: boolean;
@@ -78,6 +81,7 @@ export default function LibraryScreen({
   sortKey: SortKey;
   setSortKey: (s: SortKey) => void;
   onDropFiles: (files: File[]) => Promise<void>;
+  nativeDragOver?: boolean;
 }) {
   const { kindColors } = useTheme();
   const [kindFilter, setKindFilter] = useState<string>('all');
@@ -86,6 +90,19 @@ export default function LibraryScreen({
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [dragOver, setDragOver] = useState(false);
+  const [confirmDockDelete, setConfirmDockDelete] = useState(false);
+  const dockTimer = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    return () => {
+      if (dockTimer.current) window.clearTimeout(dockTimer.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    setConfirmDockDelete(false);
+    if (dockTimer.current) window.clearTimeout(dockTimer.current);
+  }, [checked]);
 
   useEffect(() => {
     setVisibleCount(PAGE_SIZE);
@@ -100,23 +117,8 @@ export default function LibraryScreen({
     } else if (subjectFilter !== 'all') {
       rows = rows.filter((f) => f.subjectId === Number(subjectFilter));
     }
-    const tokens = matchKey(query).split(' ').filter(Boolean);
-    if (tokens.length) {
-      rows = rows.filter((f) => {
-        const haystack = matchKey(
-          [
-            f.originalName,
-            f.subjectName ?? '',
-            f.kind ?? '',
-            f.note ?? '',
-            (f.tags ?? []).join(' '),
-            f.chapter != null ? `${t.chapter} ${f.chapter}` : '',
-            f.lesson != null ? `${t.lesson} ${f.lesson}` : '',
-            f.schoolYear ?? '',
-          ].join(' '),
-        );
-        return tokens.every((tok) => haystack.includes(tok));
-      });
+    if (query.trim()) {
+      rows = rows.filter((f) => fileMatchesSearch(f, query));
     }
     const sorted = [...rows];
     switch (sortKey) {
@@ -135,7 +137,7 @@ export default function LibraryScreen({
         break; // recent: already newest-first from the core
     }
     return sorted;
-  }, [files, view, kindFilter, subjectFilter, query, t, sortKey, fa]);
+  }, [files, view, kindFilter, subjectFilter, query, sortKey, fa]);
 
   const visible = filtered.slice(0, visibleCount);
 
@@ -157,13 +159,17 @@ export default function LibraryScreen({
   };
 
   const selectDuplicates = (): void => {
-    const ids = files
-      .filter((f) => f.issue.duplicateIds.length > 0)
-      .map((f) => f.id);
-    setChecked(new Set(ids));
+    setChecked(new Set(duplicateSelectionIds(files)));
   };
 
   const handleDockDelete = async (): Promise<void> => {
+    if (!confirmDockDelete) {
+      setConfirmDockDelete(true);
+      dockTimer.current = window.setTimeout(() => setConfirmDockDelete(false), 3000);
+      return;
+    }
+    if (dockTimer.current) window.clearTimeout(dockTimer.current);
+    setConfirmDockDelete(false);
     const ids = [...checked];
     setChecked(new Set());
     await onDeleteFiles(ids);
@@ -204,7 +210,7 @@ export default function LibraryScreen({
 
   return (
     <div
-      className={`library-wrap ${dragOver ? 'is-dragover' : ''}`}
+      className={`library-wrap ${dragOver || nativeDragOver ? 'is-dragover' : ''}`}
       onDragOver={(e) => {
         e.preventDefault();
         setDragOver(true);
@@ -219,7 +225,7 @@ export default function LibraryScreen({
         if (dropped.length) void onDropFiles(dropped);
       }}
     >
-      {dragOver && (
+      {(dragOver || nativeDragOver) && (
         <motion.div
           className="drop-overlay"
           initial={{ opacity: 0 }}
@@ -432,11 +438,11 @@ export default function LibraryScreen({
             </button>
             <button
               type="button"
-              className="dock-btn danger"
+              className={`dock-btn danger${confirmDockDelete ? ' armed' : ''}`}
               onClick={() => void handleDockDelete()}
             >
               <Icon name="trash-2" size={15} />
-              {t.deleteToTrash}
+              {confirmDockDelete ? `${t.confirmAction} ${t.deleteToTrash}` : t.deleteToTrash}
             </button>
             <button
               type="button"
@@ -516,7 +522,7 @@ export default function LibraryScreen({
               type="button"
               className="ctx-item"
               onClick={() => {
-                setChecked(new Set([menuFile.id, ...menuFile.issue.duplicateIds]));
+                setChecked(new Set(menuFile.issue.duplicateIds));
                 setMenu(null);
               }}
             >

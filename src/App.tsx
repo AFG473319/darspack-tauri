@@ -27,6 +27,7 @@ import { KIND_COLORS, tokensFor, type FamilyId, type PaletteMode } from './theme
 import { stringsFor, type Lang, type Strings } from './i18n';
 import * as api from './lib/api';
 import { currentSchoolYear, formatCount, formatRemaining } from './lib/format';
+import { runSequentially, type SaveFailure } from './lib/sequential-save';
 import type {
   ImportReport,
   ActivityEntry,
@@ -106,6 +107,8 @@ export default function App() {
   const [seeding, setSeeding] = useState(false);
   const [detailId, setDetailId] = useState<number | null>(null);
   const [trashEntries, setTrashEntries] = useState<TrashEntry[] | null>(null);
+  const [trashError, setTrashError] = useState('');
+  const [nativeDragging, setNativeDragging] = useState(false);
   const [trashTick, setTrashTick] = useState(0);
   const [importState, setImportState] = useState<{
     items: ImportReviewItem[];
@@ -277,13 +280,17 @@ export default function App() {
     if (view !== 'trash') return undefined;
     let cancelled = false;
     setTrashEntries(null);
+    setTrashError('');
     api
       .listTrash()
       .then((entries) => {
-        if (!cancelled) setTrashEntries(entries);
+        if (!cancelled) {
+          setTrashEntries(entries);
+          setTrashError('');
+        }
       })
-      .catch(() => {
-        if (!cancelled) setTrashEntries([]);
+      .catch((e: unknown) => {
+        if (!cancelled) setTrashError(errMsg(e));
       });
     return () => {
       cancelled = true;
@@ -354,20 +361,66 @@ export default function App() {
     return updated;
   };
 
-  const openReviewForReport = async (report: ImportReport): Promise<boolean> => {
-    const list = await refreshData();
-    if (report.imported.length === 0 && report.skipped.length === 0 && report.failed.length === 0) {
-      return false;
-    }
-    const byId = new Map(list.map((f) => [f.id, f] as const));
-    const items = report.imported.flatMap((suggestion) => {
-      const file = byId.get(suggestion.fileId);
-      return file ? [{ file, suggestion }] : [];
-    });
-    setView('library');
-    setImportState({ items, skipped: report.skipped, failed: report.failed });
-    return true;
-  };
+  const openReviewForReport = useCallback(
+    async (report: ImportReport): Promise<boolean> => {
+      const list = await refreshData();
+      if (report.imported.length === 0 && report.skipped.length === 0 && report.failed.length === 0) {
+        return false;
+      }
+      const byId = new Map(list.map((f) => [f.id, f] as const));
+      const items = report.imported.flatMap((suggestion) => {
+        const file = byId.get(suggestion.fileId);
+        return file ? [{ file, suggestion }] : [];
+      });
+      setView('library');
+      setImportState({ items, skipped: report.skipped, failed: report.failed });
+      return true;
+    },
+    [refreshData],
+  );
+
+  const handleDropPaths = useCallback(
+    async (paths: string[]): Promise<void> => {
+      if (paths.length === 0) return;
+      try {
+        const report = await api.importPaths(paths);
+        const opened = await openReviewForReport(report);
+        if (!opened) pushToast(t.noResults, 'error');
+      } catch (e) {
+        pushToast(errMsg(e), 'error');
+      }
+    },
+    [openReviewForReport, pushToast, t],
+  );
+
+  // File drops arrive as paths from the webview event, not as File
+  // objects with a path property.
+  useEffect(() => {
+    if (!api.IS_TAURI) return undefined;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    api
+      .onNativeDragDrop({
+        onActiveChange: (active) => {
+          if (!cancelled) setNativeDragging(active);
+        },
+        onDrop: (paths) => {
+          void handleDropPaths(paths);
+        },
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch((e: unknown) => {
+        if (!cancelled) pushToast(errMsg(e), 'error');
+      });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+      setNativeDragging(false);
+    };
+  }, [handleDropPaths, pushToast]);
 
   const handleImport = async (mode: 'files' | 'folder'): Promise<void> => {
     try {
@@ -382,25 +435,59 @@ export default function App() {
 
   const handleSaveAllImport = async (
     payloads: UpdateFileMetaPayload[],
-  ): Promise<void> => {
+  ): Promise<SaveFailure[]> => {
     if (payloads.length === 0) {
       setImportState(null);
       await refreshData();
-      return;
+      return [];
     }
-    for (const payload of payloads) {
-      await api.updateFileMeta(payload);
-    }
+    const failures = await runSequentially(
+      payloads.map((payload) => {
+        const file = files.find((f) => f.id === payload.fileId);
+        return {
+          id: payload.fileId,
+          name: file?.originalName ?? `#${payload.fileId}`,
+          run: () => api.updateFileMeta(payload),
+        };
+      }),
+    );
     await refreshData();
-    setImportState(null);
-    pushToast(t.saved);
+    if (failures.length === 0) {
+      setImportState(null);
+      pushToast(t.saved);
+    } else {
+      const failedIds = new Set(failures.map((failure) => failure.id));
+      setImportState((prev) =>
+        prev ? { ...prev, items: prev.items.filter((item) => failedIds.has(item.file.id)) } : prev,
+      );
+    }
+    return failures;
   };
 
   const handleOpenFile = async (file: LibraryFile): Promise<void> => {
     try {
       await api.openFile(file.id);
     } catch (e) {
-      pushToast(errMsg(e), 'error');
+      let extension: string | null = null;
+      try {
+        const parsed = JSON.parse(errMsg(e)) as { code?: string; extension?: string };
+        if (parsed.code === 'confirm_open_required' && parsed.extension) {
+          extension = parsed.extension;
+        }
+      } catch {
+        extension = null;
+      }
+      if (!extension) {
+        pushToast(errMsg(e), 'error');
+        return;
+      }
+      if (window.confirm(`${t.openExecutableConfirm} (${extension})`)) {
+        try {
+          await api.openFile(file.id, true);
+        } catch (retryError) {
+          pushToast(errMsg(retryError), 'error');
+        }
+      }
     }
   };
 
@@ -415,27 +502,44 @@ export default function App() {
     }
   };
 
-  const handleBulkApply = async (fields: BulkFields): Promise<void> => {
-    if (!bulkIds) return;
-    for (const id of bulkIds) {
-      const cur = files.find((f) => f.id === id);
-      if (!cur) continue;
-      await api.updateFileMeta({
-        fileId: id,
-        subjectName:
-          fields.subjectName !== undefined ? fields.subjectName : (cur.subjectName ?? ''),
-        chapter: fields.chapter !== undefined ? fields.chapter : cur.chapter,
-        lesson: fields.lesson !== undefined ? fields.lesson : cur.lesson,
-        kind: fields.kind !== undefined ? fields.kind : cur.kind,
-        schoolYear:
-          fields.schoolYear !== undefined ? fields.schoolYear : cur.schoolYear,
-        note: cur.note,
-        tags: fields.tags !== undefined ? fields.tags : cur.tags,
-      });
-    }
+  const handleBulkApply = async (fields: BulkFields): Promise<SaveFailure[]> => {
+    if (!bulkIds) return [];
+    const failures = await runSequentially(
+      bulkIds.map((id) => {
+        const known = files.find((f) => f.id === id);
+        return {
+          id,
+          name: known?.originalName ?? `#${id}`,
+          run: async () => {
+            // Re-read before each write so untouched fields (note and
+            // tags in particular) merge with current values, not with
+            // the snapshot from when the dialog opened.
+            const fresh = await api.listFiles();
+            setFiles(fresh);
+            const cur = fresh.find((f) => f.id === id);
+            if (!cur) throw new Error(`#${id}`);
+            await api.updateFileMeta({
+              fileId: id,
+              subjectName:
+                fields.subjectName !== undefined ? fields.subjectName : (cur.subjectName ?? ''),
+              chapter: fields.chapter !== undefined ? fields.chapter : cur.chapter,
+              lesson: fields.lesson !== undefined ? fields.lesson : cur.lesson,
+              kind: fields.kind !== undefined ? fields.kind : cur.kind,
+              schoolYear:
+                fields.schoolYear !== undefined ? fields.schoolYear : cur.schoolYear,
+              note: cur.note,
+              tags: [...(fields.tags !== undefined ? fields.tags : cur.tags)],
+            });
+          },
+        };
+      }),
+    );
     await refreshData();
-    setBulkIds(null);
-    pushToast(t.saved);
+    if (failures.length === 0) {
+      setBulkIds(null);
+      pushToast(t.saved);
+    }
+    return failures;
   };
 
   const handleRestoreTrash = async (names: string[]): Promise<void> => {
@@ -543,19 +647,17 @@ export default function App() {
     void loadExtras();
   }, [loadExtras, view]);
 
-  const handleDropFiles = async (files: File[]): Promise<void> => {
+  // Browser-preview drop path. In the installed app the webview
+  // listener above receives dropped paths directly, so an HTML drop
+  // here would handle the same files a second time.
+  const handleDropFiles = async (dropped: File[]): Promise<void> => {
+    if (api.IS_TAURI) return;
     try {
-      let report: import('./lib/types').ImportReport | null = null;
-      if (api.IS_TAURI) {
-        const paths = files
-          .map((f) => (f as File & { path?: string }).path)
-          .filter((p): p is string => !!p);
-        if (paths.length) report = await api.importPaths(paths);
-      }
-      if (!report) {
-        // Browser preview: import the dropped bytes in memory.
-        report = { imported: [], skipped: [], failed: files.map((f) => f.name) };
-      }
+      const report: ImportReport = {
+        imported: [],
+        skipped: [],
+        failed: dropped.map((f) => f.name),
+      };
       const opened = await openReviewForReport(report);
       if (!opened) pushToast(t.noResults, 'error');
     } catch (e) {
@@ -697,7 +799,7 @@ export default function App() {
                   exit={{ opacity: 0, y: -10 }}
                   transition={{ duration: 0.18, ease: 'easeOut' }}
                 >
-                  {error && !summary ? (
+                  {error ? (
                     <div className="screen-pad">
                       <div className="error-card">
                         <span className="error-icon">
@@ -731,6 +833,8 @@ export default function App() {
                       t={t}
                       fa={fa}
                       entries={trashEntries}
+                      loadError={trashError}
+                      onRetry={() => setTrashTick((n) => n + 1)}
                       onRestore={handleRestoreTrash}
                       onPurge={handlePurgeTrash}
                       onEmpty={handleEmptyTrash}
@@ -814,6 +918,7 @@ export default function App() {
                       sortKey={sortKey}
                       setSortKey={setSortKey}
                       onDropFiles={handleDropFiles}
+                      nativeDragOver={nativeDragging}
                     />
                   )}
                 </motion.div>

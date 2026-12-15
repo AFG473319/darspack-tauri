@@ -68,6 +68,14 @@ export function formatSchoolYear(year: string | null | undefined, fa = true): st
   return fa ? persianDigits(text) : text;
 }
 
+/** Label for a Jalali year/month pair: months 1-6 close the pair that
+ * started the previous Mehr; month 7 onward opens a new pair. */
+export function schoolYearLabel(jalaliYear: number, jalaliMonth: number): string {
+  return jalaliMonth >= 7
+    ? `${jalaliYear}-${jalaliYear + 1}`
+    : `${jalaliYear - 1}-${jalaliYear}`;
+}
+
 /**
  * The school-year label («1405-1406», Latin digits, Mehr→Shahrivar span)
  * a date belongs to, via the webview's Persian calendar parts. Returns
@@ -84,7 +92,7 @@ export function currentSchoolYear(at: Date = new Date()): string {
     if (!Number.isFinite(year) || !Number.isFinite(month) || !year || !month) {
       return '';
     }
-    return month >= 7 ? `${year}-${year + 1}` : `${year - 1}-${year}`;
+    return schoolYearLabel(year, month);
   } catch {
     return '';
   }

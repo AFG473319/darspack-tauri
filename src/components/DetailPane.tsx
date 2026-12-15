@@ -38,6 +38,10 @@ function parseTags(text: string): string[] {
     .filter(Boolean);
 }
 
+function errMsg(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
 export default function DetailPane({
   file,
   t,
@@ -72,6 +76,7 @@ export default function DetailPane({
   const [note, setNote] = useState(file.note ?? '');
   const [tagsText, setTagsText] = useState((file.tags ?? []).join(fa ? '، ' : ', '));
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const [saveError, setSaveError] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
   const confirmTimer = useRef<number | undefined>(undefined);
 
@@ -87,6 +92,7 @@ export default function DetailPane({
 
   const handleSave = async (): Promise<void> => {
     setSaveState('saving');
+    setSaveError('');
     try {
       await onSave({
         fileId: file.id,
@@ -100,8 +106,9 @@ export default function DetailPane({
       });
       setSaveState('saved');
       setTimeout(() => setSaveState('idle'), 1600);
-    } catch {
+    } catch (e) {
       setSaveState('idle');
+      setSaveError(errMsg(e));
     }
   };
 
@@ -293,6 +300,16 @@ export default function DetailPane({
               rows={2}
             />
           </label>
+
+          {saveError && (
+            <div className="flag-box flag-box-conflict" role="alert">
+              <div className="flag-box-title">
+                <Icon name="triangle-alert" size={15} />
+                {t.saveFailedTitle}
+              </div>
+              <p>{saveError}</p>
+            </div>
+          )}
 
           <motion.button
             type="submit"

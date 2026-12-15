@@ -13,6 +13,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
+import { currentSchoolYear } from './format';
 import { latinDigits, matchKey } from './normalize';
 import { SAMPLE_FILES, type SampleFile } from './sample';
 import type { PreviewScene, ScriptedCommand, ScriptedSuggestion } from './preview-scenes';
@@ -308,8 +309,8 @@ export async function updateFileMeta(payload: UpdateFileMetaPayload): Promise<Li
 }
 
 /** Open one stored file in the OS default viewer (installed app only). */
-export async function openFile(fileId: number): Promise<void> {
-  if (IS_TAURI) await invoke('open_file', { fileId });
+export async function openFile(fileId: number, confirmOpen = false): Promise<void> {
+  if (IS_TAURI) await invoke('open_file', { fileId, confirmOpen });
 }
 
 export async function listTrash(): Promise<TrashEntry[]> {
@@ -675,13 +676,28 @@ export async function setDetectFromContent(value: boolean): Promise<boolean> {
 /** Import an explicit list of paths (used by drag-drop in the webview). */
 export async function importPaths(paths: string[]): Promise<ImportReport> {
   if (!IS_TAURI) return { imported: [], skipped: [], failed: paths.map((p) => p.split(/[\\/]/).pop() ?? p) };
-  const schoolYear = new Intl.DateTimeFormat('en-u-ca-persian', {
-    year: 'numeric', month: 'numeric',
-  }).formatToParts(new Date());
-  const y = Number(schoolYear.find((p) => p.type === 'year')?.value ?? 0);
-  const m = Number(schoolYear.find((p) => p.type === 'month')?.value ?? 0);
-  const yearLabel = y && m ? `${m >= 7 ? y : y - 1}-${m >= 7 ? y + 1 : m}` : '';
+  const yearLabel = currentSchoolYear();
   return invoke<ImportReport>('import_files', { paths, schoolYear: yearLabel || null });
+}
+
+/** Listen for files dropped on the webview; resolves to an unlisten fn. */
+export async function onNativeDragDrop(handlers: {
+  onActiveChange: (active: boolean) => void;
+  onDrop: (paths: string[]) => void;
+}): Promise<() => void> {
+  if (!IS_TAURI) return () => undefined;
+  const { getCurrentWebview } = await import('@tauri-apps/api/webview');
+  return getCurrentWebview().onDragDropEvent((event) => {
+    const payload = event.payload;
+    if (payload.type === 'enter' || payload.type === 'over') {
+      handlers.onActiveChange(true);
+    } else if (payload.type === 'leave') {
+      handlers.onActiveChange(false);
+    } else {
+      handlers.onActiveChange(false);
+      handlers.onDrop(payload.paths);
+    }
+  });
 }
 
 /** Copy+import the library to another folder and switch to it. */
