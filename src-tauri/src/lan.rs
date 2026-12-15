@@ -722,8 +722,44 @@ fn open_lib(root: &Path) -> Result<(Library, rusqlite::Connection), String> {
     let lib = Library::new(root.to_path_buf());
     // Serving paths open an existing catalog only: a folder without
     // one errors instead of gaining a fresh empty library.
+    // Opening alone does not refresh availability flags; endpoints
+    // that report them refresh explicitly (the sync manifest) or
+    // for their own result rows (search).
     let conn = lib.connect_existing()?;
     Ok((lib, conn))
+}
+
+/// Refresh the availability flag for just the rows a search is
+/// about to return: stat each returned row's stored file and
+/// persist only stale flags. Rows outside the result keep their
+/// stored flags until a listing refreshes them.
+fn refresh_search_availability(
+    lib: &Library,
+    conn: &rusqlite::Connection,
+    rows: &mut [search::SearchRow],
+) {
+    let files_dir = lib.root().join("files");
+    for row in rows.iter_mut() {
+        let stored_name: Option<String> = conn
+            .query_row(
+                "SELECT stored_name FROM files WHERE id = ?1",
+                params![row.id],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(stored_name) = stored_name else {
+            continue;
+        };
+        let present = is_plain_stored_name(&stored_name)
+            && files_dir.join(&stored_name).is_file();
+        if present != row.available {
+            row.available = present;
+            let _ = conn.execute(
+                "UPDATE files SET available = ?1 WHERE id = ?2",
+                params![if present { 1 } else { 0 }, row.id],
+            );
+        }
+    }
 }
 
 fn handle(req: Request, inner: Arc<Mutex<Inner>>, stop: Arc<AtomicBool>) {
@@ -795,10 +831,19 @@ fn handle_get(
             };
             let root = root_of(inner);
             match open_lib(&root) {
-                Ok((lib, conn)) => match sync::sync_manifest(&conn, &lib) {
-                    Ok(v) => send_json(req, gate, 200, &v),
-                    Err(_) => send_error(req, gate, 500, "db"),
-                },
+                Ok((lib, conn)) => {
+                    // This endpoint reports availability for every
+                    // row and stats every stored file in any case,
+                    // so refresh the flags explicitly here instead
+                    // of paying for the pass on every open.
+                    match lib
+                        .reconcile_available(&conn)
+                        .and_then(|()| sync::sync_manifest(&conn, &lib))
+                    {
+                        Ok(v) => send_json(req, gate, 200, &v),
+                        Err(_) => send_error(req, gate, 500, "db"),
+                    }
+                }
                 Err(_) => send_error(req, gate, 500, "db"),
             }
         }
@@ -855,7 +900,7 @@ fn handle_get(
             };
             let root = root_of(inner);
             match open_lib(&root) {
-                Ok((_, conn)) => {
+                Ok((lib, conn)) => {
                     let q = param(params, "q").unwrap_or_default();
                     let subject_id = int_param(params, "subject_id");
                     let kind = param(params, "kind").filter(|k| !k.is_empty());
@@ -867,7 +912,11 @@ fn handle_get(
                         kind.as_deref(),
                         unclassified,
                         SEARCH_LIMIT,
-                    );
+                    )
+                    .map(|mut found| {
+                        refresh_search_availability(&lib, &conn, &mut found);
+                        found
+                    });
                     let total = search::search_total(
                         &conn,
                         &q,
@@ -1949,6 +1998,133 @@ mod tests {
 
         let info_after = stop(&shared);
         assert!(!info_after.running);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn search_availability_refresh_only_touches_given_rows() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-lansearchrefresh-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = Library::new(base.join("library"));
+        {
+            let mut conn = lib.connect().unwrap();
+            lib.seed_sample(&mut conn).unwrap();
+        }
+        let conn = lib.connect().unwrap();
+        let mut rows = crate::core::search::search(
+            &conn,
+            "",
+            None,
+            None,
+            false,
+            SEARCH_LIMIT,
+        )
+        .unwrap();
+        assert!(rows.len() >= 2);
+        assert!(rows.iter().all(|r| r.available));
+
+        let stored_of = |id: i64| -> String {
+            conn.query_row(
+                "SELECT stored_name FROM files WHERE id = ?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let first_id = rows[0].id;
+        let second_id = rows[1].id;
+        let first_path = lib.root().join("files").join(stored_of(first_id));
+        let second_path = lib.root().join("files").join(stored_of(second_id));
+        std::fs::remove_file(&first_path).unwrap();
+        std::fs::remove_file(&second_path).unwrap();
+
+        // Refreshing only the first row in memory leaves the
+        // second row's flag alone, in memory and in the catalog.
+        refresh_search_availability(&lib, &conn, &mut rows[..1]);
+        assert!(!rows[0].available);
+        assert!(rows[1].available, "row outside the slice stays untouched");
+        let second_flag: i64 = conn
+            .query_row(
+                "SELECT available FROM files WHERE id = ?1",
+                rusqlite::params![second_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(second_flag, 1);
+
+        refresh_search_availability(&lib, &conn, &mut rows);
+        assert!(!rows[1].available);
+
+        std::fs::write(&first_path, "back again\n").unwrap();
+        refresh_search_availability(&lib, &conn, &mut rows);
+        assert!(rows[0].available, "returned file reads available again");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_manifest_reports_a_file_that_came_back_available() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-lansyncback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = Library::new(base.join("library"));
+        {
+            let mut conn = lib.connect().unwrap();
+            lib.seed_sample(&mut conn).unwrap();
+        }
+        let root = lib.root().to_path_buf();
+        let (victim_id, stored_name): (i64, String) = {
+            let conn = lib.connect().unwrap();
+            conn.query_row(
+                "SELECT id, stored_name FROM files ORDER BY id LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        let stored_path = root.join("files").join(&stored_name);
+
+        // The file vanishes and a listing persists the cleared
+        // flag; then the file comes back on disk.
+        std::fs::remove_file(&stored_path).unwrap();
+        {
+            let conn = lib.connect().unwrap();
+            let rows = lib.list_files(&conn).unwrap();
+            assert!(
+                !rows.iter().find(|f| f.id == victim_id).unwrap().available
+            );
+        }
+        std::fs::write(&stored_path, "back again\n").unwrap();
+
+        let shared = LanShared::default();
+        let info = start(&shared, root.clone(), true).unwrap();
+        let resp = raw_http(
+            info.port,
+            &format!(
+                "GET /api/sync-manifest?pin={} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+                info.pin
+            ),
+        );
+        assert_eq!(status_of(&resp), 200, "resp: {resp}");
+        let body = resp.split("\r\n\r\n").nth(1).expect("response body");
+        let manifest: serde_json::Value = serde_json::from_str(body).unwrap();
+        let entry = manifest["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["id"] == victim_id)
+            .expect("row still listed");
+        assert_eq!(
+            entry["available"],
+            serde_json::Value::Bool(true),
+            "manifest entry: {entry}"
+        );
+
+        let _ = stop(&shared);
         let _ = std::fs::remove_dir_all(&base);
     }
 
