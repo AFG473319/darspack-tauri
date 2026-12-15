@@ -473,7 +473,7 @@ pub async fn export_package(
         &ids,
         std::path::Path::new(&dest),
         false,
-        false,
+        true,
     )
 }
 

@@ -379,8 +379,11 @@ enum ExtraSource {
 /// to the destination. With `stored_names` (the backup path), members
 /// keep the catalog's internal names (`files/000001.pdf`); otherwise
 /// they are filed under friendly `NNN - name` labels. With
-/// `skip_missing` (backup), catalogued files gone from disk are left
-/// out of the manifest and reported, instead of aborting the export.
+/// `skip_missing`, catalogued files gone from disk are left out
+/// of the manifest and reported in `ExportInfo.missing`, instead
+/// of aborting the export. The manifest always hashes the bytes
+/// actually written, and a plain export never rewrites catalog
+/// rows (hash syncing is reserved for the backup snapshot).
 pub fn export_package(
     conn: &Connection,
     files_dir: &Path,
@@ -1810,6 +1813,32 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(!zip_path.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn export_skips_missing_stored_file_and_reports_it() {
+        let (base, lib, conn) = setup("exportmissing");
+        let files = lib.list_files(&conn).unwrap();
+        let ids: Vec<i64> = files.iter().map(|f| f.id).collect();
+        let gone = &files[0];
+        std::fs::remove_file(lib.root().join("files").join(&gone.stored_name)).unwrap();
+
+        let zip_path = base.join("pkg.zip");
+        let info = export_package(
+            &conn,
+            &lib.root().join("files"),
+            &ids,
+            &zip_path,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(info.count, ids.len() - 1);
+        assert_eq!(info.missing_count, 1);
+        assert_eq!(info.missing, vec![gone.original_name.clone()]);
+        assert!(zip_path.is_file());
+        assert!(verify_package(&zip_path).ok);
         let _ = std::fs::remove_dir_all(&base);
     }
 
