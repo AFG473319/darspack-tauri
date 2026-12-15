@@ -1,6 +1,6 @@
-﻿name: Release
+name: Release
 
-# Tag push (v0.1.0, v0.2.0-beta.1, â€¦): run the same checks and builds as
+# Tag push (v0.1.0, v0.2.0-beta.1, …): run the same checks and builds as
 # CI, then publish a GitHub Release for the tag with the Windows and
 # Linux assets attached and a combined SHA256SUMS.txt.
 #
@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Build only â€” do not publish a release'
+        description: 'Build only — do not publish a release'
         type: boolean
         default: true
         required: false
@@ -215,12 +215,12 @@ jobs:
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-beta.') || contains(github.ref_name, '-alpha.') || contains(github.ref_name, '-rc.') }}
           body: |
-            Ø¯Ø±Ø³â€ŒÙ¾Ú© â€” Ù†Ø³Ø®Ù‡Ù” ${{ github.ref_name }}
+            درس‌پک — نسخهٔ ${{ github.ref_name }}
 
-            DarsPack â€” ${{ github.ref_name }}
+            DarsPack — ${{ github.ref_name }}
 
-            - `DarsPack-windows.zip` / Setup `.exe` / `.msi` â€” Windows (ÙˆÛŒÙ†Ø¯ÙˆØ²)
-            - `.deb` / `.AppImage` / `DarsPack-linux.tar.gz` â€” Linux (Ù„ÛŒÙ†ÙˆÚ©Ø³)
-            - `SHA256SUMS.txt` â€” checksums for every file above
+            - `DarsPack-windows.zip` / Setup `.exe` / `.msi` — Windows (ویندوز)
+            - `.deb` / `.AppImage` / `DarsPack-linux.tar.gz` — Linux (لینوکس)
+            - `SHA256SUMS.txt` — checksums for every file above
 
             Not code-signed yet: Windows SmartScreen may warn on first run.
