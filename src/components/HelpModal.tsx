@@ -1,6 +1,6 @@
 // Help center (راهنما) — the in-app setup prompt for AI agents, plus
 // the keyboard shortcuts, in the user's own words.
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import Icon from './Icon';
 import { getMcpSetupInfo } from '../lib/api';
@@ -11,8 +11,6 @@ const SHORTCUTS: [string, string][] = [
   ['Ctrl+F', 'جستجو'],
   ['Ctrl+O', 'افزودن فایل'],
   ['Ctrl+E', 'ویرایش جزئیات'],
-  ['Delete', 'انتقال به زباله'],
-  ['Enter', 'باز کردن جزئیات'],
   ['F5', 'تازه کردن'],
   ['F1', 'راهنما'],
   ['Esc', 'بستن پنل'],
@@ -22,6 +20,20 @@ export default function HelpModal({ t, onClose }: { t: Strings; onClose: () => v
   const [setup, setSetup] = useState<McpSetupInfo | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  // Copy-confirmation timers are tracked per key so they can be
+  // cancelled on unmount and replaced when the same key is copied again.
+  const copyTimersRef = useRef(new Map<string, number>());
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      copyTimersRef.current.forEach((id) => window.clearTimeout(id));
+      copyTimersRef.current.clear();
+    };
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -42,10 +54,15 @@ export default function HelpModal({ t, onClose }: { t: Strings; onClose: () => v
     void navigator.clipboard
       .writeText(text)
       .then(() => {
+        if (!mountedRef.current) return;
         setCopiedKey(key);
-        window.setTimeout(() => {
+        const pending = copyTimersRef.current.get(key);
+        if (pending !== undefined) window.clearTimeout(pending);
+        const id = window.setTimeout(() => {
+          copyTimersRef.current.delete(key);
           setCopiedKey((prev) => (prev === key ? null : prev));
         }, 1800);
+        copyTimersRef.current.set(key, id);
       })
       .catch(() => undefined);
   };
