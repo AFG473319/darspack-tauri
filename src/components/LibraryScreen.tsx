@@ -92,12 +92,20 @@ export default function LibraryScreen({
   const [dragOver, setDragOver] = useState(false);
   const [confirmDockDelete, setConfirmDockDelete] = useState(false);
   const dockTimer = useRef<number | undefined>(undefined);
+  const [confirmMenuDelete, setConfirmMenuDelete] = useState(false);
+  const menuDeleteTimer = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     return () => {
       if (dockTimer.current) window.clearTimeout(dockTimer.current);
+      if (menuDeleteTimer.current) window.clearTimeout(menuDeleteTimer.current);
     };
   }, []);
+
+  useEffect(() => {
+    setConfirmMenuDelete(false);
+    if (menuDeleteTimer.current) window.clearTimeout(menuDeleteTimer.current);
+  }, [menu]);
 
   useEffect(() => {
     setConfirmDockDelete(false);
@@ -139,6 +147,21 @@ export default function LibraryScreen({
     return sorted;
   }, [files, view, kindFilter, subjectFilter, query, sortKey, fa]);
 
+  // Selection is scoped to the rows the current filters show, so dock
+  // actions can never act on hidden files after a filter change.
+  useEffect(() => {
+    const visibleIds = new Set(filtered.map((f) => f.id));
+    setChecked((prev) => {
+      let changed = false;
+      const next = new Set<number>();
+      for (const id of prev) {
+        if (visibleIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [filtered]);
+
   const visible = filtered.slice(0, visibleCount);
 
   const toggleCheck = (id: number): void => {
@@ -159,12 +182,13 @@ export default function LibraryScreen({
   };
 
   const selectDuplicates = (): void => {
-    setChecked(new Set(duplicateSelectionIds(files)));
+    setChecked(new Set(duplicateSelectionIds(filtered)));
   };
 
   const handleDockDelete = async (): Promise<void> => {
     if (!confirmDockDelete) {
       setConfirmDockDelete(true);
+      if (dockTimer.current) window.clearTimeout(dockTimer.current);
       dockTimer.current = window.setTimeout(() => setConfirmDockDelete(false), 3000);
       return;
     }
@@ -183,6 +207,22 @@ export default function LibraryScreen({
   };
 
   const menuFile = menu ? files.find((f) => f.id === menu.fileId) ?? null : null;
+
+  const handleMenuDeleteClick = async (): Promise<void> => {
+    if (!menuFile) return;
+    if (!confirmMenuDelete) {
+      setConfirmMenuDelete(true);
+      if (menuDeleteTimer.current) window.clearTimeout(menuDeleteTimer.current);
+      menuDeleteTimer.current = window.setTimeout(() => setConfirmMenuDelete(false), 3000);
+      return;
+    }
+    if (menuDeleteTimer.current) window.clearTimeout(menuDeleteTimer.current);
+    setConfirmMenuDelete(false);
+    const id = menuFile.id;
+    setMenu(null);
+    const ok = await onDeleteFiles([id]);
+    if (ok) uncheck([id]);
+  };
 
   const copyStoredPath = (file: LibraryFile): void => {
     const base = (summary?.libraryPath ?? '').replace(/[/\\]+$/, '');
@@ -510,7 +550,10 @@ export default function LibraryScreen({
               type="button"
               className="ctx-item"
               onClick={() => {
-                setChecked(new Set(menuFile.issue.duplicateIds));
+                const visibleIds = new Set(filtered.map((f) => f.id));
+                setChecked(
+                  new Set(menuFile.issue.duplicateIds.filter((id) => visibleIds.has(id))),
+                );
                 setMenu(null);
               }}
             >
@@ -531,15 +574,11 @@ export default function LibraryScreen({
             <div className="ctx-sep" />
             <button
               type="button"
-              className="ctx-item danger"
-              onClick={() => {
-                uncheck([menuFile.id]);
-                setMenu(null);
-                void onDeleteFiles([menuFile.id]);
-              }}
+              className={`ctx-item danger${confirmMenuDelete ? ' armed' : ''}`}
+              onClick={() => void handleMenuDeleteClick()}
             >
               <Icon name="trash-2" size={15} />
-              {t.deleteToTrash}
+              {confirmMenuDelete ? `${t.confirmAction} ${t.deleteToTrash}` : t.deleteToTrash}
             </button>
           </ContextMenu>
         )}
