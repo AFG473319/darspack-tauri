@@ -60,6 +60,8 @@ const STRINGS_FA = {
   showing: 'نمایش',
   of: 'از',
   trashTitle: 'زباله',
+  trashLoadErrorTitle: 'زباله باز نشد',
+  saveFailedTitle: 'ذخیره نشد',
   trashEmptyTitle: 'زباله خالی است',
   trashEmptyBody:
     'فایل‌هایی که پاک می‌کنی اول به زباله می‌آیند و می‌توانی برگردانیشان.',
@@ -104,6 +106,7 @@ const STRINGS_FA = {
   copied: 'کپی شد',
   menuDetails: 'مشاهده‌ی جزئیات',
   openFile: 'باز کردن فایل',
+  openExecutableConfirm: 'این فایل اجرایی یا اسکریپت است. باز شود؟',
   menuSelect: 'انتخاب',
   menuDeselect: 'برداشتن انتخاب',
   menuSelectDuplicates: 'انتخاب همه‌ی تکراری‌ها',
@@ -255,6 +258,8 @@ const STRINGS_EN: Strings = {
   showing: 'Showing',
   of: 'of',
   trashTitle: 'Trash',
+  trashLoadErrorTitle: 'Trash could not be loaded',
+  saveFailedTitle: 'Could not be saved',
   trashEmptyTitle: 'Trash is empty',
   trashEmptyBody:
     'Files you delete land here first and can be restored.',
@@ -299,6 +304,7 @@ const STRINGS_EN: Strings = {
   copied: 'Copied',
   menuDetails: 'View details',
   openFile: 'Open file',
+  openExecutableConfirm: 'This file is executable or a script. Open it anyway?',
   menuSelect: 'Select',
   menuDeselect: 'Deselect',
   menuSelectDuplicates: 'Select all duplicates',

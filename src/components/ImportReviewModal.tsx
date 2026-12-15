@@ -12,6 +12,7 @@ import { KindTile } from './ui';
 import SubjectField from './SubjectField';
 import { KINDS } from '../theme';
 import { latinDigits } from '../lib/normalize';
+import { errorMessage, type SaveFailure } from '../lib/sequential-save';
 import type { Strings } from '../i18n';
 import type {
   FileKind,
@@ -53,7 +54,7 @@ export default function ImportReviewModal({
   failed: string[];
   subjects: SubjectCount[];
   onClose: () => void;
-  onSaveAll: (payloads: UpdateFileMetaPayload[]) => Promise<void>;
+  onSaveAll: (payloads: UpdateFileMetaPayload[]) => Promise<SaveFailure[]>;
 }) {
   const [rows, setRows] = useState<Record<number, RowState>>(() => {
     const init: Record<number, RowState> = {};
@@ -78,6 +79,7 @@ export default function ImportReviewModal({
     return init;
   });
   const [saving, setSaving] = useState(false);
+  const [saveErrors, setSaveErrors] = useState<SaveFailure[]>([]);
 
   const subjectNames = useMemo<string[]>(() => {
     const names = subjects.map((s) => s.name);
@@ -91,10 +93,12 @@ export default function ImportReviewModal({
 
   const patchRow = (id: number, patch: Partial<RowState>): void => {
     setRows((prev) => ({ ...prev, [id]: { ...prev[id], ...patch } }));
+    setSaveErrors((prev) => prev.filter((failure) => failure.id !== id));
   };
 
   const handleSaveAll = async (): Promise<void> => {
     setSaving(true);
+    setSaveErrors([]);
     try {
       const payloads: UpdateFileMetaPayload[] = items.map(({ file, suggestion }) => {
         const row = rows[file.id];
@@ -109,8 +113,14 @@ export default function ImportReviewModal({
           tags: suggestion.tags.length ? suggestion.tags : file.tags,
         };
       });
-      await onSaveAll(payloads);
-    } catch {
+      const failures = await onSaveAll(payloads);
+      if (failures.length > 0) {
+        setSaveErrors(failures);
+        setSaving(false);
+      }
+      // With no failures the parent closes the dialog.
+    } catch (e) {
+      setSaveErrors([{ id: 0, name: '', message: errorMessage(e) }]);
       setSaving(false);
     }
   };
@@ -161,6 +171,20 @@ export default function ImportReviewModal({
               </div>
               {failed.map((name) => (
                 <p key={name}>{name}</p>
+              ))}
+            </div>
+          )}
+
+          {saveErrors.length > 0 && (
+            <div className="flag-box flag-box-conflict" style={{ marginTop: '0.8rem' }} role="alert">
+              <div className="flag-box-title">
+                <Icon name="triangle-alert" size={15} />
+                {t.saveFailedTitle}
+              </div>
+              {saveErrors.map((failure) => (
+                <p key={`${failure.id}-${failure.name}`}>
+                  {failure.name ? `${failure.name} — ${failure.message}` : failure.message}
+                </p>
               ))}
             </div>
           )}

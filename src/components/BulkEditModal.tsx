@@ -7,6 +7,7 @@ import Icon from './Icon';
 import SubjectField from './SubjectField';
 import { KINDS } from '../theme';
 import { latinDigits, persianDigits } from '../lib/normalize';
+import { errorMessage, type SaveFailure } from '../lib/sequential-save';
 import type { Strings } from '../i18n';
 import type { FileKind } from '../lib/types';
 
@@ -46,7 +47,7 @@ export default function BulkEditModal({
   count: number;
   subjects: string[];
   onClose: () => void;
-  onApply: (fields: BulkFields) => Promise<void>;
+  onApply: (fields: BulkFields) => Promise<SaveFailure[]>;
 }) {
   const [useSubject, setUseSubject] = useState(false);
   const [subject, setSubject] = useState('');
@@ -61,9 +62,11 @@ export default function BulkEditModal({
   const [useTags, setUseTags] = useState(false);
   const [tagsText, setTagsText] = useState('');
   const [saving, setSaving] = useState(false);
+  const [saveErrors, setSaveErrors] = useState<SaveFailure[]>([]);
 
   const handleApply = async (): Promise<void> => {
     setSaving(true);
+    setSaveErrors([]);
     try {
       const fields: BulkFields = {};
       if (useSubject) fields.subjectName = subject.trim();
@@ -72,8 +75,14 @@ export default function BulkEditModal({
       if (useKind) fields.kind = kind;
       if (useYear) fields.schoolYear = year.trim() || null;
       if (useTags) fields.tags = parseTags(tagsText);
-      await onApply(fields);
-    } catch {
+      const failures = await onApply(fields);
+      if (failures.length > 0) {
+        setSaveErrors(failures);
+        setSaving(false);
+      }
+      // With no failures the parent closes the dialog.
+    } catch (e) {
+      setSaveErrors([{ id: 0, name: '', message: errorMessage(e) }]);
       setSaving(false);
     }
   };
@@ -106,6 +115,19 @@ export default function BulkEditModal({
         </div>
 
         <div className="modal-body">
+          {saveErrors.length > 0 && (
+            <div className="flag-box flag-box-conflict" style={{ marginTop: 0, marginBottom: '1rem' }} role="alert">
+              <div className="flag-box-title">
+                <Icon name="triangle-alert" size={15} />
+                {t.saveFailedTitle}
+              </div>
+              {saveErrors.map((failure) => (
+                <p key={`${failure.id}-${failure.name}`}>
+                  {failure.name ? `${failure.name} — ${failure.message}` : failure.message}
+                </p>
+              ))}
+            </div>
+          )}
           <div className="bulk-fields">
             <div className="bulk-field">
               <label className="bulk-field-head">

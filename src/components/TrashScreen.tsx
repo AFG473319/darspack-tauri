@@ -15,6 +15,8 @@ export default function TrashScreen({
   t,
   fa,
   entries,
+  loadError = '',
+  onRetry,
   onRestore,
   onPurge,
   onEmpty,
@@ -22,6 +24,8 @@ export default function TrashScreen({
   t: Strings;
   fa: boolean;
   entries: TrashEntry[] | null;
+  loadError?: string;
+  onRetry?: () => void;
   onRestore: (trashNames: string[]) => Promise<void>;
   onPurge: (trashNames: string[]) => Promise<void>;
   onEmpty: () => Promise<void>;
@@ -83,6 +87,29 @@ export default function TrashScreen({
     }
     void runBusy(() => onPurge(selectedNames));
   };
+
+  if (loadError) {
+    return (
+      <div className="screen-pad">
+        <h1 className="screen-title">{t.trashTitle}</h1>
+        <div className="error-card">
+          <span className="error-icon">
+            <Icon name="triangle-alert" size={26} />
+          </span>
+          <h2>{t.trashLoadErrorTitle}</h2>
+          <p className="mono" dir="auto">
+            {loadError}
+          </p>
+          {onRetry && (
+            <button type="button" className="btn btn-primary" onClick={onRetry}>
+              <Icon name="refresh-cw" size={16} />
+              {t.retry}
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   if (!entries) {
     return (
