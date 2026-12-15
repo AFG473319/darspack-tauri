@@ -61,8 +61,10 @@ src-tauri/
 docs/                 this file, dependencies.md, limitations.md, ci.md, mcp.md
 scripts/              check_release_tag.py (version/tag check), mcp_smoke.py
                       (sidecar smoke test), screenshots/ (UI capture harness)
-tests (frontend)      vitest specs beside the TypeScript ports
-                      (src/lib/normalize.test.ts, src/lib/format.test.ts)
+tests (frontend)      vitest specs beside the TypeScript helpers in
+                      src/lib/ (normalize.test.ts, format.test.ts,
+                      metadata.test.ts, batch.test.ts, selection.test.ts,
+                      search.test.ts, sequential-save.test.ts)
 tests (Rust)          inline #[cfg(test)] modules, mirroring Python test names
 ```
 
@@ -72,10 +74,17 @@ tests (Rust)          inline #[cfg(test)] modules, mirroring Python test names
   the configured library path (the settings override, or the default
   folder when none is set), ensures the schema (create-if-missing +
   ordered migrations via `PRAGMA user_version`, currently v2), runs its
-  query, and closes.
+  query, and closes. Commands that touch SQLite or disk run on a blocking
+  task off the UI thread; cheap settings reads stay synchronous. A
+  library is tens of thousands of rows at most; correctness and
+  simplicity beat connection pooling here.
 - **Opening a file** (`open_file`) resolves the stored path, checks the
-  copy exists, and hands it to the OS default viewer. A library is tens of thousands of rows at most;
-  correctness and simplicity beat connection pooling here.
+  copy exists, and copies it into a fresh per-open folder under the
+  system temp directory, keeping the stored name (and therefore its
+  extension for file association). The OS default viewer receives that
+  copy, so an editor saving in place cannot change the library file
+  behind the catalog's hash and size. Blocked-extension confirmation
+  runs on the stored and original names before any copy is made.
 - **The catalog is the same SQLite database.** Same tables
   (`subjects`, `teachers`, `files`, `tags`, `file_tags`, `activity_log`,
   `hint_rules`, `hint_votes`, `import_skips`), same `files/000NNN.<ext>`
@@ -86,6 +95,13 @@ tests (Rust)          inline #[cfg(test)] modules, mirroring Python test names
   stay identical, so a library folder can be copied over deliberately and
   will open unchanged. Subjects are **not** preset-seeded — the Python
   app dropped that; subjects appear once used.
+- **Availability flags.** Opening a catalog only opens it and ensures the
+  schema, without statting every stored file. The `available` flag is
+  refreshed by the paths that report it: `list_files` reconciles the
+  whole catalog; `file_by_id` and metadata saves refresh one row; LAN
+  search refreshes the rows it returns; the sync manifest, library
+  relocation, and the desktop app's backup snapshot refresh all rows.
+  Rows outside those paths keep their stored flag until a refresh.
 - **Changing the library location.** The configured folder lives in
   `settings.json` in the OS config folder (`core/settings.rs`, written
   atomically; a damaged file still yields its library path when a
@@ -133,7 +149,11 @@ import, filename suggestions (`core/suggest.rs`, learned
 token→subject votes recorded on confirmed edits), and a classification
 review dialog — the subject is only ever applied from that review,
 never at import. Trash: delete-to-trash with metadata sidecars,
-restore, empty.
+restore, empty. Delete, restore, purge, and empty return a
+`BatchOutcome` (`done` count plus per-item failures), so a partly
+completed batch reports each failure instead of collapsing into one
+error; errors are returned only for failures before any change. The UI
+refreshes after either outcome and reports failures in an error toast.
 
 ### Packages and backup
 
@@ -146,7 +166,11 @@ the feedback files at the library root) and restore into an empty
 folder (verify-first, member sizes checked before extraction,
 plain single-component member names only) which then becomes the
 configured library via `core/settings.rs`. Export hashes the bytes
-actually written, so a package always matches its own manifest.
+actually written, so a package always matches its own manifest. A
+catalogued file whose stored copy is missing from disk is left out of
+the package and reported in `missing`/`missingCount` instead of
+aborting the export. A plain export never rewrites catalog rows; hash
+syncing is reserved for the backup snapshot.
 
 ### LAN sharing and phone sync
 
@@ -199,7 +223,8 @@ with this machine's paths already filled in.
 Statistics + activity-history screens, in-app help center (MCP setup
 prompt and shortcuts), local-first feedback (`feedback.jsonl` +
 pending queue, opt-in online POST from an async command), keyboard
-shortcuts (Ctrl+F/O/E, Delete, F1, F5, Esc), sortable list,
+shortcuts (Ctrl+F/O/E, F1, F5, Esc; all except Esc stay off while
+typing or while a modal is open), sortable list,
 drag-and-drop import, and library relocation (copy + SHA-256
 verification before switching the configured path).
 

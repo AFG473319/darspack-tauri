@@ -263,6 +263,13 @@ full behavior described here. `initialize` also returns
 system prompt; that is how a client learns the catalog rules without
 being told twice.
 
+`darspack_export_package` skips selected files whose stored copy is
+missing from disk instead of failing the whole export. Its result
+reports `path`, `count` (files written), `manifest_sha256`,
+`missing_count`, and `missing` (original names of skipped files).
+`darspack_backup_library` reports `file_count` with the same
+`missing_count` and `missing` fields.
+
 Naming a file: `darspack_preview_file`, `darspack_classify_file`,
 each `darspack_batch_classify` item, `darspack_trash_file`, and an
 exact `darspack_search_files` lookup accept `file_id` (or its alias

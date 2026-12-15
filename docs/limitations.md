@@ -12,8 +12,20 @@ Honest list, updated whenever a real flaw is found.
 - **The school year stamped at a desktop import is computed by the
   frontend** (webview Persian calendar) and passed to the core.
 - **Packages and backup are wired** (export/verify/import, exam packs,
-  backup + restore-to-empty-folder). Exports run synchronously on a
-  worker — very large exports show no progress bar yet.
+  backup + restore-to-empty-folder). Exports run synchronously in a
+  blocking task — very large exports show no progress bar yet. A
+  catalogued file whose stored copy is missing from disk is skipped and
+  reported in the export result instead of aborting the export.
+- **Opening a file uses a temporary copy.** Each open copies the stored
+  file into a fresh folder under the system temp directory and hands
+  that copy to the OS viewer, so a viewer saving in place cannot change
+  the library master. The app does not remove those per-open copies.
+- **Availability flags refresh on demand.** Removing or restoring a
+  stored file outside the app is picked up for a given row by a
+  single-row lookup or metadata save, by LAN search results that
+  include it, or for the whole catalog by the file listing, the sync
+  manifest, library relocation, or the desktop backup snapshot. Until
+  one of those runs, a row keeps its last stored availability flag.
 - **LAN sharing is wired** (phone page + mobile sync, PIN + lockout,
   optional 30-minute auto-stop, on by default). Plain HTTP on the LAN
   without TLS, like the Python app.
