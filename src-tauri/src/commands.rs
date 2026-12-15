@@ -9,7 +9,9 @@
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::Manager;
 
 use crate::core::library::{
@@ -272,12 +274,40 @@ fn confirm_open_required_error(extension: &str) -> String {
     .unwrap_or_else(|_| "confirm_open_required".to_string())
 }
 
+/// Counter making every per-open temp folder unique within the
+/// process; the pid and a nanosecond stamp separate processes.
+static OPEN_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A fresh temp path for opening one stored file by its plain
+/// stored name, inside its own subfolder of the system temp
+/// folder. A separate folder per open keeps concurrent opens —
+/// and a viewer that is still reading an earlier copy — from
+/// ever sharing (and clobbering) one path.
+fn temp_open_path(stored_name: &str) -> Result<PathBuf, String> {
+    let counter = OPEN_TMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir()
+        .join("darspack-open")
+        .join(format!("{}-{counter}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("ساختن پوشه‌ی موقت برای باز کردن فایل ممکن نشد: {e}"))?;
+    Ok(dir.join(stored_name))
+}
+
 /// Hand one stored file to the OS default viewer (double-click in the
 /// file manager, like the Python app). The row must exist and the
 /// stored copy must be on disk; opening is fire-and-forget. A file
 /// with an executable or script extension opens only when
 /// `confirm_open` is true; until then the call fails with a
 /// machine-readable confirmation error and nothing is opened.
+///
+/// The viewer receives a copy in a per-open temp folder, never the
+/// stored file itself: editors write back in place, and saving
+/// into the library copy would silently change the master file
+/// while the catalog hash and size still describe the old bytes.
 #[tauri::command]
 pub fn open_file(
     app: tauri::AppHandle,
@@ -303,7 +333,10 @@ pub fn open_file(
             return Err(confirm_open_required_error(&ext));
         }
     }
-    open_with_default_viewer(&path)
+    let temp_path = temp_open_path(&row.stored_name)?;
+    std::fs::copy(&path, &temp_path)
+        .map_err(|e| format!("کپی فایل برای باز کردن ممکن نشد: {e}"))?;
+    open_with_default_viewer(&temp_path)
 }
 
 fn open_with_default_viewer(path: &std::path::Path) -> Result<(), String> {
@@ -840,6 +873,19 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["code"], "confirm_open_required");
         assert_eq!(value["extension"], ".exe");
+    }
+
+    #[test]
+    fn temp_open_paths_are_unique_and_keep_the_stored_name() {
+        let first = temp_open_path("000001.pdf").unwrap();
+        let second = temp_open_path("000001.pdf").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first.file_name().and_then(|n| n.to_str()), Some("000001.pdf"));
+        assert_eq!(second.file_name().and_then(|n| n.to_str()), Some("000001.pdf"));
+        assert!(first.parent().unwrap().is_dir());
+        assert!(second.parent().unwrap().is_dir());
+        let _ = std::fs::remove_dir_all(first.parent().unwrap());
+        let _ = std::fs::remove_dir_all(second.parent().unwrap());
     }
 
     #[test]
