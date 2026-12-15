@@ -20,6 +20,8 @@ import type { PreviewScene, ScriptedCommand, ScriptedSuggestion } from './previe
 import type {
   ActivityEntry,
   AppInfo,
+  BatchFailure,
+  BatchOutcome,
   ExportInfo,
   FeedbackPayload,
   FeedbackResult,
@@ -319,14 +321,18 @@ export async function listTrash(): Promise<TrashEntry[]> {
   return mockTrash.map((m) => m.entry);
 }
 
-/** Move files to the trash. Returns how many were moved. */
-export async function deleteFiles(ids: number[]): Promise<number> {
-  if (IS_TAURI) return invoke<number>('delete_files', { ids });
+/** Move files to the trash; reports how many moved and which failed. */
+export async function deleteFiles(ids: number[]): Promise<BatchOutcome> {
+  if (IS_TAURI) return invoke<BatchOutcome>('delete_files', { ids });
   await scripted('deleteFiles');
   let moved = 0;
+  const failed: BatchFailure[] = [];
   for (const id of ids) {
     const idx = mockFiles.findIndex((f) => f.id === id);
-    if (idx < 0) continue;
+    if (idx < 0) {
+      failed.push({ name: `#${id}`, message: 'فایل پیدا نشد' });
+      continue;
+    }
     const [file] = mockFiles.splice(idx, 1);
     let trashName = file.storedName;
     let n = 1;
@@ -348,40 +354,47 @@ export async function deleteFiles(ids: number[]): Promise<number> {
     });
     moved += 1;
   }
-  return moved;
+  return { done: moved, failed };
 }
 
 /** Restore trash entries (by trash name) into the library. */
-export async function restoreTrash(trashNames: string[]): Promise<number> {
-  if (IS_TAURI) return invoke<number>('restore_trash', { trashNames });
+export async function restoreTrash(trashNames: string[]): Promise<BatchOutcome> {
+  if (IS_TAURI) return invoke<BatchOutcome>('restore_trash', { trashNames });
   await scripted('restoreTrash');
   let restored = 0;
+  const failed: BatchFailure[] = [];
   for (const name of trashNames) {
     const idx = mockTrash.findIndex((m) => m.entry.trashName === name);
-    if (idx < 0) continue;
+    if (idx < 0) {
+      failed.push({ name, message: 'فایل زباله پیدا نشد' });
+      continue;
+    }
     const [item] = mockTrash.splice(idx, 1);
     mockFiles.push(item.file);
     restored += 1;
   }
-  return restored;
+  return { done: restored, failed };
 }
 
 /** Permanently delete trash entries (file + sidecar). */
-export async function purgeTrash(trashNames: string[]): Promise<number> {
-  if (IS_TAURI) return invoke<number>('purge_trash', { trashNames });
+export async function purgeTrash(trashNames: string[]): Promise<BatchOutcome> {
+  if (IS_TAURI) return invoke<BatchOutcome>('purge_trash', { trashNames });
   await scripted('purgeTrash');
+  const failed: BatchFailure[] = trashNames
+    .filter((name) => !mockTrash.some((m) => m.entry.trashName === name))
+    .map((name) => ({ name, message: 'در زباله پیدا نشد' }));
   const before = mockTrash.length;
   mockTrash = mockTrash.filter((m) => !trashNames.includes(m.entry.trashName));
-  return before - mockTrash.length;
+  return { done: before - mockTrash.length, failed };
 }
 
 /** Permanently delete everything in the trash. */
-export async function emptyTrash(): Promise<number> {
-  if (IS_TAURI) return invoke<number>('empty_trash');
+export async function emptyTrash(): Promise<BatchOutcome> {
+  if (IS_TAURI) return invoke<BatchOutcome>('empty_trash');
   await scripted('emptyTrash');
   const count = mockTrash.length;
   mockTrash = [];
-  return count;
+  return { done: count, failed: [] };
 }
 
 // --- import ------------------------------------------------------------------

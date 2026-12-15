@@ -1394,9 +1394,17 @@ impl McpServer {
             return Err(format!("File with id {fid} not found"));
         };
         let lib = self.lib();
-        {
+        let outcome = {
             let conn = self.conn()?;
-            lib.delete_files(conn, &[fid])?;
+            lib.delete_files(conn, &[fid])?
+        };
+        if outcome.done == 0 {
+            let message = outcome
+                .failed
+                .first()
+                .map(|f| f.message.clone())
+                .unwrap_or_else(|| format!("File with id {fid} not found"));
+            return Ok(err_obj(&message));
         }
         let trash_name = lib
             .list_trash()
@@ -1526,12 +1534,18 @@ impl McpServer {
         }
         let trash_name = entry.trash_name.clone();
         let original_name = entry.original_name.clone();
-        let restored = {
+        let outcome = {
             let conn = self.conn()?;
             lib.restore_trash(conn, &[trash_name.clone()])?
         };
-        if restored == 0 {
-            return Err(format!("Trash file not found: {trash_name}"));
+        if outcome.done == 0 {
+            return Err(
+                outcome
+                    .failed
+                    .first()
+                    .map(|f| f.message.clone())
+                    .unwrap_or_else(|| format!("Trash file not found: {trash_name}")),
+            );
         }
         let file_id: Option<i64> = {
             let conn = self.conn()?;

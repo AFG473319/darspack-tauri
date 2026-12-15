@@ -77,6 +77,30 @@ pub struct TrashEntry {
     pub deleted_at: Option<String>,
 }
 
+/// One item that a batch operation could not complete. `name` is
+/// the human-readable label of the item (the original file name, a
+/// trash name, or `#id` when no name is known) and `message` says
+/// what went wrong with that item alone.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchFailure {
+    pub name: String,
+    pub message: String,
+}
+
+/// Result of a batch operation that may partially succeed: how many
+/// items completed, plus one entry per item that failed. An `Err`
+/// from the batch methods is reserved for failures before anything
+/// was changed (a catalog problem, an invalid name), never for a
+/// failure discovered after some items already completed, so a
+/// caller never has to guess whether the work happened.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchOutcome {
+    pub done: usize,
+    pub failed: Vec<BatchFailure>,
+}
+
 /// Full-replace metadata edit (same contract as the Python app's dialogs).
 pub struct UpdateMeta {
     pub file_id: i64,
@@ -1242,9 +1266,9 @@ impl Library {
         &self,
         conn: &mut Connection,
         ids: &[i64],
-    ) -> Result<usize, String> {
+    ) -> Result<BatchOutcome, String> {
         if ids.is_empty() {
-            return Ok(0);
+            return Ok(BatchOutcome::default());
         }
         let files_dir = self.root.join("files");
         let trash_dir = files_dir.join(".trash");
@@ -1258,6 +1282,7 @@ impl Library {
         // has moved yet. Duplicate ids are processed once.
         struct PendingDelete {
             id: i64,
+            display_name: String,
             src_path: PathBuf,
             trash_path: PathBuf,
             sidecar_path: PathBuf,
@@ -1266,6 +1291,7 @@ impl Library {
             sidecar_written: bool,
         }
         let mut pending: Vec<PendingDelete> = Vec::new();
+        let mut failed: Vec<BatchFailure> = Vec::new();
         let mut seen_ids: HashSet<i64> = HashSet::new();
         let mut claimed_trash: HashSet<String> = HashSet::new();
         for id in ids {
@@ -1297,6 +1323,10 @@ impl Library {
                 .map_err(err_text)?;
             let Some((stored_name, original_name, size_bytes, subject_id, chapter, lesson, school_year, kind, note, imported_at)) = row
             else {
+                failed.push(BatchFailure {
+                    name: format!("#{id}"),
+                    message: "فایل پیدا نشد".to_string(),
+                });
                 continue;
             };
             if !is_plain_stored_name(&stored_name) {
@@ -1351,6 +1381,7 @@ impl Library {
             let sidecar_text = serde_json::to_string_pretty(&sidecar).map_err(err_text)?;
             pending.push(PendingDelete {
                 id: *id,
+                display_name: original_name.clone(),
                 src_path: files_dir.join(&stored_name),
                 trash_path: trash_dir.join(&trash_name),
                 sidecar_path: meta_dir.join(format!("{trash_name}.json")),
@@ -1372,7 +1403,6 @@ impl Library {
             }
         };
         let mut done: Vec<PendingDelete> = Vec::new();
-        let mut first_error: Option<String> = None;
         for mut item in pending {
             let step = (|| -> Result<(), String> {
                 if item.src_path.exists() {
@@ -1387,9 +1417,10 @@ impl Library {
                 Ok(()) => done.push(item),
                 Err(e) => {
                     undo_move(&item);
-                    if first_error.is_none() {
-                        first_error = Some(e);
-                    }
+                    failed.push(BatchFailure {
+                        name: item.display_name.clone(),
+                        message: e,
+                    });
                 }
             }
         }
@@ -1408,15 +1439,27 @@ impl Library {
             tx.commit().map_err(err_text)
         })();
         if let Err(e) = db_result {
+            // The row-removal transaction failed, so the moves are
+            // undone and every moved file is reported as failed
+            // with that cause instead of an error: some files were
+            // already moved (and moved back), so the caller needs
+            // the per-item outcome of what was attempted.
             for item in &done {
                 undo_move(item);
+                failed.push(BatchFailure {
+                    name: item.display_name.clone(),
+                    message: e.clone(),
+                });
             }
-            return Err(e);
+            return Ok(BatchOutcome {
+                done: 0,
+                failed,
+            });
         }
-        match first_error {
-            Some(e) => Err(e),
-            None => Ok(moved),
-        }
+        Ok(BatchOutcome {
+            done: moved,
+            failed,
+        })
     }
 
     /// Restore trash entries (by trash name) back into the library.
@@ -1424,7 +1467,7 @@ impl Library {
         &self,
         conn: &mut Connection,
         trash_names: &[String],
-    ) -> Result<usize, String> {
+    ) -> Result<BatchOutcome, String> {
         let files_dir = self.root.join("files");
         let trash_dir = files_dir.join(".trash");
         let meta_dir = files_dir.join(".trash_meta");
@@ -1433,10 +1476,11 @@ impl Library {
         // any file moves. The supplied trash name and the
         // sidecar stored name must each be one plain component;
         // anything else refuses the whole call while the trash
-        // is still untouched. Entries with a missing or
-        // unreadable sidecar, or a missing trash file, are
-        // skipped as before.
+        // is still untouched. An entry whose sidecar is missing
+        // or unreadable, or whose trash file is gone, is
+        // reported as failed and left in the trash.
         struct PendingRestore {
+            trash_name: String,
             trash_path: PathBuf,
             sidecar_path: PathBuf,
             original_name: String,
@@ -1453,8 +1497,8 @@ impl Library {
             sha: String,
         }
         let mut pending: Vec<PendingRestore> = Vec::new();
+        let mut failed: Vec<BatchFailure> = Vec::new();
         let mut seen_names: HashSet<String> = HashSet::new();
-        let mut first_error: Option<String> = None;
         for name in trash_names {
             if !is_plain_stored_name(name) {
                 return Err(format!("نام نامعتبر در زباله: {name}"));
@@ -1464,13 +1508,25 @@ impl Library {
             }
             let sidecar_path = meta_dir.join(format!("{name}.json"));
             let Ok(text) = std::fs::read_to_string(&sidecar_path) else {
+                failed.push(BatchFailure {
+                    name: name.clone(),
+                    message: "شناسنامه‌ی زباله خوانده نشد".to_string(),
+                });
                 continue;
             };
             let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+                failed.push(BatchFailure {
+                    name: name.clone(),
+                    message: "شناسنامه‌ی زباله معتبر نیست".to_string(),
+                });
                 continue;
             };
             let trash_path = trash_dir.join(name);
             if !trash_path.is_file() {
+                failed.push(BatchFailure {
+                    name: name.clone(),
+                    message: "فایل زباله پیدا نشد".to_string(),
+                });
                 continue;
             }
             let get_str = |keys: &[&str]| -> Option<String> {
@@ -1492,9 +1548,10 @@ impl Library {
             let sha = match hash_file(&trash_path) {
                 Ok(s) => s,
                 Err(e) => {
-                    if first_error.is_none() {
-                        first_error = Some(err_text(e));
-                    }
+                    failed.push(BatchFailure {
+                        name: name.clone(),
+                        message: err_text(e),
+                    });
                     continue;
                 }
             };
@@ -1508,6 +1565,7 @@ impl Library {
                 })
                 .unwrap_or_default();
             pending.push(PendingRestore {
+                trash_name: name.clone(),
                 trash_path,
                 sidecar_path,
                 original_name,
@@ -1620,18 +1678,20 @@ impl Library {
                     restored += 1;
                 }
                 Err(e) => {
-                    if first_error.is_none() {
-                        first_error = Some(e);
-                    }
+                    failed.push(BatchFailure {
+                        name: item.trash_name.clone(),
+                        message: e,
+                    });
                 }
             }
         }
-        db::log(conn, "restore_from_trash", &format!("{restored} files"))
-            .map_err(err_text)?;
-        match first_error {
-            Some(e) => Err(e),
-            None => Ok(restored),
-        }
+        // Best-effort: the restores already happened, so a failed
+        // log write must not reclassify them as an error.
+        let _ = db::log(conn, "restore_from_trash", &format!("{restored} files"));
+        Ok(BatchOutcome {
+            done: restored,
+            failed,
+        })
     }
 
     /// Permanently delete trash entries (file + sidecar). Irreversible —
@@ -1640,7 +1700,7 @@ impl Library {
         &self,
         conn: &mut Connection,
         trash_names: &[String],
-    ) -> Result<usize, String> {
+    ) -> Result<BatchOutcome, String> {
         let trash_dir = self.root.join("files").join(".trash");
         let meta_dir = self.root.join("files").join(".trash_meta");
         // Every name is validated before anything is removed:
@@ -1652,7 +1712,7 @@ impl Library {
                 return Err(format!("نام نامعتبر در زباله: {name}"));
             }
         }
-        let mut purged = 0usize;
+        let mut outcome = BatchOutcome::default();
         let mut seen: HashSet<String> = HashSet::new();
         for name in trash_names {
             if !seen.insert(name.clone()) {
@@ -1660,24 +1720,56 @@ impl Library {
             }
             // An entry counts once when either its trash file
             // or its sidecar was removed, so sidecar-less and
-            // file-less entries purge (and count) too.
-            let mut removed = std::fs::remove_file(trash_dir.join(name)).is_ok();
+            // file-less entries purge (and count) too. A removal
+            // that fails for any reason other than "not there"
+            // leaves part of the entry behind, so the entry is
+            // reported as failed rather than done-and-failed.
+            let mut removed = false;
+            let mut failure: Option<String> = None;
+            let mut note_removal = |result: std::io::Result<()>,
+                                      removed: &mut bool,
+                                      failure: &mut Option<String>| {
+                match result {
+                    Ok(()) => *removed = true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        if failure.is_none() {
+                            *failure = Some(err_text(e));
+                        }
+                    }
+                }
+            };
+            note_removal(
+                std::fs::remove_file(trash_dir.join(name)),
+                &mut removed,
+                &mut failure,
+            );
             let sidecar = meta_dir.join(format!("{name}.json"));
-            if std::fs::remove_file(&sidecar).is_ok() {
-                removed = true;
-            }
-            if removed {
-                purged += 1;
+            note_removal(
+                std::fs::remove_file(&sidecar),
+                &mut removed,
+                &mut failure,
+            );
+            match failure {
+                Some(message) => outcome.failed.push(BatchFailure {
+                    name: name.clone(),
+                    message,
+                }),
+                None if removed => outcome.done += 1,
+                None => outcome.failed.push(BatchFailure {
+                    name: name.clone(),
+                    message: "در زباله پیدا نشد".to_string(),
+                }),
             }
         }
-        let tx = conn.transaction().map_err(err_text)?;
-        db::log(&tx, "purge_trash", &format!("{purged} files")).map_err(err_text)?;
-        tx.commit().map_err(err_text)?;
-        Ok(purged)
+        // Best-effort: the deletions already happened, so a
+        // failed log write must not reclassify them as an error.
+        let _ = db::log(conn, "purge_trash", &format!("{} files", outcome.done));
+        Ok(outcome)
     }
 
     /// Permanently delete everything currently in the trash.
-    pub fn empty_trash(&self, conn: &mut Connection) -> Result<usize, String> {
+    pub fn empty_trash(&self, conn: &mut Connection) -> Result<BatchOutcome, String> {
         let names: Vec<String> = self
             .list_trash()
             .into_iter()
@@ -2662,7 +2754,8 @@ mod tests {
         let victim = files.first().unwrap().clone();
 
         let moved = lib.delete_files(&mut conn, &[victim.id]).unwrap();
-        assert_eq!(moved, 1);
+        assert_eq!(moved.done, 1);
+        assert!(moved.failed.is_empty());
         assert_eq!(lib.summary(&conn).unwrap().total, (files.len() - 1) as i64);
 
         let trash = lib.list_trash();
@@ -2672,7 +2765,8 @@ mod tests {
         assert!(dir.join("files/.trash").join(&trash_name).is_file());
 
         let restored = lib.restore_trash(&mut conn, &[trash_name.clone()]).unwrap();
-        assert_eq!(restored, 1);
+        assert_eq!(restored.done, 1);
+        assert!(restored.failed.is_empty());
         assert!(lib.list_trash().is_empty());
         let after = lib.list_files(&conn).unwrap();
         assert_eq!(after.len(), files.len());
@@ -2688,7 +2782,8 @@ mod tests {
         let trash2 = lib.list_trash();
         assert_eq!(trash2.len(), 1);
         let purged = lib.purge_trash(&mut conn, &[trash2[0].trash_name.clone()]).unwrap();
-        assert_eq!(purged, 1);
+        assert_eq!(purged.done, 1);
+        assert!(purged.failed.is_empty());
         assert!(lib.list_trash().is_empty());
         assert!(!dir.join("files/.trash").join(&trash2[0].trash_name).exists());
 
@@ -2975,7 +3070,7 @@ mod tests {
 
         // A legitimate purge still works after the refusal.
         let trash_name = lib.list_trash()[0].trash_name.clone();
-        assert_eq!(lib.purge_trash(&mut conn, &[trash_name]).unwrap(), 1);
+        assert_eq!(lib.purge_trash(&mut conn, &[trash_name]).unwrap().done, 1);
         assert!(lib.list_trash().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3068,7 +3163,11 @@ mod tests {
             .join(format!("{}.json", bad.stored_name));
         std::fs::create_dir_all(&blocked_sidecar).unwrap();
 
-        assert!(lib.delete_files(&mut conn, &[good.id, bad.id]).is_err());
+        let outcome = lib.delete_files(&mut conn, &[good.id, bad.id]).unwrap();
+        assert_eq!(outcome.done, 1);
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!(outcome.failed[0].name, bad.original_name);
+        assert!(!outcome.failed[0].message.is_empty());
 
         // The good file completed: row gone, trash file and
         // sidecar in place.
@@ -3153,9 +3252,12 @@ mod tests {
             .unwrap();
 
         // Bad entry first: the batch continues with the good one.
-        assert!(lib
+        let outcome = lib
             .restore_trash(&mut conn, &[bad_trash.clone(), good_trash.clone()])
-            .is_err());
+            .unwrap();
+        assert_eq!(outcome.done, 1);
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!(outcome.failed[0].name, bad_trash);
         assert_eq!(lib.summary(&conn).unwrap().total, total_before + 1);
         // Failed entry: trash file and sidecar untouched, no row.
         assert!(dir.join("files/.trash").join(&bad_trash).is_file());
@@ -3389,11 +3491,55 @@ mod tests {
         assert!(entries.iter().any(|e| e.trash_name == "000777.txt"));
 
         // Emptying the trash removes both kinds of entry.
-        assert_eq!(lib.empty_trash(&mut conn).unwrap(), 2);
+        let outcome = lib.empty_trash(&mut conn).unwrap();
+        assert_eq!(outcome.done, 2);
+        assert!(outcome.failed.is_empty());
         assert!(lib.list_trash().is_empty());
         assert!(!dir.join("files/.trash").join(&trash_name).exists());
         assert!(!dir.join("files/.trash/000777.txt").exists());
         assert!(!sidecar_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn purge_reports_blocked_entry_and_continues() {
+        let dir = std::env::temp_dir().join(format!(
+            "darspack-purgepartial-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = Library::new(dir.clone());
+        let mut conn = lib.connect().unwrap();
+        lib.seed_sample(&mut conn).unwrap();
+        let files = lib.list_files(&conn).unwrap();
+        lib.delete_files(&mut conn, &[files[0].id, files[1].id])
+            .unwrap();
+        let trash = lib.list_trash();
+        assert_eq!(trash.len(), 2);
+        let blocked = trash[0].trash_name.clone();
+        let free = trash[1].trash_name.clone();
+
+        // A directory where the first entry's sidecar belongs
+        // makes that entry's removal fail after its trash file
+        // is gone; the other entry still purges.
+        let blocked_sidecar = dir
+            .join("files/.trash_meta")
+            .join(format!("{blocked}.json"));
+        std::fs::remove_file(&blocked_sidecar).unwrap();
+        std::fs::create_dir_all(&blocked_sidecar).unwrap();
+
+        let outcome = lib
+            .purge_trash(&mut conn, &[blocked.clone(), free.clone()])
+            .unwrap();
+        assert_eq!(outcome.done, 1);
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!(outcome.failed[0].name, blocked);
+        assert!(!outcome.failed[0].message.is_empty());
+        assert!(!dir.join("files/.trash").join(&free).exists());
+        assert!(!dir
+            .join("files/.trash_meta")
+            .join(format!("{free}.json"))
+            .exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
