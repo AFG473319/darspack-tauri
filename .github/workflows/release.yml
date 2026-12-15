@@ -1,6 +1,6 @@
-name: Release
+﻿name: Release
 
-# Tag push (v0.1.0, v0.2.0-beta.1, …): run the same checks and builds as
+# Tag push (v0.1.0, v0.2.0-beta.1, â€¦): run the same checks and builds as
 # CI, then publish a GitHub Release for the tag with the Windows and
 # Linux assets attached and a combined SHA256SUMS.txt.
 #
@@ -15,22 +15,22 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Build only — do not publish a release'
+        description: 'Build only â€” do not publish a release'
         type: boolean
         default: true
         required: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
 
@@ -50,7 +50,7 @@ jobs:
         run: npm run build
 
       - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Install Tauri Linux prerequisites
         run: |
@@ -77,14 +77,14 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
 
       - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Install frontend dependencies
         run: npm install --no-audit --no-fund
@@ -119,7 +119,7 @@ jobs:
           Get-ChildItem dist-release | Select-Object Name, Length
 
       - name: Upload Windows assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: darspack-windows
           path: dist-release/*
@@ -131,14 +131,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
 
       - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Install Tauri Linux prerequisites
         run: |
@@ -173,7 +173,7 @@ jobs:
           ls -lh dist-release
 
       - name: Upload Linux assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: darspack-linux
           path: dist-release/*
@@ -185,9 +185,11 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - name: Download all build assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: darspack-*
           path: dist-assets
@@ -205,19 +207,20 @@ jobs:
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
       - name: Publish the GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           name: DarsPack ${{ steps.version.outputs.version }}
           files: dist-assets/*
           fail_on_unmatched_files: true
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-beta.') || contains(github.ref_name, '-alpha.') || contains(github.ref_name, '-rc.') }}
           body: |
-            درس‌پک — نسخهٔ ${{ github.ref_name }}
+            Ø¯Ø±Ø³â€ŒÙ¾Ú© â€” Ù†Ø³Ø®Ù‡Ù” ${{ github.ref_name }}
 
-            DarsPack — ${{ github.ref_name }}
+            DarsPack â€” ${{ github.ref_name }}
 
-            - `DarsPack-windows.zip` / Setup `.exe` / `.msi` — Windows (ویندوز)
-            - `.deb` / `.AppImage` / `DarsPack-linux.tar.gz` — Linux (لینوکس)
-            - `SHA256SUMS.txt` — checksums for every file above
+            - `DarsPack-windows.zip` / Setup `.exe` / `.msi` â€” Windows (ÙˆÛŒÙ†Ø¯ÙˆØ²)
+            - `.deb` / `.AppImage` / `DarsPack-linux.tar.gz` â€” Linux (Ù„ÛŒÙ†ÙˆÚ©Ø³)
+            - `SHA256SUMS.txt` â€” checksums for every file above
 
             Not code-signed yet: Windows SmartScreen may warn on first run.
