@@ -607,16 +607,22 @@ export default function App() {
     return ok;
   };
 
-  const handleExportPackage = async (ids: number[]): Promise<void> => {
+  const handleExportPackage = async (ids: number[]): Promise<boolean> => {
     try {
       const info = await api.exportPackage(ids);
       if (info) {
+        const missing =
+          info.missingCount > 0
+            ? ` · ${t.failedTitle}: ${formatCount(info.missingCount, fa)}`
+            : '';
         pushToast(
-          `${t.saved} · ${formatCount(info.count, fa)} · ${info.manifestSha256.slice(0, 12)}…`,
+          `${t.saved} · ${formatCount(info.count, fa)} · ${info.manifestSha256.slice(0, 12)}…${missing}`,
         );
       }
+      return true;
     } catch (e) {
       pushToast(errMsg(e), 'error');
+      return false;
     }
   };
 

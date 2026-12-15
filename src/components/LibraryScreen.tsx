@@ -74,7 +74,7 @@ export default function LibraryScreen({
   onVerifyPackage: () => void;
   onImportPackage: () => void;
   onExportBackup: () => void;
-  onExportPackage: (ids: number[]) => Promise<void>;
+  onExportPackage: (ids: number[]) => Promise<boolean>;
   onNavigate: (v: ViewId) => void;
   query: string;
   setQuery: (q: string) => void;

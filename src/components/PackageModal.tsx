@@ -1,7 +1,7 @@
 // Export a درس‌پک package (خروجی بسته): the whole library, or an exam
 // revision pack (بسته‌ی شب امتحان) filtered by subject and kind with a
 // per-file checklist. The save dialog opens after confirming here.
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { motion } from 'motion/react';
 import Icon from './Icon';
 import { KindTile } from './ui';
@@ -12,6 +12,8 @@ import type { Strings } from '../i18n';
 import type { FileKind, LibraryFile, SubjectCount } from '../lib/types';
 
 type Mode = 'all' | 'exam';
+
+const DEFAULT_EXAM_KINDS: FileKind[] = ['جزوه', 'نمونه‌سوال', 'کاربرگ'];
 
 export default function PackageModal({
   t,
@@ -26,16 +28,19 @@ export default function PackageModal({
   files: LibraryFile[];
   subjects: SubjectCount[];
   onClose: () => void;
-  onExport: (ids: number[]) => Promise<void>;
+  onExport: (ids: number[]) => Promise<boolean>;
 }) {
   const [mode, setMode] = useState<Mode>('all');
   const [examSubject, setExamSubject] = useState<string>('all');
   const [examKinds, setExamKinds] = useState<Set<FileKind>>(
-    () => new Set<FileKind>(['جزوه', 'نمونه‌سوال', 'کاربرگ']),
+    () => new Set<FileKind>(DEFAULT_EXAM_KINDS),
   );
-  const [examChecked, setExamChecked] = useState<Set<number>>(
-    () => new Set(files.map((f) => f.id)),
-  );
+  const [examChecked, setExamChecked] = useState<Set<number>>(() => {
+    const kinds = new Set<FileKind>(DEFAULT_EXAM_KINDS);
+    return new Set(
+      files.filter((f) => kinds.has(f.kind ?? 'سایر')).map((f) => f.id),
+    );
+  });
   const [saving, setSaving] = useState(false);
 
   const filtered = useMemo<LibraryFile[]>(
@@ -48,10 +53,26 @@ export default function PackageModal({
     [files, examSubject, examKinds],
   );
 
+  // The checklist only ever covers the filtered rows, so ids hidden by
+  // the subject/kind filters are dropped from the checked set as soon
+  // as the filters change and can never be exported.
+  useEffect(() => {
+    const visibleIds = new Set(filtered.map((f) => f.id));
+    setExamChecked((prev) => {
+      let changed = false;
+      const next = new Set<number>();
+      for (const id of prev) {
+        if (visibleIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [filtered]);
+
   const exportIds = useMemo<number[]>(() => {
     if (mode === 'all') return files.map((f) => f.id);
-    return files.filter((f) => examChecked.has(f.id)).map((f) => f.id);
-  }, [mode, files, examChecked]);
+    return filtered.filter((f) => examChecked.has(f.id)).map((f) => f.id);
+  }, [mode, files, filtered, examChecked]);
 
   const toggleKind = (k: FileKind): void => {
     setExamKinds((prev) => {
@@ -74,8 +95,12 @@ export default function PackageModal({
   const handleExport = async (): Promise<void> => {
     setSaving(true);
     try {
-      await onExport(exportIds);
-      onClose();
+      const ok = await onExport(exportIds);
+      if (ok) {
+        onClose();
+      } else {
+        setSaving(false);
+      }
     } catch {
       setSaving(false);
     }
