@@ -8,6 +8,7 @@ import SubjectField from './SubjectField';
 import { KINDS } from '../theme';
 import { latinDigits, persianDigits } from '../lib/normalize';
 import { errorMessage, type SaveFailure } from '../lib/sequential-save';
+import { parsePositiveIntField } from '../lib/metadata';
 import type { Strings } from '../i18n';
 import type { FileKind } from '../lib/types';
 
@@ -19,13 +20,6 @@ export type BulkFields = {
   schoolYear?: string | null;
   tags?: string[];
 };
-
-function parsePositiveInt(text: string): number | null {
-  const digits = latinDigits(text).trim();
-  if (!digits) return null;
-  const n = Number.parseInt(digits, 10);
-  return Number.isFinite(n) && n > 0 ? n : null;
-}
 
 function parseTags(text: string): string[] {
   return String(text ?? '')
@@ -67,11 +61,35 @@ export default function BulkEditModal({
   const handleApply = async (): Promise<void> => {
     setSaving(true);
     setSaveErrors([]);
+    const fields: BulkFields = {};
+    const messages: string[] = [];
+    if (useChapter) {
+      const parsed = parsePositiveIntField(chapter);
+      if (!parsed.ok) {
+        messages.push(`${t.chapter} ${t.invalidPositiveInt}`);
+      } else if (parsed.value === null) {
+        messages.push(`${t.chapter}: ${t.positiveIntRequired}`);
+      } else {
+        fields.chapter = parsed.value;
+      }
+    }
+    if (useLesson) {
+      const parsed = parsePositiveIntField(lesson);
+      if (!parsed.ok) {
+        messages.push(`${t.lesson} ${t.invalidPositiveInt}`);
+      } else if (parsed.value === null) {
+        messages.push(`${t.lesson}: ${t.positiveIntRequired}`);
+      } else {
+        fields.lesson = parsed.value;
+      }
+    }
+    if (messages.length > 0) {
+      setSaveErrors([{ id: 0, name: '', message: messages.join(fa ? '؛ ' : '; ') }]);
+      setSaving(false);
+      return;
+    }
     try {
-      const fields: BulkFields = {};
       if (useSubject) fields.subjectName = subject.trim();
-      if (useChapter) fields.chapter = parsePositiveInt(chapter);
-      if (useLesson) fields.lesson = parsePositiveInt(lesson);
       if (useKind) fields.kind = kind;
       if (useYear) fields.schoolYear = year.trim() || null;
       if (useTags) fields.tags = parseTags(tagsText);
