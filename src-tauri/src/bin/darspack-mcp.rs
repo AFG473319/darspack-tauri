@@ -23,8 +23,7 @@ use darspack_lib::core::search;
 use darspack_lib::core::settings::{platform_config_dir, AppSettings};
 use darspack_lib::core::suggest;
 use rusqlite::{params, Connection, OptionalExtension};
-use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use serde_json::{json, Value};
 use std::io::{BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
