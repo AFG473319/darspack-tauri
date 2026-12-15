@@ -3,7 +3,7 @@
 // Everything is actionable: per-row restore, multi-select with restore
 // or permanent purge of the selection, and clear-all (empty trash).
 // Permanent operations always ask twice (the button arms itself first).
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import Icon from './Icon';
 import { KindBadge } from './ui';
@@ -34,16 +34,48 @@ export default function TrashScreen({
   const [confirmEmpty, setConfirmEmpty] = useState(false);
   const [confirmPurge, setConfirmPurge] = useState(false);
   const [busy, setBusy] = useState(false);
-  const timers = useRef<number[]>([]);
+  const purgeTimer = useRef<number | undefined>(undefined);
+  const emptyTimer = useRef<number | undefined>(undefined);
 
-  useEffect(() => {
-    const list = timers.current;
-    return () => list.forEach((id) => window.clearTimeout(id));
+  const clearConfirmTimers = useCallback((): void => {
+    if (purgeTimer.current) window.clearTimeout(purgeTimer.current);
+    if (emptyTimer.current) window.clearTimeout(emptyTimer.current);
+    purgeTimer.current = undefined;
+    emptyTimer.current = undefined;
   }, []);
 
-  const armThen = (setter: (v: boolean) => void): void => {
-    setter(true);
-    timers.current.push(window.setTimeout(() => setter(false), 3000));
+  const resetConfirmations = useCallback((): void => {
+    clearConfirmTimers();
+    setConfirmPurge(false);
+    setConfirmEmpty(false);
+  }, [clearConfirmTimers]);
+
+  useEffect(() => {
+    return () => clearConfirmTimers();
+  }, [clearConfirmTimers]);
+
+  // An armed confirmation only covers the selection and entries it was
+  // armed for; changing either one disarms both confirmations.
+  useEffect(() => {
+    resetConfirmations();
+  }, [checked, entries, resetConfirmations]);
+
+  const armPurge = (): void => {
+    if (purgeTimer.current) window.clearTimeout(purgeTimer.current);
+    setConfirmPurge(true);
+    purgeTimer.current = window.setTimeout(() => {
+      purgeTimer.current = undefined;
+      setConfirmPurge(false);
+    }, 3000);
+  };
+
+  const armEmpty = (): void => {
+    if (emptyTimer.current) window.clearTimeout(emptyTimer.current);
+    setConfirmEmpty(true);
+    emptyTimer.current = window.setTimeout(() => {
+      emptyTimer.current = undefined;
+      setConfirmEmpty(false);
+    }, 3000);
   };
 
   const selectedNames = useMemo<string[]>(() => {
@@ -52,6 +84,8 @@ export default function TrashScreen({
   }, [entries, checked]);
 
   const toggleCheck = (trashName: string): void => {
+    if (busy) return;
+    resetConfirmations();
     setChecked((prev) => {
       const next = new Set(prev);
       if (next.has(trashName)) next.delete(trashName);
@@ -66,8 +100,7 @@ export default function TrashScreen({
       const ok = await fn();
       if (ok) {
         setChecked(new Set());
-        setConfirmEmpty(false);
-        setConfirmPurge(false);
+        resetConfirmations();
       }
     } finally {
       setBusy(false);
@@ -75,18 +108,24 @@ export default function TrashScreen({
   };
 
   const handleEmptyClick = (): void => {
+    if (busy) return;
     if (!confirmEmpty) {
-      armThen(setConfirmEmpty);
+      armEmpty();
       return;
     }
+    if (emptyTimer.current) window.clearTimeout(emptyTimer.current);
+    emptyTimer.current = undefined;
     void runBusy(onEmpty);
   };
 
   const handlePurgeClick = (): void => {
+    if (busy) return;
     if (!confirmPurge) {
-      armThen(setConfirmPurge);
+      armPurge();
       return;
     }
+    if (purgeTimer.current) window.clearTimeout(purgeTimer.current);
+    purgeTimer.current = undefined;
     void runBusy(() => onPurge(selectedNames));
   };
 
@@ -167,6 +206,7 @@ export default function TrashScreen({
                   className={`row-check ${isChecked ? 'on' : ''}`}
                   aria-label={t.selected}
                   aria-pressed={isChecked}
+                  disabled={busy}
                   onClick={() => toggleCheck(entry.trashName)}
                 >
                   {isChecked && (
@@ -242,8 +282,8 @@ export default function TrashScreen({
               className="dock-btn"
               disabled={busy}
               onClick={() => {
+                resetConfirmations();
                 setChecked(new Set());
-                setConfirmPurge(false);
               }}
             >
               <Icon name="x" size={15} />
