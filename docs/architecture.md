@@ -15,24 +15,54 @@ migration path.
 
 ```
 src/                  React frontend (TypeScript, strict)
-  components/         screens and shared widgets
-  lib/                Tauri command wrappers (+ browser-preview fallback),
-                      text formatting, i18n strings
+  App.tsx, main.tsx   top-level screens and entry point
+  theme.ts, i18n.ts   theme tokens and UI strings
+  styles.css          global styles
+  components/         LibraryScreen, DetailPane, Sidebar, TitleBar and the
+                      other screens/dialogs (ImportReviewModal, PackageModal,
+                      SettingsScreen, ShareModal, StatsScreen, HistoryScreen,
+                      TrashScreen, FeedbackModal, HelpModal, FileRow, ...)
+  lib/                Tauri command wrappers (api.ts, with browser-preview
+                      fallback), format.ts, normalize.ts, preview-scenes.ts,
+                      sample.ts, theme-context.ts, types.ts, and other
+                      shared helpers/tests beside them
   assets/fonts/       Vazirmatn (bundled, OFL)
   assets/icons/       Lucide SVGs (bundled, ISC)
+  assets/logo.png     bundled logo image
 src-tauri/
+  Cargo.toml          package manifest (main binary + darspack-mcp binary)
+  tauri.conf.json     app/bundle configuration and version
+  build.rs            Tauri build script
+  capabilities/       default capability permissions
+  icons/              bundle icons (from the DarsPack repo)
+  src/main.rs         executable entry point (calls darspack_lib::run)
   src/lib.rs          app entry: commands registration, plugins
   src/commands.rs     Tauri command handlers (thin: parse, call core, return)
+  src/lan.rs          opt-in LAN HTTP server and phone page
+  src/bin/
+    darspack-mcp.rs   headless MCP sidecar binary (stdio JSON-RPC)
   src/core/
+    mod.rs            core module list; UI-free, network-free logic
     normalize.rs      Persian match-key normalization (port of Python)
     schoolyear.rs     Jalali school-year label + leap-year cycle
     db.rs             SQLite schema (exact port), migrations, helpers
     dedup.rs          duplicate/conflict flagging (R1–R3)
     library.rs        paths, open/create, file queries, sample seeding
-  icons/              bundle icons (from the DarsPack repo)
-docs/                 this file, dependencies.md, limitations.md, ci.md
-scripts/              check_release_tag.py
-tests (frontend)      vitest specs for the JS ports (normalize, format)
+    settings.rs       settings.json loading/saving and library path
+    suggest.rs        filename-based subject/chapter/kind suggestions
+    detect.rs         content-based metadata detection from a text sample
+    pdftext.rs        minimal PDF text scanning for detect.rs
+    search.rs         catalog search with Persian match keys
+    sync.rs           LAN sync manifest and fill-blanks-only merge
+    package.rs        درس‌پک package export/verify/import and backup/restore
+    stats.rs          library statistics shared with the stats screen
+    feedback.rs       local-first feedback entries and optional online POST
+    mcp_launch.rs     resolves the darspack-mcp path and builds its setup texts
+docs/                 this file, dependencies.md, limitations.md, ci.md, mcp.md
+scripts/              check_release_tag.py (version/tag check), mcp_smoke.py
+                      (sidecar smoke test), screenshots/ (UI capture harness)
+tests (frontend)      vitest specs beside the TypeScript ports
+                      (src/lib/normalize.test.ts, src/lib/format.test.ts)
 tests (Rust)          inline #[cfg(test)] modules, mirroring Python test names
 ```
 
@@ -80,86 +110,120 @@ tests (Rust)          inline #[cfg(test)] modules, mirroring Python test names
 - **Frontend state is the library snapshot.** `open_library` +
   `list_files` return the whole catalog (snippets: subjects with counts,
   files with tags and flags). Filtering/search happen in the frontend
-  with the same normalization rules (`src/lib/normalize.js`, a port of
+  with the same normalization rules (`src/lib/normalize.ts`, a port of
   the mobile/Python match-key rules) so the UI stays instant; the Rust
   port exists so stored `name_norm` keys match either implementation.
 - **Browser preview fallback.** When the app runs outside Tauri (plain
-  `vite dev`), `src/lib/api.js` serves the same shapes from an in-memory
+  `vite dev`), `src/lib/api.ts` serves the same shapes from an in-memory
   sample dataset and says so in a visible banner. It exists for
   development and screenshots; the shipped app always talks to Rust.
 
-## Milestones
+## Feature areas
 
-1. **Shell + skeleton:** full animated UI, real catalog
-   open/create/migrate, file listing/editing metadata, sample library
-   seeding, trash listing, CI installers for Windows + Linux.
-2. **Import + trash:** native file/folder pickers,
-   copy-in + SHA-256 + duplicate skip at import, filename suggestions
-   (`core/suggest.rs`, learned token→subject votes recorded on confirmed
-   edits), classification review dialog — the subject is only ever
-   applied from that review, never at import. Trash: delete-to-trash
-   with metadata sidecars, restore, empty.
-3. **Packages + backup:** `core/package.rs` — export
-   (whole library, selection, or exam-pack filter), verify (manifest
-   size guard, per-file size/SHA-256, extras detection), package import
-   (manifest metadata pre-fill only), full-library backup (VACUUM INTO
-   snapshot + stored-name package + restore guide) and restore into an
-   empty folder (verify-first, zip-slip guarded) which then becomes the
-   configured library via `core/settings.rs`.
-4. **LAN + sync:** `lan.rs` — tiny_http server bound
-   only while sharing is on, per-session 6-digit PIN with rolling
-   lockout, optional 30-minute auto-stop (armed by default, can be
-   turned off for the session before starting or while running);
-   the embedded single-page phone client;
-   the Python §6 browser endpoints (`/api/search`, `/api/subjects`,
-   `/api/file/<id>` with Range resume, `/api/upload`) plus the mobile
-   sync family (`/api/sync-manifest`, `/api/sync-upload`,
-   `/api/sync-meta`) with fill-blanks-only merging in `core/sync.rs`;
-   search itself ported to `core/search.rs`. Uploaded bodies are
-   staged under the sender's filename and imported rows keep that
-   exact name (never the staging temp name).
-5. **Content detection:** `core/pdftext.rs` (zero-
-   dependency PDF stream/title scanner, FlateDecode via `flate2`) and
-   `core/detect.rs` (Python-scored subject/chapter/lesson/kind
-   evidence from a bounded text sample: PDF title+streams, Office XML
-   parts, plain text). Opt-in via settings; confident text values are
-   stored like filename hints, the detected subject only ever reaches
-   the review dialog as a confidence-labelled suggestion. Desktop and
-   package imports only, like the Python app. The same milestone adds
-   the Rust Jalali conversion used to stamp school years.
-6. **MCP server:** `src/bin/darspack-mcp.rs` — a
-   headless stdio JSON-RPC 2.0 binary (16 tools, same names/shapes as
-   the Python server), bundled beside the app through the package's
-   second `src/bin` target — the Tauri CLI bundles every bin target
-   of the package, so the sidecar needs no extra bundler entry
-   (declaring the same file under `bundle.externalBin` as well would
-   install it twice and fail MSI packaging).
-   `core/mcp_launch.rs` resolves the sidecar path and the configured
-   library once and builds the setup prompt and client configs shared
-   by the help window and the CLI: `--selftest` prints a
-   side-effect-free health report, `--print-config` prints
-   ready-to-paste client configs, and `--print-agent-prompt` prints
-   the one-prompt setup text. The help window (F1) copies that same
-   text with this machine's paths already filled in.
-7. **Polish:** statistics + activity-history screens,
-   in-app help center (agent setup prompt and shortcuts), local-first
-   feedback (`feedback.jsonl` + pending queue, opt-in online POST from
-   an async command), keyboard shortcuts (Ctrl+F/O/E, Delete, F1, F5,
-   Esc), sortable list, drag-and-drop import, and library relocation
-   (copy + SHA-256 verification before switching the configured path).
-8. **Visual redesign:** the shell reads as a student's notebook rather
-   than a dashboard — a bookmark spine for navigation, a ruled file
-   page, ink kind-stamps, a ledger strip for statistics, paper sheets
-   for dialogs, and a single Vazirmatn type scale. Motion only answers
-   actions; the four colour families remain.
-9. **Rounded shell + themed title bar:** one soft radius language
-   (pill buttons/chips, boxed inputs, generously rounded sheets and
-   cards) replaces the sharp corners; the window runs frameless with
-   a custom title bar drawn from the active theme tokens (drag
-   region plus minimize/maximize/close, permission-scoped in
-   `capabilities/default.json`); a persistent banner mirrors the
-   Python app's LAN indicator while sharing is on, with the
-   auto-off countdown fed by `LanInfo.expiresAt` when armed; the share dialog
-   lays PIN, addresses and QR side by side so it fits without
-   scrolling. The MCP sidecar is smoke-tested over real stdio in
-   every CI build job (`scripts/mcp_smoke.py`).
+### Shell and catalog
+
+Full animated UI, real catalog open/create/migrate, file
+listing/editing metadata, sample library seeding, trash listing, and
+CI installers for Windows + Linux.
+
+### Import and trash
+
+Native file/folder pickers, copy-in + SHA-256 + duplicate skip at
+import, filename suggestions (`core/suggest.rs`, learned
+token→subject votes recorded on confirmed edits), and a classification
+review dialog — the subject is only ever applied from that review,
+never at import. Trash: delete-to-trash with metadata sidecars,
+restore, empty.
+
+### Packages and backup
+
+`core/package.rs` — export (whole library, selection, or exam-pack
+filter), verify (manifest size guard, per-file size/SHA-256, extras
+detection), package import (manifest metadata pre-fill only),
+full-library backup (VACUUM INTO snapshot + stored-name package +
+restore guide, including the trash files with their sidecars and
+the feedback files at the library root) and restore into an empty
+folder (verify-first, member sizes checked before extraction,
+plain single-component member names only) which then becomes the
+configured library via `core/settings.rs`. Export hashes the bytes
+actually written, so a package always matches its own manifest.
+
+### LAN sharing and phone sync
+
+`lan.rs` — a tiny_http server bound only while sharing is on,
+per-session 6-digit PIN (from the OS random source) with
+per-address and session-wide failure budgets, optional 30-minute
+auto-stop (armed by default, can be turned off for the session
+before starting or while running; the deadline and the stop flag
+are enforced in the request path, so steady traffic cannot keep
+sharing alive and in-flight downloads end when sharing stops); the
+embedded single-page phone client;
+the Python §6 browser endpoints (`/api/search`, `/api/subjects`,
+`/api/file/<id>` with Range resume, `/api/upload`) plus the phone
+sync endpoints (`/api/sync-manifest`, `/api/sync-upload`,
+`/api/sync-meta`) with fill-blanks-only merging in `core/sync.rs`;
+search itself ported to `core/search.rs`. Uploaded bodies are staged
+under the sender's filename and imported rows keep that exact name
+(never the staging temp name).
+
+### Content detection
+
+`core/pdftext.rs` (zero-dependency PDF stream/title scanner,
+FlateDecode via `flate2`) and `core/detect.rs` (Python-scored
+subject/chapter/lesson/kind evidence from a bounded text sample: PDF
+title+streams, Office XML parts, plain text). Opt-in via settings;
+confident text values are stored like filename hints, the detected
+subject only ever reaches the review dialog as a
+confidence-labelled suggestion. Desktop and package imports only,
+like the Python app. School-year stamping uses the Rust Jalali
+conversion in `core/schoolyear.rs`.
+
+### MCP server
+
+`src/bin/darspack-mcp.rs` — a headless stdio JSON-RPC 2.0 binary
+(16 tools, same names/shapes as the Python server), bundled beside
+the app through the package's second `src/bin` target — the Tauri CLI
+bundles every bin target of the package, so the sidecar needs no
+extra bundler entry (declaring the same file under
+`bundle.externalBin` as well would install it twice and fail MSI
+packaging). `core/mcp_launch.rs` resolves the sidecar path and the
+configured library once and builds the setup prompt and client
+configs shared by the help window and the CLI: `--selftest` prints a
+side-effect-free health report, `--print-config` prints
+ready-to-paste client configs, and `--print-agent-prompt` prints the
+one-prompt setup text. The help window (F1) copies that same text
+with this machine's paths already filled in.
+
+### Statistics, history, help, and feedback
+
+Statistics + activity-history screens, in-app help center (MCP setup
+prompt and shortcuts), local-first feedback (`feedback.jsonl` +
+pending queue, opt-in online POST from an async command), keyboard
+shortcuts (Ctrl+F/O/E, Delete, F1, F5, Esc), sortable list,
+drag-and-drop import, and library relocation (copy + SHA-256
+verification before switching the configured path).
+
+### Visual design
+
+The shell reads as a notebook rather than a dashboard — a bookmark
+spine for navigation, a ruled file page, ink kind-stamps, a ledger
+strip for statistics, paper sheets for dialogs, and a single
+Vazirmatn type scale. Motion only answers actions; the four colour
+families remain.
+
+### Rounded shell and themed title bar
+
+One soft radius language (pill buttons/chips, boxed inputs, generously
+rounded sheets and cards) replaces the sharp corners; the window runs
+frameless with a custom title bar drawn from the active theme tokens
+(drag region plus minimize/maximize/close, permission-scoped in
+`capabilities/default.json`; the webview additionally runs under a
+restrictive Content Security Policy — self-only scripts and styles,
+inline style attributes only, no objects or framing — so page
+content stays separate from the command surface); a persistent
+banner mirrors the Python
+app's LAN indicator while sharing is on, with the auto-off countdown
+fed by `LanInfo.expiresAt` when armed; the share dialog lays PIN,
+addresses and QR side by side so it fits without scrolling. The MCP
+sidecar is smoke-tested over real stdio in the CI check and build
+jobs (`scripts/mcp_smoke.py`).

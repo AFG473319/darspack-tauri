@@ -2,13 +2,13 @@
 
 Honest list, updated whenever a real flaw is found.
 
-## Milestone 2 (import + trash) — status
+## Feature status
 
-- **Import is wired:** native multi-file and folder pickers, copy-in +
-  SHA-256 at import, duplicates skipped (recorded in `import_skips`),
-  filename suggestions, and a classification review dialog. Not yet:
-  the Python app's «keep anyway» override for a skipped duplicate, and
-  opt-in content detection (reading the file's first pages).
+- **Import and trash are wired:** native multi-file and folder
+  pickers, copy-in + SHA-256 at import, duplicates skipped (recorded
+  in `import_skips`), filename suggestions, and a classification
+  review dialog. Not yet: the Python app's «keep anyway» override for
+  a skipped duplicate. Opt-in content detection is covered below.
 - **The school year stamped at a desktop import is computed by the
   frontend** (webview Persian calendar) and passed to the core.
 - **Packages and backup are wired** (export/verify/import, exam packs,

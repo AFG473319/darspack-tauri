@@ -8,9 +8,9 @@
 
 </div>
 
-DarsPack is a desktop app for Windows and Linux, made for Iranian middle-school students. It organises class notes (جزوه), sample exams (نمونه‌سوال) and worksheets (کاربرگ) by subject, chapter and kind in a library the app itself manages. This repository is the Tauri rewrite (Rust core + React frontend); it reads the exact same library format as the original Python app, so existing libraries open unchanged.
+DarsPack is a desktop app for Windows and Linux, made for Iranian middle-school use. It organises class notes (جزوه), sample exams (نمونه‌سوال) and worksheets (کاربرگ) by subject, chapter and kind in a library the app itself manages. This repository is the Tauri rewrite (Rust core + React frontend); it reads the exact same library format as the original Python app, so existing libraries open unchanged. A new reader does not need that background: install the app, create or open a library folder, import files, confirm each file's subject, chapter and kind in the review step, then find files again with search and filters.
 
-> **Status:** import is in — native file/folder pickers, copy-in with duplicate detection, classification review, trash with restore — over a real catalog core that shares the original app's library format (in its own separate folder by default). Packages and phone sync land in the following milestones; see [`docs/limitations.md`](docs/limitations.md) for the honest list.
+> **Status:** import, packages, and phone sync over the local network are shipped — native file/folder pickers, copy-in with duplicate detection, classification review, trash with restore, package export/verify/import and backup/restore, LAN sharing with a phone page and sync endpoints, opt-in content detection, and the `darspack-mcp` sidecar — over a real catalog core that shares the original app's library format (in its own separate folder by default). See [`docs/limitations.md`](docs/limitations.md) for the honest list.
 
 ## Highlights
 
@@ -43,7 +43,7 @@ CI is the source of truth for checks — every push and pull request is verified
 | [`docs/dependencies.md`](docs/dependencies.md) | Every dependency: what, why, licence, size |
 | [`docs/limitations.md`](docs/limitations.md) | Known limitations and what's not built yet |
 | [`docs/ci.md`](docs/ci.md) | CI jobs and the tag-based release process |
-| [`docs/mcp.md`](docs/mcp.md) | Setting up the MCP server for AI agents |
+| [`docs/mcp.md`](docs/mcp.md) | Setting up the MCP server |
 
 ## License
 

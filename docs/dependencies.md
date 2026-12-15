@@ -19,12 +19,12 @@ installed in CI.
 | `rusqlite` + `bundled` | SQLite catalog, byte-compatible with the Python app's `catalog.db`; `bundled` compiles SQLite from source so the build needs no system library | MIT | measured in CI |
 | `chrono` | ISO timestamps for `imported_at` / activity log | MIT / Apache-2.0 | measured in CI |
 | `sha2` | SHA-256 content hashing — the dedup key, same as the Python app | MIT / Apache-2.0 | measured in CI |
-| `tauri-plugin-dialog` 2.x | Native open-file/open-folder pickers for import (milestone 2) | MIT / Apache-2.0 | measured in CI |
-| `zip` 2.x | درس‌پک package export/verify/import and full-library backup ZIPs (milestone 3); format-compatible with the Python app's `zipfile` archives | MIT | measured in CI |
-| `tiny_http` 0.12 | The opt-in LAN HTTP server (phone browser client + mobile sync endpoints, milestone 4) | MIT / Apache-2.0 | measured in CI |
+| `tauri-plugin-dialog` 2.x | Native open-file/open-folder pickers for import | MIT / Apache-2.0 | measured in CI |
+| `zip` 2.x | درس‌پک package export/verify/import and full-library backup ZIPs; format-compatible with the Python app's `zipfile` archives | MIT | measured in CI |
+| `tiny_http` 0.12 | The opt-in LAN HTTP server (phone browser client + phone sync endpoints) | MIT / Apache-2.0 | measured in CI |
 | `qrcode` 0.14 | QR code in the LAN share window (phone address, no PIN inside) | MIT / Apache-2.0 | measured in CI |
-| `flate2` 1.x | Inflating PDF content streams for the zero-dependency text scanner (content detection, milestone 5) | MIT / Apache-2.0 | measured in CI |
-| `reqwest` 0.12 | Optional online feedback POST, only from an async command with an 8-second timeout (polish milestone) | MIT / Apache-2.0 | measured in CI |
+| `flate2` 1.x | Inflating PDF content streams for the zero-dependency text scanner (content detection) | MIT / Apache-2.0 | measured in CI |
+| `reqwest` 0.12 | Optional online feedback POST, only from an async command with an 8-second timeout | MIT / Apache-2.0 | measured in CI |
 | `tokio` 1.x (`macros`, `rt`) | Runtime for the async feedback command (Tauri's own async runtime) | MIT | measured in CI |
 
 ## npm packages (`package.json`, installed in CI only)
@@ -34,7 +34,7 @@ installed in CI.
 | `react`, `react-dom` | The frontend UI | MIT | measured in CI |
 | `motion` (Motion for React) | Component/page animation: springs, layout transitions, staggered entrances — the «alive» feel | MIT | measured in CI |
 | `@tauri-apps/api` | Frontend ↔ Rust command bridge | MIT / Apache-2.0 | measured in CI |
-| `@tauri-apps/plugin-dialog` | Native open-file/open-folder pickers for import (milestone 2) | MIT / Apache-2.0 | measured in CI |
+| `@tauri-apps/plugin-dialog` | Native open-file/open-folder pickers for import | MIT / Apache-2.0 | measured in CI |
 | `@tauri-apps/cli` (dev) | `tauri build` / `tauri dev` in CI | MIT / Apache-2.0 | measured in CI |
 | `vite` + `@vitejs/plugin-react` (dev) | Frontend dev server and production build | MIT | measured in CI |
 | `vitest` (dev) | Frontend unit tests (normalize/format ports) | MIT | measured in CI |
@@ -54,7 +54,7 @@ installed in CI.
 
 Copied from the DarsPack repository.
 
-## Planned (not yet added — entry first when their milestone comes)
+## Planned (not yet added)
 
 | Package | Why | Licence |
 |---|---|---|
