@@ -17,6 +17,7 @@ import BulkEditModal, { type BulkFields } from './components/BulkEditModal';
 import PackageModal from './components/PackageModal';
 import VerifyModal from './components/VerifyModal';
 import ShareModal from './components/ShareModal';
+import LanBanner from './components/LanBanner';
 import StatsScreen from './components/StatsScreen';
 import HistoryScreen from './components/HistoryScreen';
 import HelpModal from './components/HelpModal';
@@ -26,7 +27,7 @@ import { ThemeContext, type ThemeContextValue } from './lib/theme-context';
 import { KIND_COLORS, tokensFor, type FamilyId, type PaletteMode } from './theme';
 import { stringsFor, type Lang, type Strings } from './i18n';
 import * as api from './lib/api';
-import { currentSchoolYear, formatCount, formatRemaining } from './lib/format';
+import { currentSchoolYear, formatCount } from './lib/format';
 import { summarizeBatchFailures } from './lib/batch';
 import { runSequentially, type SaveFailure } from './lib/sequential-save';
 import type {
@@ -155,7 +156,6 @@ export default function App() {
   // stays visible (and countable) no matter which screen is showing.
   const [lanInfo, setLanInfo] = useState<LanInfo | null>(null);
   const [lanBusy, setLanBusy] = useState(false);
-  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
 
   const t: Strings = useMemo(() => stringsFor(lang), [lang]);
   const fa = lang === 'fa';
@@ -231,16 +231,6 @@ export default function App() {
   const lanRunning = lanInfo?.running ?? false;
   const lanExpiresAt = lanInfo?.expiresAt ?? null;
   const lanAutoStop = lanInfo?.autoStop ?? true;
-
-  // One-second tick so the auto-off countdown visibly counts.
-  useEffect(() => {
-    if (!lanRunning || !lanAutoStop) return undefined;
-    const id = window.setInterval(
-      () => setNowSec(Math.floor(Date.now() / 1000)),
-      1000,
-    );
-    return () => window.clearInterval(id);
-  }, [lanRunning, lanAutoStop]);
 
   const handleLanStop = async (): Promise<void> => {
     setLanBusy(true);
@@ -884,39 +874,15 @@ export default function App() {
             )}
 
             {lanRunning && (
-              <div className="lan-banner" role="status">
-                <span className="lan-pulse" aria-hidden="true" />
-                <span className="lan-banner-text">
-                  <strong>{t.lanOnBanner}</strong>
-                  {lanExpiresAt != null ? (
-                    <span>
-                      {t.lanAutoOff}{' '}
-                      <span className="mono">
-                        {formatRemaining(lanExpiresAt - nowSec, fa)}
-                      </span>
-                    </span>
-                  ) : (
-                    !lanAutoStop && <span>{t.lanNoAutoOff}</span>
-                  )}
-                </span>
-                <span className="lan-banner-spacer" />
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() => setShareOpen(true)}
-                >
-                  {t.lanView}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-danger btn-sm"
-                  disabled={lanBusy}
-                  onClick={() => void handleLanStop()}
-                >
-                  <Icon name="x" size={14} />
-                  {t.shareStop}
-                </button>
-              </div>
+              <LanBanner
+                t={t}
+                fa={fa}
+                expiresAt={lanExpiresAt}
+                autoStop={lanAutoStop}
+                busy={lanBusy}
+                onView={() => setShareOpen(true)}
+                onStop={() => void handleLanStop()}
+              />
             )}
 
             <main className="content">
