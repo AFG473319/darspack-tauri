@@ -1714,7 +1714,7 @@ impl McpServer {
             &file_ids,
             &out_path,
             false,
-            false,
+            true,
         )?;
         let out_name = out_path
             .file_name()
@@ -1730,6 +1730,8 @@ impl McpServer {
             "path": info.path,
             "count": info.count,
             "manifest_sha256": info.manifest_sha256,
+            "missing_count": info.missing_count,
+            "missing": info.missing,
         }))
     }
 
@@ -2742,6 +2744,41 @@ mod tests {
             "{backed}"
         );
         assert!(!backup_dir.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn export_package_skips_missing_stored_file() {
+        let (mut server, base) = test_server("export-missing");
+        let library = base.join("library");
+        let unclassified = call_tool(
+            &mut server,
+            "darspack_get_unclassified_files",
+            json!({}),
+        );
+        let target = unclassified["files"][0]["id"].as_i64().unwrap();
+        let preview = call_tool(
+            &mut server,
+            "darspack_preview_file",
+            json!({"file_id": target}),
+        );
+        let stored_name = preview["stored_name"].as_str().unwrap().to_string();
+        std::fs::remove_file(library.join("files").join(&stored_name)).unwrap();
+
+        let out_path = base.join("pkg.zip");
+        let exported = call_tool(
+            &mut server,
+            "darspack_export_package",
+            json!({
+                "file_ids": [target],
+                "output_path": out_path.to_string_lossy(),
+            }),
+        );
+        assert_eq!(exported["status"], "success", "{exported}");
+        assert_eq!(exported["count"], 0);
+        assert_eq!(exported["missing_count"], 1);
+        assert_eq!(exported["missing"][0], preview["original_name"]);
+        assert!(out_path.is_file());
         let _ = std::fs::remove_dir_all(&base);
     }
 
