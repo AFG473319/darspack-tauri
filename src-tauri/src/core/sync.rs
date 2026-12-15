@@ -11,9 +11,11 @@
 use rusqlite::{params, Connection};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use super::db;
-use super::library::{hash_file, Library};
+use super::library::{hash_file, is_plain_stored_name, Library};
 use super::normalize::match_key;
 
 /// One device's metadata record for a content hash (sync-meta body).
@@ -68,6 +70,31 @@ pub fn catalog_manifest(conn: &Connection) -> Result<serde_json::Value, String> 
     Ok(serde_json::Value::Object(map))
 }
 
+/// Trash hashes keyed by (path, modification time, size): a manifest
+/// call reuses the hash from an earlier call while the file behind
+/// the entry is unchanged, instead of re-reading the whole file.
+static TRASH_HASH_CACHE: Mutex<HashMap<(PathBuf, u64, u32, u64), String>> =
+    Mutex::new(HashMap::new());
+
+fn cached_trash_hash(path: &Path, size: u64, mtime_secs: u64, mtime_ns: u32) -> Option<String> {
+    let key = (path.to_path_buf(), mtime_secs, mtime_ns, size);
+    if let Some(sha) = TRASH_HASH_CACHE
+        .lock()
+        .unwrap()
+        .get(&key)
+        .cloned()
+    {
+        return Some(sha);
+    }
+    let sha = hash_file(path).ok()?;
+    let mut cache = TRASH_HASH_CACHE.lock().unwrap();
+    if cache.len() >= 1024 {
+        cache.clear();
+    }
+    cache.insert(key, sha.clone());
+    Some(sha)
+}
+
 /// The full sync manifest for the mobile app: `{files: [...], trashed: [...]}`.
 /// Every catalog row is listed (the client dedups by hash, first wins),
 /// trashed entries carry the hash of the file waiting in the trash.
@@ -75,7 +102,8 @@ pub fn sync_manifest(conn: &Connection, lib: &Library) -> Result<serde_json::Val
     let mut stmt = conn
         .prepare(
             "SELECT f.id, f.sha256, f.original_name, f.size_bytes, f.available, \
-             s.name, f.chapter, f.lesson, f.kind, f.school_year, f.note, f.imported_at \
+             s.name, f.chapter, f.lesson, f.kind, f.school_year, f.note, f.imported_at, \
+             f.stored_name \
              FROM files f LEFT JOIN subjects s ON s.id = f.subject_id \
              ORDER BY f.id",
         )
@@ -95,6 +123,7 @@ pub fn sync_manifest(conn: &Connection, lib: &Library) -> Result<serde_json::Val
                 r.get::<_, Option<String>>(9)?,
                 r.get::<_, Option<String>>(10)?,
                 r.get::<_, String>(11)?,
+                r.get::<_, String>(12)?,
             ))
         })
         .map_err(err_text)?
@@ -122,6 +151,7 @@ pub fn sync_manifest(conn: &Connection, lib: &Library) -> Result<serde_json::Val
         }
     }
 
+    let files_dir = lib.root().join("files");
     let files: Vec<serde_json::Value> = rows
         .into_iter()
         .map(
@@ -138,13 +168,18 @@ pub fn sync_manifest(conn: &Connection, lib: &Library) -> Result<serde_json::Val
                 school_year,
                 note,
                 imported_at,
+                stored_name,
             )| {
+                // A row counts as available only while its file is
+                // actually on disk under a plain stored name.
+                let present = is_plain_stored_name(&stored_name)
+                    && files_dir.join(&stored_name).is_file();
                 serde_json::json!({
                     "id": id,
                     "sha256": sha,
                     "name": name,
                     "size": size,
-                    "available": available != 0,
+                    "available": available != 0 && present,
                     "subject": subject,
                     "chapter": chapter,
                     "lesson": lesson,
@@ -161,8 +196,24 @@ pub fn sync_manifest(conn: &Connection, lib: &Library) -> Result<serde_json::Val
     let trash_dir = lib.root().join("files").join(".trash");
     let mut trashed = Vec::new();
     for entry in lib.list_trash() {
+        if !is_plain_stored_name(&entry.trash_name) {
+            continue;
+        }
         let trash_path = trash_dir.join(&entry.trash_name);
-        let Ok(sha) = hash_file(&trash_path) else {
+        let Ok(metadata) = std::fs::metadata(&trash_path) else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let (mtime_secs, mtime_ns) = metadata
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos()))
+            .unwrap_or((0, 0));
+        let Some(sha) = cached_trash_hash(&trash_path, metadata.len(), mtime_secs, mtime_ns)
+        else {
             continue;
         };
         trashed.push(serde_json::json!({
@@ -526,6 +577,45 @@ mod tests {
             )
             .unwrap();
         assert_eq!(subject, "مطالعات اجتماعی");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn manifest_does_not_claim_a_missing_file_available() {
+        let (base, lib, conn) = setup("missingfile");
+        let (id, stored_name): (i64, String) = conn
+            .query_row("SELECT id, stored_name FROM files ORDER BY id LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        let path = lib.root().join("files").join(&stored_name);
+        assert!(path.is_file());
+        std::fs::remove_file(&path).unwrap();
+
+        let manifest = sync_manifest(&conn, &lib).unwrap();
+        let entry = manifest["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["id"] == id)
+            .expect("row still listed");
+        assert_eq!(entry["available"], false);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn trash_hash_cache_reuses_matching_key() {
+        let (base, _lib, _conn) = setup("trashhash");
+        let path = base.join("trash-entry.bin");
+        std::fs::write(&path, b"aaaa").unwrap();
+
+        let first = cached_trash_hash(&path, 4, 1, 0).unwrap();
+        assert_eq!(first, hash_file(&path).unwrap());
+
+        std::fs::write(&path, b"bbbb").unwrap();
+        assert_ne!(hash_file(&path).unwrap(), first);
+        // Same (path, mtime, size) key: the earlier hash comes back.
+        assert_eq!(cached_trash_hash(&path, 4, 1, 0).unwrap(), first);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

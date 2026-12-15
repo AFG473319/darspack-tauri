@@ -34,20 +34,24 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::core::db;
-use crate::core::library::Library;
+use crate::core::library::{is_plain_stored_name, Library};
 use crate::core::normalize::{latin_digits, match_key};
 use crate::core::search;
 use crate::core::sync::{self, SyncMeta};
 
 const MAX_UPLOAD: usize = 200 * 1024 * 1024;
+const MAX_SYNC_META: usize = 1024 * 1024;
 const MAX_FAILS: usize = 5;
+const MAX_GLOBAL_FAILS: usize = 20;
 const LOCKOUT: Duration = Duration::from_secs(30);
+const MAX_HANDLERS: usize = 8;
+const STREAM_CHUNK: usize = 16 * 1024;
 const SHARE_TTL: Duration = Duration::from_secs(30 * 60);
 const SEARCH_LIMIT: i64 = 300;
 
@@ -92,6 +96,8 @@ struct Inner {
     port: u16,
     root: PathBuf,
     failures: HashMap<String, Vec<Instant>>,
+    global_failures: Vec<Instant>,
+    global_lockout_until: Option<Instant>,
     /// When the auto-stop fires; `None` while off or when the
     /// auto-stop option is disabled for this session.
     deadline: Option<Instant>,
@@ -106,6 +112,8 @@ impl Default for Inner {
             port: 0,
             root: PathBuf::new(),
             failures: HashMap::new(),
+            global_failures: Vec::new(),
+            global_lockout_until: None,
             deadline: None,
             stop: None,
         }
@@ -117,17 +125,204 @@ pub struct LanShared {
     inner: Arc<Mutex<Inner>>,
 }
 
-fn gen_pin() -> String {
-    let mut x = SystemTime::now()
+static PIN_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Mix clock nanoseconds, the process id, and a process-wide counter
+/// into one value. Used only when the OS random source is not
+/// reachable; the counter keeps back-to-back draws apart even on a
+/// coarse clock.
+fn fallback_random_u64() -> u64 {
+    let counter = PIN_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| (d.as_nanos() as u64) ^ ((std::process::id() as u64) << 32))
+        .map(|d| d.as_nanos() as u64)
         .unwrap_or(0x9E37_79B9_7F4A_7C15);
-    // xorshift64* — good enough for a LAN PIN, no external entropy needed.
-    x ^= x >> 12;
-    x ^= x << 25;
+    let mut x = nanos
+        ^ ((std::process::id() as u64) << 32)
+        ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x ^= x >> 27;
-    let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    x
+}
+
+/// Fill `buf` from the OS random source. Returns false when no OS
+/// source answered, leaving the caller on the fallback above.
+#[cfg(not(windows))]
+fn os_random_bytes(buf: &mut [u8]) -> bool {
+    match std::fs::File::open("/dev/urandom") {
+        Ok(mut file) => file.read_exact(buf).is_ok(),
+        Err(_) => false,
+    }
+}
+
+#[cfg(windows)]
+fn os_random_bytes(buf: &mut [u8]) -> bool {
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            alg: *mut std::ffi::c_void,
+            buffer: *mut u8,
+            length: u32,
+            flags: u32,
+        ) -> i32;
+    }
+    // NTSTATUS 0 is success; flag 0x2 picks the system-preferred
+    // random generator with a null algorithm handle.
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            0x0000_0002,
+        )
+    };
+    status == 0
+}
+
+fn gen_pin() -> String {
+    let mut buf = [0u8; 8];
+    let v = if os_random_bytes(&mut buf) {
+        u64::from_le_bytes(buf)
+    } else {
+        fallback_random_u64()
+    };
     format!("{:06}", v % 1_000_000)
+}
+
+/// One session's liveness handle, handed to each handler thread so
+/// checks read the same running flag, deadline, and stop flag from
+/// any point of a request.
+#[derive(Clone)]
+struct LiveGate {
+    inner: Arc<Mutex<Inner>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl LiveGate {
+    fn new(inner: Arc<Mutex<Inner>>, stop: Arc<AtomicBool>) -> Self {
+        LiveGate { inner, stop }
+    }
+
+    fn is_live(&self) -> bool {
+        session_live(&self.inner, &self.stop)
+    }
+}
+
+/// Body reader for streamed files: each read re-checks the gate, so
+/// a stop or an expired deadline ends the body instead of letting
+/// the rest of the file go out.
+struct GateReader<R> {
+    inner: R,
+    gate: LiveGate,
+}
+
+impl<R: Read> Read for GateReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !self.gate.is_live() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "sharing stopped",
+            ));
+        }
+        let end = buf.len().min(STREAM_CHUNK);
+        self.inner.read(&mut buf[..end])
+    }
+}
+
+fn expire_locked(g: &mut Inner) {
+    g.running = false;
+    g.deadline = None;
+    if let Some(flag) = &g.stop {
+        flag.store(true, Ordering::SeqCst);
+    }
+    g.stop = None;
+}
+
+/// True only while the session runs and its deadline has not passed.
+/// An expired deadline ends the session in place, whatever traffic
+/// is in flight.
+fn session_live(inner: &Arc<Mutex<Inner>>, stop: &Arc<AtomicBool>) -> bool {
+    if stop.load(Ordering::SeqCst) {
+        return false;
+    }
+    let mut g = inner.lock().unwrap();
+    if !g.running {
+        return false;
+    }
+    if let Some(deadline) = g.deadline {
+        if Instant::now() >= deadline {
+            expire_locked(&mut g);
+            return false;
+        }
+    }
+    true
+}
+
+/// Fixed bound on concurrent handler threads. The accept loop waits
+/// for a slot (queued excess waits in the listener backlog) instead
+/// of growing one thread per request.
+struct HandlerSemaphore {
+    active: Mutex<usize>,
+    freed: Condvar,
+    max: usize,
+}
+
+struct HandlerPermit {
+    sem: Arc<HandlerSemaphore>,
+}
+
+impl HandlerSemaphore {
+    fn new(max: usize) -> Self {
+        HandlerSemaphore {
+            active: Mutex::new(0),
+            freed: Condvar::new(),
+            max,
+        }
+    }
+
+    #[cfg(test)]
+    fn try_acquire(self: &Arc<Self>) -> Option<HandlerPermit> {
+        let mut active = self.active.lock().unwrap();
+        if *active >= self.max {
+            return None;
+        }
+        *active += 1;
+        Some(HandlerPermit { sem: self.clone() })
+    }
+
+    fn acquire(
+        self: &Arc<Self>,
+        inner: &Arc<Mutex<Inner>>,
+        stop: &Arc<AtomicBool>,
+    ) -> Option<HandlerPermit> {
+        loop {
+            if !session_live(inner, stop) {
+                return None;
+            }
+            let mut active = self.active.lock().unwrap();
+            if *active < self.max {
+                *active += 1;
+                return Some(HandlerPermit {
+                    sem: self.clone(),
+                });
+            }
+            let _ = self
+                .freed
+                .wait_timeout(active, Duration::from_millis(50))
+                .unwrap();
+        }
+    }
+}
+
+impl Drop for HandlerPermit {
+    fn drop(&mut self) {
+        let mut active = self.sem.active.lock().unwrap();
+        *active = active.saturating_sub(1);
+        self.sem.freed.notify_one();
+    }
 }
 
 fn local_ips() -> Vec<String> {
@@ -221,6 +416,8 @@ pub fn start(shared: &LanShared, root: PathBuf, auto_stop: bool) -> Result<LanIn
     g.port = port;
     g.root = root;
     g.failures.clear();
+    g.global_failures.clear();
+    g.global_lockout_until = None;
     g.deadline = if auto_stop {
         Some(Instant::now() + SHARE_TTL)
     } else {
@@ -266,26 +463,25 @@ pub fn status(shared: &LanShared) -> LanInfo {
 }
 
 fn serve_loop(server: Server, inner: Arc<Mutex<Inner>>, stop: Arc<AtomicBool>) {
+    let semaphore = Arc::new(HandlerSemaphore::new(MAX_HANDLERS));
     loop {
         match server.recv_timeout(Duration::from_millis(200)) {
             Ok(Some(req)) => {
-                let inner2 = inner.clone();
-                let stop2 = stop.clone();
-                std::thread::spawn(move || handle(req, inner2, stop2));
-            }
-            Ok(None) => {
-                if stop.load(Ordering::SeqCst) {
+                if !session_live(&inner, &stop) {
                     break;
                 }
-                let expired = {
-                    let g = inner.lock().unwrap();
-                    g.deadline.map_or(false, |d| Instant::now() >= d)
+                let Some(permit) = semaphore.acquire(&inner, &stop) else {
+                    break;
                 };
-                if expired {
-                    let mut g = inner.lock().unwrap();
-                    g.running = false;
-                    g.deadline = None;
-                    g.stop = None;
+                let inner2 = inner.clone();
+                let stop2 = stop.clone();
+                std::thread::spawn(move || {
+                    let _permit = permit;
+                    handle(req, inner2, stop2);
+                });
+            }
+            Ok(None) => {
+                if !session_live(&inner, &stop) {
                     break;
                 }
             }
@@ -393,7 +589,17 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn send_bytes(req: Request, code: u16, data: Vec<u8>, ctype: &str, cache: Option<&str>) {
+fn send_bytes(
+    req: Request,
+    gate: &LiveGate,
+    code: u16,
+    data: Vec<u8>,
+    ctype: &str,
+    cache: Option<&str>,
+) {
+    if !gate.is_live() {
+        return;
+    }
     let mut resp = Response::from_data(data).with_status_code(code);
     if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], ctype.as_bytes()) {
         resp = resp.with_header(h);
@@ -406,14 +612,15 @@ fn send_bytes(req: Request, code: u16, data: Vec<u8>, ctype: &str, cache: Option
     let _ = req.respond(resp);
 }
 
-fn send_text(req: Request, code: u16, text: &str) {
-    send_bytes(req, code, text.as_bytes().to_vec(), "text/plain", None);
+fn send_text(req: Request, gate: &LiveGate, code: u16, text: &str) {
+    send_bytes(req, gate, code, text.as_bytes().to_vec(), "text/plain", None);
 }
 
-fn send_json(req: Request, code: u16, value: &serde_json::Value) {
+fn send_json(req: Request, gate: &LiveGate, code: u16, value: &serde_json::Value) {
     let body = serde_json::to_string(value).unwrap_or_default().into_bytes();
     send_bytes(
         req,
+        gate,
         code,
         body,
         "application/json; charset=utf-8",
@@ -421,8 +628,8 @@ fn send_json(req: Request, code: u16, value: &serde_json::Value) {
     );
 }
 
-fn send_error(req: Request, code: u16, error: &str) {
-    send_json(req, code, &serde_json::json!({ "error": error }));
+fn send_error(req: Request, gate: &LiveGate, code: u16, error: &str) {
+    send_json(req, gate, code, &serde_json::json!({ "error": error }));
 }
 
 enum PinVerdict {
@@ -434,9 +641,26 @@ enum PinVerdict {
 fn check_pin(inner: &Arc<Mutex<Inner>>, ip: &str, given: &str) -> PinVerdict {
     let mut g = inner.lock().unwrap();
     let now = Instant::now();
-    let fails = g.failures.entry(ip.to_string()).or_default();
-    fails.retain(|t| now.duration_since(*t) < LOCKOUT);
-    if fails.len() >= MAX_FAILS {
+    // Session-wide budget in addition to the per-address one: wrong
+    // guesses spread across addresses still trip a lockout.
+    g.global_failures
+        .retain(|t| now.duration_since(*t) < LOCKOUT);
+    if let Some(until) = g.global_lockout_until {
+        if now < until {
+            return PinVerdict::Locked;
+        }
+        g.global_lockout_until = None;
+    }
+    if g.global_failures.len() >= MAX_GLOBAL_FAILS {
+        g.global_lockout_until = Some(now + LOCKOUT);
+        return PinVerdict::Locked;
+    }
+    let per_ip_locked = {
+        let fails = g.failures.entry(ip.to_string()).or_default();
+        fails.retain(|t| now.duration_since(*t) < LOCKOUT);
+        fails.len() >= MAX_FAILS
+    };
+    if per_ip_locked {
         return PinVerdict::Locked;
     }
     // Compare as bytes: any percent-decoded oddity is simply a wrong PIN.
@@ -445,9 +669,14 @@ fn check_pin(inner: &Arc<Mutex<Inner>>, ip: &str, given: &str) -> PinVerdict {
         g.failures.remove(ip);
         PinVerdict::Ok
     } else {
+        g.global_failures.push(now);
+        let global_tripped = g.global_failures.len() >= MAX_GLOBAL_FAILS;
+        if global_tripped {
+            g.global_lockout_until = Some(now + LOCKOUT);
+        }
         let fails = g.failures.entry(ip.to_string()).or_default();
         fails.push(now);
-        if fails.len() >= MAX_FAILS {
+        if global_tripped || fails.len() >= MAX_FAILS {
             PinVerdict::Locked
         } else {
             PinVerdict::Wrong
@@ -460,9 +689,13 @@ fn check_pin(inner: &Arc<Mutex<Inner>>, ip: &str, given: &str) -> PinVerdict {
 /// request only when the PIN is accepted.
 fn pin_gate(
     req: Request,
+    gate: &LiveGate,
     inner: &Arc<Mutex<Inner>>,
     params: &HashMap<String, Vec<String>>,
 ) -> Option<Request> {
+    if !gate.is_live() {
+        return None;
+    }
     let ip = req
         .remote_addr()
         .map(|a| a.ip().to_string())
@@ -471,11 +704,11 @@ fn pin_gate(
     match check_pin(inner, &ip, &given) {
         PinVerdict::Ok => Some(req),
         PinVerdict::Wrong => {
-            send_error(req, 403, "pin");
+            send_error(req, gate, 403, "pin");
             None
         }
         PinVerdict::Locked => {
-            send_error(req, 403, "lockout");
+            send_error(req, gate, 403, "lockout");
             None
         }
     }
@@ -487,11 +720,17 @@ fn root_of(inner: &Arc<Mutex<Inner>>) -> PathBuf {
 
 fn open_lib(root: &Path) -> Result<(Library, rusqlite::Connection), String> {
     let lib = Library::new(root.to_path_buf());
-    let conn = lib.connect()?;
+    // Serving paths open an existing catalog only: a folder without
+    // one errors instead of gaining a fresh empty library.
+    let conn = lib.connect_existing()?;
     Ok((lib, conn))
 }
 
 fn handle(req: Request, inner: Arc<Mutex<Inner>>, stop: Arc<AtomicBool>) {
+    let gate = LiveGate::new(inner.clone(), stop);
+    if !gate.is_live() {
+        return;
+    }
     let url = req.url().to_string();
     let (path, query_str) = match url.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
@@ -500,9 +739,9 @@ fn handle(req: Request, inner: Arc<Mutex<Inner>>, stop: Arc<AtomicBool>) {
     let params = parse_query(&query_str);
 
     match req.method() {
-        Method::Get => handle_get(req, &path, &params, &inner, &stop),
-        Method::Post => handle_post(req, &path, &params, &inner, &stop),
-        _ => send_text(req, 404, "not found"),
+        Method::Get => handle_get(req, &path, &params, &inner, &gate),
+        Method::Post => handle_post(req, &path, &params, &inner, &gate),
+        _ => send_text(req, &gate, 404, "not found"),
     }
 }
 
@@ -511,12 +750,13 @@ fn handle_get(
     path: &str,
     params: &HashMap<String, Vec<String>>,
     inner: &Arc<Mutex<Inner>>,
-    stop: &Arc<AtomicBool>,
+    gate: &LiveGate,
 ) {
     match path {
         "/" | "/index.html" => {
             send_bytes(
                 req,
+                gate,
                 200,
                 CLIENT_HTML.as_bytes().to_vec(),
                 "text/html; charset=utf-8",
@@ -524,11 +764,12 @@ fn handle_get(
             );
         }
         "/favicon.ico" => {
-            send_bytes(req, 200, FAVICON_SVG.as_bytes().to_vec(), "image/svg+xml", None);
+            send_bytes(req, gate, 200, FAVICON_SVG.as_bytes().to_vec(), "image/svg+xml", None);
         }
         "/manifest.webmanifest" => {
             send_bytes(
                 req,
+                gate,
                 200,
                 WEBMANIFEST.as_bytes().to_vec(),
                 "application/manifest+json",
@@ -536,33 +777,33 @@ fn handle_get(
             );
         }
         "/api/manifest" => {
-            let Some(req) = pin_gate(req, inner, params) else {
+            let Some(req) = pin_gate(req, gate, inner, params) else {
                 return;
             };
             let root = root_of(inner);
             match open_lib(&root) {
                 Ok((_, conn)) => match sync::catalog_manifest(&conn) {
-                    Ok(v) => send_json(req, 200, &v),
-                    Err(_) => send_error(req, 500, "db"),
+                    Ok(v) => send_json(req, gate, 200, &v),
+                    Err(_) => send_error(req, gate, 500, "db"),
                 },
-                Err(_) => send_error(req, 500, "db"),
+                Err(_) => send_error(req, gate, 500, "db"),
             }
         }
         "/api/sync-manifest" => {
-            let Some(req) = pin_gate(req, inner, params) else {
+            let Some(req) = pin_gate(req, gate, inner, params) else {
                 return;
             };
             let root = root_of(inner);
             match open_lib(&root) {
                 Ok((lib, conn)) => match sync::sync_manifest(&conn, &lib) {
-                    Ok(v) => send_json(req, 200, &v),
-                    Err(_) => send_error(req, 500, "db"),
+                    Ok(v) => send_json(req, gate, 200, &v),
+                    Err(_) => send_error(req, gate, 500, "db"),
                 },
-                Err(_) => send_error(req, 500, "db"),
+                Err(_) => send_error(req, gate, 500, "db"),
             }
         }
         "/api/subjects" => {
-            let Some(req) = pin_gate(req, inner, params) else {
+            let Some(req) = pin_gate(req, gate, inner, params) else {
                 return;
             };
             let root = root_of(inner);
@@ -594,6 +835,7 @@ fn handle_get(
                                 .collect();
                             send_json(
                                 req,
+                                gate,
                                 200,
                                 &serde_json::json!({
                                     "subjects": subjects,
@@ -601,14 +843,14 @@ fn handle_get(
                                 }),
                             );
                         }
-                        _ => send_error(req, 500, "db"),
+                        _ => send_error(req, gate, 500, "db"),
                     }
                 }
-                Err(_) => send_error(req, 500, "db"),
+                Err(_) => send_error(req, gate, 500, "db"),
             }
         }
         "/api/search" => {
-            let Some(req) = pin_gate(req, inner, params) else {
+            let Some(req) = pin_gate(req, gate, inner, params) else {
                 return;
             };
             let root = root_of(inner);
@@ -653,6 +895,7 @@ fn handle_get(
                                 .collect();
                             send_json(
                                 req,
+                                gate,
                                 200,
                                 &serde_json::json!({
                                     "files": files,
@@ -661,21 +904,21 @@ fn handle_get(
                                 }),
                             );
                         }
-                        _ => send_error(req, 500, "db"),
+                        _ => send_error(req, gate, 500, "db"),
                     }
                 }
-                Err(_) => send_error(req, 500, "db"),
+                Err(_) => send_error(req, gate, 500, "db"),
             }
         }
         _ if path.starts_with("/api/file/") => {
-            let Some(req) = pin_gate(req, inner, params) else {
+            let Some(req) = pin_gate(req, gate, inner, params) else {
                 return;
             };
             let root = root_of(inner);
             let file_id = path.rsplit('/').next().unwrap_or("");
-            serve_file(req, &root, file_id, params, stop);
+            serve_file(req, &root, file_id, params, gate);
         }
-        _ => send_text(req, 404, "not found"),
+        _ => send_text(req, gate, 404, "not found"),
     }
 }
 
@@ -692,18 +935,20 @@ fn parse_range(header_value: &str, size: u64) -> Option<(u64, u64)> {
     if !digits_ok(first) || !digits_ok(last) {
         return None;
     }
-    if (first.is_empty() && last.is_empty()) || first.len() > 20 || last.len() > 20 {
+    if first.is_empty() && last.is_empty() {
         return None;
     }
-    let parse_num = |s: &str| -> Option<u128> { s.parse::<u128>().ok() };
-    let (start, end): (u128, u128) = if first.is_empty() {
+    // Checked u64 parsing: a number past u64::MAX fails instead of
+    // wrapping into a plausible-looking slice.
+    let parse_num = |s: &str| -> Option<u64> { s.parse::<u64>().ok() };
+    let (start, end): (u64, u64) = if first.is_empty() {
         let n = parse_num(last)?;
         if n == 0 {
             return None;
         }
-        ((size as u128).saturating_sub(n), size as u128 - 1)
+        (size.saturating_sub(n), size - 1)
     } else if last.is_empty() {
-        (parse_num(first)?, size as u128 - 1)
+        (parse_num(first)?, size - 1)
     } else {
         let s = parse_num(first)?;
         let e = parse_num(last)?;
@@ -712,11 +957,10 @@ fn parse_range(header_value: &str, size: u64) -> Option<(u64, u64)> {
         }
         (s, e)
     };
-    let (start_u, end_u) = (start as u64, end as u64);
-    if start_u >= size {
+    if start >= size {
         return None;
     }
-    Some((start_u, end_u.min(size - 1)))
+    Some((start, end.min(size - 1)))
 }
 
 fn pct_encode_segment(text: &str) -> String {
@@ -744,13 +988,16 @@ fn serve_file(
     root: &Path,
     file_id: &str,
     params: &HashMap<String, Vec<String>>,
-    stop: &Arc<AtomicBool>,
+    gate: &LiveGate,
 ) {
+    if !gate.is_live() {
+        return;
+    }
     let Some(id) = parse_pos_int(file_id) else {
-        return send_error(req, 400, "id");
+        return send_error(req, gate, 400, "id");
     };
     let Ok((lib, conn)) = open_lib(root) else {
-        return send_error(req, 500, "db");
+        return send_error(req, gate, 500, "db");
     };
     let row = conn
         .query_row(
@@ -760,14 +1007,17 @@ fn serve_file(
         )
         .ok();
     let Some((stored_name, original_name)) = row else {
-        return send_error(req, 404, "not found");
+        return send_error(req, gate, 404, "not found");
     };
+    if !is_plain_stored_name(&stored_name) {
+        return send_error(req, gate, 404, "file missing");
+    }
     let path = lib.root().join("files").join(&stored_name);
     let Ok(metadata) = std::fs::metadata(&path) else {
-        return send_error(req, 404, "file missing");
+        return send_error(req, gate, 404, "file missing");
     };
     if !metadata.is_file() {
-        return send_error(req, 404, "file missing");
+        return send_error(req, gate, 404, "file missing");
     }
     let size = metadata.len();
 
@@ -782,6 +1032,9 @@ fn serve_file(
                 status = 206;
             }
             None => {
+                if !gate.is_live() {
+                    return;
+                }
                 let mut resp = Response::empty(416);
                 if let Ok(h) = Header::from_bytes(
                     &b"Content-Range"[..],
@@ -822,10 +1075,10 @@ fn serve_file(
     };
 
     let Ok(mut file) = std::fs::File::open(&path) else {
-        return send_error(req, 404, "file missing");
+        return send_error(req, gate, 404, "file missing");
     };
     if file.seek(SeekFrom::Start(start)).is_err() {
-        return send_error(req, 500, "db");
+        return send_error(req, gate, 500, "db");
     }
 
     let mut headers: Vec<Header> = Vec::new();
@@ -847,22 +1100,22 @@ fn serve_file(
         push_header(&b"Content-Range"[..], range_value.as_bytes());
     }
 
-    let _ = stop;
-    // Full responses stream from disk; range slices (resume chunks,
-    // usually small) are read into memory.
-    if status == 200 {
-        let resp =
-            apply_headers(Response::from_file(file).with_status_code(status), headers);
-        let _ = req.respond(resp);
-    } else {
-        let mut data = vec![0u8; length as usize];
-        if file.read_exact(&mut data).is_err() {
-            return send_error(req, 500, "db");
-        }
-        let resp =
-            apply_headers(Response::from_data(data).with_status_code(status), headers);
-        let _ = req.respond(resp);
+    // Stream the slice (full file or range) from disk, never loading
+    // it whole: the reader re-checks the gate per chunk, so a stop
+    // or an expired deadline ends the body mid-flight.
+    if !gate.is_live() {
+        return;
     }
+    let reader = GateReader {
+        inner: file.take(length),
+        gate: gate.clone(),
+    };
+    let data_len = Some(usize::try_from(length).unwrap_or(usize::MAX));
+    let resp = apply_headers(
+        Response::empty(status).with_data(reader, data_len),
+        headers,
+    );
+    let _ = req.respond(resp);
 }
 
 fn handle_post(
@@ -870,31 +1123,31 @@ fn handle_post(
     path: &str,
     params: &HashMap<String, Vec<String>>,
     inner: &Arc<Mutex<Inner>>,
-    stop: &Arc<AtomicBool>,
+    gate: &LiveGate,
 ) {
     match path {
         "/api/upload" => {
-            let Some(req) = pin_gate(req, inner, params) else {
+            let Some(req) = pin_gate(req, gate, inner, params) else {
                 return;
             };
             let root = root_of(inner);
-            handle_browser_upload(req, &root, params, stop);
+            handle_browser_upload(req, &root, params, gate);
         }
         "/api/sync-upload" => {
-            let Some(req) = pin_gate(req, inner, params) else {
+            let Some(req) = pin_gate(req, gate, inner, params) else {
                 return;
             };
             let root = root_of(inner);
-            handle_sync_upload(req, &root, params, stop);
+            handle_sync_upload(req, &root, params, gate);
         }
         "/api/sync-meta" => {
-            let Some(req) = pin_gate(req, inner, params) else {
+            let Some(req) = pin_gate(req, gate, inner, params) else {
                 return;
             };
             let root = root_of(inner);
-            handle_sync_meta(req, &root);
+            handle_sync_meta(req, &root, gate);
         }
-        _ => send_text(req, 404, "not found"),
+        _ => send_text(req, gate, 404, "not found"),
     }
 }
 
@@ -983,7 +1236,7 @@ fn stage_upload(
     req: &mut Request,
     name: &str,
     declared_len: usize,
-    stop: &Arc<AtomicBool>,
+    gate: &LiveGate,
 ) -> Result<(PathBuf, String), String> {
     use std::sync::atomic::AtomicU64;
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1004,7 +1257,7 @@ fn stage_upload(
     let reader = req.as_reader();
     let mut buffer = [0u8; 64 * 1024];
     let result = loop {
-        if stop.load(Ordering::SeqCst) {
+        if !gate.is_live() {
             break Err("stopped".to_string());
         }
         match reader.read(&mut buffer) {
@@ -1052,35 +1305,35 @@ fn handle_browser_upload(
     mut req: Request,
     root: &Path,
     params: &HashMap<String, Vec<String>>,
-    stop: &Arc<AtomicBool>,
+    gate: &LiveGate,
 ) {
     let name = upload_basename(&param(params, "name").unwrap_or_default());
     if BLOCKED_UPLOAD_EXTS.contains(&extension_of(&name).as_str()) {
-        return send_error(req, 415, "type");
+        return send_error(req, gate, 415, "type");
     }
     let Some(length) = content_length(&req) else {
-        return send_error(req, 413, "size");
+        return send_error(req, gate, 413, "size");
     };
     if length == 0 || length > MAX_UPLOAD {
-        return send_error(req, 413, "size");
+        return send_error(req, gate, 413, "size");
     }
     let kind_hint = param(params, "kind").filter(|k| !k.is_empty());
     let resolved_kind = match &kind_hint {
         Some(k) => match db::resolve_kind(k) {
             Some(r) => Some(r.to_string()),
-            None => return send_error(req, 400, "kind"),
+            None => return send_error(req, gate, 400, "kind"),
         },
         None => None,
     };
     let lesson_hint = int_param(params, "lesson").filter(|n| *n > 0);
     let subject_hint = param(params, "subject").filter(|s| !s.is_empty());
 
-    let (tmp_path, _digest) = match stage_upload(&mut req, &name, length, stop) {
+    let (tmp_path, _digest) = match stage_upload(&mut req, &name, length, gate) {
         Ok(v) => v,
         Err(e) if e == "incomplete" || e == "stopped" => {
-            return send_error(req, 400, "incomplete")
+            return send_error(req, gate, 400, "incomplete")
         }
-        Err(_) => return send_error(req, 507, "space"),
+        Err(_) => return send_error(req, gate, 507, "space"),
     };
 
     let lib = Library::new(root.to_path_buf());
@@ -1088,7 +1341,7 @@ fn handle_browser_upload(
         Ok(c) => c,
         Err(_) => {
             remove_stage(&tmp_path);
-            return send_error(req, 500, "db");
+            return send_error(req, gate, 500, "db");
         }
     };
     let report = lib.import_paths(
@@ -1101,7 +1354,7 @@ fn handle_browser_upload(
     remove_stage(&tmp_path);
     let report = match report {
         Ok(r) => r,
-        Err(_) => return send_error(req, 500, "import"),
+        Err(_) => return send_error(req, gate, 500, "import"),
     };
 
     let (status, message) = if let Some(imported) = report.imported.first() {
@@ -1125,7 +1378,7 @@ fn handle_browser_upload(
             duplicate_message(&name, &skipped.duplicate_of),
         )
     } else {
-        return send_error(req, 500, "import");
+        return send_error(req, gate, 500, "import");
     };
 
     let _ = db::log(&conn, "web_upload", &name);
@@ -1133,24 +1386,24 @@ fn handle_browser_upload(
     if let Some(subject) = &subject_hint {
         reply["prefill"] = serde_json::json!({ "subject": subject, "tags": [] });
     }
-    send_json(req, 200, &reply);
+    send_json(req, gate, 200, &reply);
 }
 
 fn handle_sync_upload(
     mut req: Request,
     root: &Path,
     params: &HashMap<String, Vec<String>>,
-    stop: &Arc<AtomicBool>,
+    gate: &LiveGate,
 ) {
     let name = upload_basename(&param(params, "name").unwrap_or_default());
     if BLOCKED_UPLOAD_EXTS.contains(&extension_of(&name).as_str()) {
-        return send_error(req, 415, "type");
+        return send_error(req, gate, 415, "type");
     }
     let Some(length) = content_length(&req) else {
-        return send_error(req, 413, "size");
+        return send_error(req, gate, 413, "size");
     };
     if length == 0 || length > MAX_UPLOAD {
-        return send_error(req, 413, "size");
+        return send_error(req, gate, 413, "size");
     }
     let expected_sha = param(params, "sha256")
         .map(|s| s.trim().to_lowercase())
@@ -1160,19 +1413,19 @@ fn handle_sync_upload(
             .chars()
             .all(|c| c.is_ascii_hexdigit());
     if !sha_valid {
-        return send_error(req, 400, "sha");
+        return send_error(req, gate, 400, "sha");
     }
 
-    let (tmp_path, computed_sha) = match stage_upload(&mut req, &name, length, stop) {
+    let (tmp_path, computed_sha) = match stage_upload(&mut req, &name, length, gate) {
         Ok(v) => v,
         Err(e) if e == "incomplete" || e == "stopped" => {
-            return send_error(req, 400, "incomplete")
+            return send_error(req, gate, 400, "incomplete")
         }
-        Err(_) => return send_error(req, 507, "space"),
+        Err(_) => return send_error(req, gate, 507, "space"),
     };
     if computed_sha != expected_sha {
         remove_stage(&tmp_path);
-        return send_error(req, 400, "sha mismatch");
+        return send_error(req, gate, 400, "sha mismatch");
     }
 
     let meta = SyncMeta {
@@ -1193,7 +1446,7 @@ fn handle_sync_upload(
         Ok(c) => c,
         Err(_) => {
             remove_stage(&tmp_path);
-            return send_error(req, 500, "db");
+            return send_error(req, gate, 500, "db");
         }
     };
 
@@ -1218,77 +1471,26 @@ fn handle_sync_upload(
             Ok(r) if !r.imported.is_empty() => {
                 let file_id = r.imported[0].file_id;
                 set_original_name(&conn, file_id, &name);
-                let mut applied_fields: Vec<String> = Vec::new();
-                let subject_id = match &meta.subject {
-                    Some(subject) => {
-                        applied_fields.push("subject".to_string());
-                        db::get_or_create(&conn, "subjects", subject)
-                            .ok()
-                            .flatten()
-                    }
-                    None => None,
-                };
-                let chapter = meta.chapter.filter(|n| (1..=40).contains(n));
-                if chapter.is_some() {
-                    applied_fields.push("chapter".to_string());
+                // Same fill-blanks merge as the duplicate path: the
+                // fresh row is blank, so the merge decides which
+                // fields land, and only a successful merge reports
+                // any of them as applied.
+                match sync::apply_meta_fill_blanks(&mut conn, &computed_sha, &meta) {
+                    Ok((_merged_rows, applied_fields, conflicts)) => (
+                        "imported",
+                        format!("«{name}» افزوده شد"),
+                        applied_fields,
+                        conflicts,
+                        1usize,
+                    ),
+                    Err(_) => (
+                        "imported",
+                        format!("«{name}» افزوده شد"),
+                        Vec::new(),
+                        Vec::new(),
+                        1usize,
+                    ),
                 }
-                let lesson = meta.lesson.filter(|n| (1..=40).contains(n));
-                if lesson.is_some() {
-                    applied_fields.push("lesson".to_string());
-                }
-                let kind = meta
-                    .kind
-                    .as_deref()
-                    .and_then(db::resolve_kind)
-                    .map(str::to_string);
-                if kind.is_some() {
-                    applied_fields.push("kind".to_string());
-                }
-                let school_year = meta
-                    .school_year
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                if school_year.is_some() {
-                    applied_fields.push("school_year".to_string());
-                }
-                let note = meta.note.clone().unwrap_or_default();
-                if meta.note.is_some() {
-                    applied_fields.push("note".to_string());
-                }
-                let _ = conn.execute(
-                    "UPDATE files SET subject_id = ?1, chapter = ?2, lesson = ?3, \
-                     kind = ?4, school_year = ?5, note = ?6 WHERE id = ?7",
-                    params![
-                        subject_id,
-                        chapter,
-                        lesson,
-                        kind,
-                        school_year,
-                        note,
-                        file_id
-                    ],
-                );
-                if !meta.tags.is_empty() {
-                    for tag in &meta.tags {
-                        if let Ok(Some(tag_id)) = db::get_or_create(&conn, "tags", tag) {
-                            let _ = conn.execute(
-                                "INSERT OR IGNORE INTO file_tags(file_id, tag_id) \
-                                 VALUES (?1, ?2)",
-                                params![file_id, tag_id],
-                            );
-                        }
-                    }
-                    applied_fields.push("tags".to_string());
-                }
-                (
-                    "imported",
-                    format!("«{name}» افزوده شد"),
-                    applied_fields,
-                    Vec::new(),
-                    1usize,
-                )
             }
             Ok(r) if !r.skipped.is_empty() => {
                 // Raced with a concurrent import of the same content.
@@ -1297,10 +1499,10 @@ fn handle_sync_upload(
                     Ok((rows, applied, conflicts)) => {
                         ("duplicate", duplicate_message(&name, &dup), applied, conflicts, rows)
                     }
-                    Err(_) => return send_error(req, 500, "db"),
+                    Err(_) => return send_error(req, gate, 500, "db"),
                 }
             }
-            _ => return send_error(req, 500, "import"),
+            _ => return send_error(req, gate, 500, "import"),
         }
     } else {
         remove_stage(&tmp_path);
@@ -1319,12 +1521,13 @@ fn handle_sync_upload(
                 conflicts,
                 rows,
             ),
-            Err(_) => return send_error(req, 500, "db"),
+            Err(_) => return send_error(req, gate, 500, "db"),
         }
     };
 
     send_json(
         req,
+        gate,
         200,
         &serde_json::json!({
             "status": status,
@@ -1337,14 +1540,25 @@ fn handle_sync_upload(
     );
 }
 
-fn handle_sync_meta(mut req: Request, root: &Path) {
+fn handle_sync_meta(mut req: Request, root: &Path, gate: &LiveGate) {
+    if !gate.is_live() {
+        return;
+    }
     let mut body: Vec<u8> = Vec::new();
-    if req.as_reader().read_to_end(&mut body).is_err() {
-        return send_error(req, 400, "incomplete");
+    let read_result = {
+        let reader = req.as_reader();
+        let mut limited = (&mut reader).take(MAX_SYNC_META as u64 + 1);
+        limited.read_to_end(&mut body)
+    };
+    if read_result.is_err() {
+        return send_error(req, gate, 400, "incomplete");
+    }
+    if body.len() > MAX_SYNC_META {
+        return send_error(req, gate, 413, "size");
     }
     let value: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
-        Err(_) => return send_error(req, 400, "sha"),
+        Err(_) => return send_error(req, gate, 400, "sha"),
     };
     let sha = value
         .get("sha256")
@@ -1353,7 +1567,7 @@ fn handle_sync_meta(mut req: Request, root: &Path) {
         .unwrap_or_default();
     let sha_valid = sha.len() == 64 && sha.chars().all(|c| c.is_ascii_hexdigit());
     if !sha_valid {
-        return send_error(req, 400, "sha");
+        return send_error(req, gate, 400, "sha");
     }
     let meta = SyncMeta {
         subject: value.get("subject").and_then(|s| s.as_str()).map(str::to_string),
@@ -1379,11 +1593,12 @@ fn handle_sync_meta(mut req: Request, root: &Path) {
     let lib = Library::new(root.to_path_buf());
     let mut conn = match lib.connect() {
         Ok(c) => c,
-        Err(_) => return send_error(req, 500, "db"),
+        Err(_) => return send_error(req, gate, 500, "db"),
     };
     match sync::apply_meta_fill_blanks(&mut conn, &sha, &meta) {
         Ok((rows, applied, conflicts)) => send_json(
             req,
+            gate,
             200,
             &serde_json::json!({
                 "sha256": sha,
@@ -1392,7 +1607,7 @@ fn handle_sync_meta(mut req: Request, root: &Path) {
                 "conflicts": conflicts,
             }),
         ),
-        Err(_) => send_error(req, 500, "db"),
+        Err(_) => send_error(req, gate, 500, "db"),
     }
 }
 
@@ -1802,6 +2017,9 @@ mod tests {
         assert_eq!(upload_basename("a\u{0007}b.txt"), "ab.txt");
         assert_eq!(staging_file_name("a:b*c?.txt"), "a_b_c_.txt");
         assert_eq!(staging_file_name("x/y.txt "), "y.txt");
+        // Each upload stages into its own directory.
+        assert_ne!(staging_path("a.txt", 1), staging_path("a.txt", 2));
+        assert_ne!(staging_path("a.txt", 1), staging_path("b.txt", 1));
     }
 
     #[test]
@@ -1869,6 +2087,148 @@ mod tests {
             names.iter().all(|n| !n.starts_with("darspack-upload")),
             "no row may carry a staging temp name: {names:?}"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pin_format_and_consecutive_pins_differ() {
+        let first = gen_pin();
+        assert_eq!(first.len(), 6);
+        assert!(first.chars().all(|c| c.is_ascii_digit()), "pin: {first}");
+        let second = gen_pin();
+        assert_eq!(second.len(), 6);
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn global_pin_budget_trips_across_addresses() {
+        let inner = Arc::new(Mutex::new(Inner {
+            pin: "123456".to_string(),
+            ..Default::default()
+        }));
+        for i in 0..MAX_GLOBAL_FAILS {
+            let verdict = check_pin(&inner, &format!("10.0.0.{i}"), "000000");
+            if i + 1 < MAX_GLOBAL_FAILS {
+                assert!(
+                    matches!(verdict, PinVerdict::Wrong),
+                    "attempt {i} must stay Wrong"
+                );
+            } else {
+                assert!(matches!(verdict, PinVerdict::Locked), "attempt {i} locks");
+            }
+        }
+        // Even the right PIN is refused while the budget lockout runs.
+        let verdict = check_pin(&inner, "10.9.9.9", "123456");
+        assert!(matches!(verdict, PinVerdict::Locked));
+    }
+
+    #[test]
+    fn gate_expires_at_deadline_and_after_stop() {
+        // Deadline already reached: liveness ends the session in place.
+        let inner = Arc::new(Mutex::new(Inner {
+            running: true,
+            deadline: Some(Instant::now()),
+            ..Default::default()
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        assert!(!session_live(&inner, &stop));
+        assert!(!inner.lock().unwrap().running);
+
+        // Open deadline: traffic keeps the session live until stopped.
+        let inner = Arc::new(Mutex::new(Inner {
+            running: true,
+            ..Default::default()
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let gate = LiveGate::new(inner.clone(), stop.clone());
+        assert!(gate.is_live());
+        stop.store(true, Ordering::SeqCst);
+        assert!(!gate.is_live());
+    }
+
+    #[test]
+    fn handler_semaphore_bounds_concurrency() {
+        let sem = Arc::new(HandlerSemaphore::new(2));
+        let first = sem.try_acquire().expect("first slot");
+        let _second = sem.try_acquire().expect("second slot");
+        assert!(sem.try_acquire().is_none());
+        drop(first);
+        assert!(sem.try_acquire().is_some());
+    }
+
+    #[test]
+    fn range_parser_rejects_numbers_past_u64() {
+        assert_eq!(parse_range("bytes=99999999999999999999-", 100), None);
+        assert_eq!(parse_range("bytes=-99999999999999999999", 100), None);
+        assert_eq!(parse_range("bytes=0-99999999999999999999", 100), None);
+        assert_eq!(
+            parse_range("bytes=0-18446744073709551615", 100),
+            Some((0, 99))
+        );
+        assert_eq!(parse_range("bytes=18446744073709551615-", 100), None);
+        assert_eq!(parse_range("bytes=-5", 100), Some((95, 99)));
+        assert_eq!(parse_range("bytes=5-3", 100), None);
+        assert_eq!(parse_range("bytes=90-", 100), Some((90, 99)));
+    }
+
+    #[test]
+    fn gated_reader_streams_a_slice_then_stops() {
+        use std::io::{Seek, SeekFrom};
+        let path = std::env::temp_dir().join(format!(
+            "darspack-rangetest-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"abcdefghij").unwrap();
+        let inner = Arc::new(Mutex::new(Inner {
+            running: true,
+            ..Default::default()
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let gate = LiveGate::new(inner, stop.clone());
+
+        let mut file = std::fs::File::open(&path).unwrap();
+        file.seek(SeekFrom::Start(2)).unwrap();
+        let mut reader = GateReader {
+            inner: file.take(3),
+            gate: gate.clone(),
+        };
+        let mut slice = Vec::new();
+        reader.read_to_end(&mut slice).unwrap();
+        assert_eq!(slice, b"cde");
+
+        stop.store(true, Ordering::SeqCst);
+        let mut buf = [0u8; 4];
+        assert!(reader.read(&mut buf).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sync_meta_body_over_the_cap_is_rejected() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-lansyncmeta-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = Library::new(base.join("library"));
+        {
+            let _conn = lib.connect().unwrap();
+        }
+        let shared = LanShared::default();
+        let info = start(&shared, lib.root().to_path_buf(), true).unwrap();
+
+        let body = "x".repeat(MAX_SYNC_META + 1);
+        let resp = raw_http(
+            info.port,
+            &format!(
+                "POST /api/sync-meta?pin={} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                info.pin,
+                body.len(),
+                body
+            ),
+        );
+        assert_eq!(status_of(&resp), 413, "resp: {resp}");
+
+        let _ = stop(&shared);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
