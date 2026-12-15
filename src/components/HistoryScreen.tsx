@@ -1,5 +1,4 @@
 // Activity history (تاریخچه): the database's activity_log, newest first.
-import { motion } from 'motion/react';
 import Icon from './Icon';
 import { formatDateJalali } from '../lib/format';
 import type { Strings } from '../i18n';
@@ -10,15 +9,15 @@ const ACTION_LABELS: Record<string, [string, string]> = {
   import_package: ['وارد کردن بسته', 'Package import'],
   web_upload: ['آپلود از گوشی', 'Phone upload'],
   edit: ['ویرایش جزئیات', 'Edit metadata'],
-  mcp_classify: ['دستهبندی توسط عامل', 'Agent classify'],
+  mcp_classify: ['دسته‌بندی توسط عامل', 'Agent classify'],
   mcp_export: ['خروجی بسته', 'Package export'],
   mcp_backup: ['پشتیبان', 'Backup'],
   delete_to_trash: ['انتقال به زباله', 'Move to trash'],
   restore_from_trash: ['بازیابی از زباله', 'Restore from trash'],
   purge_trash: ['حذف دائمی', 'Permanent delete'],
-  sync_meta: ['همگامسازی فراداده', 'Metadata sync'],
-  seed_sample: ['کتابخانهی نمونه', 'Sample library'],
-  migrate: ['بهروزرسانی پایگاه داده', 'Schema migration'],
+  sync_meta: ['همگام‌سازی فراداده', 'Metadata sync'],
+  seed_sample: ['کتابخانه‌ی نمونه', 'Sample library'],
+  migrate: ['به‌روزرسانی پایگاه داده', 'Schema migration'],
   feedback: ['بازخورد', 'Feedback'],
 };
 
@@ -46,8 +45,10 @@ export default function HistoryScreen({
     return (
       <div className="screen-pad">
         <h1 className="screen-title">{t.historyTitle}</h1>
-        <div className="empty-box" style={{ marginTop: '1rem' }}>
-          <Icon name="history" size={30} />
+        <div className="empty-box">
+          <span className="empty-box-icon">
+            <Icon name="history" size={26} />
+          </span>
           <h2>{t.historyEmpty}</h2>
         </div>
       </div>
@@ -58,23 +59,20 @@ export default function HistoryScreen({
     <div className="screen-pad">
       <h1 className="screen-title">{t.historyTitle}</h1>
       <ul className="history-list">
-        {entries.map((entry, i) => {
+        {entries.map((entry) => {
           const pair = ACTION_LABELS[entry.action] ?? [entry.action, entry.action];
           return (
-            <motion.li
-              key={entry.id}
-              className="history-row"
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ delay: Math.min(i * 0.02, 0.3) }}
-            >
-              <span className="history-dot" />
+            <li key={entry.id} className="history-row">
               <span className="history-main">
                 <span className="history-label">{fa ? pair[0] : pair[1]}</span>
-                {entry.detail && <span className="history-detail" dir="auto">{entry.detail}</span>}
+                {entry.detail && (
+                  <span className="history-detail">
+                    <bdi>{entry.detail}</bdi>
+                  </span>
+                )}
               </span>
               <span className="history-time">{formatDateJalali(entry.ts, fa)}</span>
-            </motion.li>
+            </li>
           );
         })}
       </ul>

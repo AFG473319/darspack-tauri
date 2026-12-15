@@ -1,8 +1,9 @@
-// Right-hand navigation rail (start side in RTL).
+// Start-side navigation column (right in RTL, left in LTR).
 //
-// The active item carries a sliding accent pill (layoutId), badges pop
-// when their count changes, and the brand bookmark sways gently — the
-// little alive touches from the Android app, widened for desktop.
+// Six stops in two groups: the library stops first, then the
+// housekeeping ones separated by a hairline. The active stop carries a
+// sliding soft fill (layoutId); counts are quiet badges, except the
+// unclassified count, which is the one number that asks for action.
 import { motion } from 'motion/react';
 import Icon from './Icon';
 import { persianDigits } from '../lib/normalize';
@@ -23,17 +24,7 @@ const NAV: { id: ViewId; icon: string; msgKey: NavMsgKey }[] = [
 
 function CountBadge({ count, fa, tone }: { count: number; fa: boolean; tone: 'warn' | 'plain' }) {
   if (!count) return null;
-  return (
-    <motion.span
-      key={count}
-      className={`nav-badge ${tone}`}
-      initial={{ scale: 0.5, opacity: 0 }}
-      animate={{ scale: 1, opacity: 1 }}
-      transition={{ type: 'spring', stiffness: 500, damping: 22 }}
-    >
-      {fa ? persianDigits(count) : count}
-    </motion.span>
-  );
+  return <span className={`nav-badge ${tone}`}>{fa ? persianDigits(count) : count}</span>;
 }
 
 export default function Sidebar({
@@ -69,7 +60,6 @@ export default function Sidebar({
         </div>
         <div className="brand-text">
           <div className="brand-name">{t.appName}</div>
-          <div className="brand-tag">{t.tagline}</div>
         </div>
       </div>
 
@@ -77,23 +67,22 @@ export default function Sidebar({
         {NAV.map((item) => {
           const active = view === item.id;
           return (
-            <motion.button
+            <button
               key={item.id}
               type="button"
               className={`nav-item ${active ? 'active' : ''}`}
               onClick={() => onNavigate(item.id)}
-              whileTap={{ scale: 0.97 }}
               aria-current={active ? 'page' : undefined}
             >
               {active && (
                 <motion.span
                   layoutId="nav-active-pill"
                   className="nav-pill"
-                  transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+                  transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
                 />
               )}
               <span className="nav-item-icon">
-                <Icon name={item.icon} size={19} />
+                <Icon name={item.icon} size={18} />
               </span>
               <span className="nav-item-label">{t[item.msgKey]}</span>
               {item.id === 'unclassified' && (
@@ -102,7 +91,7 @@ export default function Sidebar({
               {item.id === 'library' && total > 0 && (
                 <CountBadge count={total} fa={fa} tone="plain" />
               )}
-            </motion.button>
+            </button>
           );
         })}
       </nav>
@@ -132,15 +121,9 @@ export default function Sidebar({
           onClick={onToggleMode}
           aria-label="light/dark"
         >
-          <motion.span
-            key={modeIsDark ? 'moon' : 'sun'}
-            initial={{ rotate: -40, opacity: 0, scale: 0.6 }}
-            animate={{ rotate: 0, opacity: 1, scale: 1 }}
-            transition={{ type: 'spring', stiffness: 300, damping: 18 }}
-            className="mode-toggle-icon"
-          >
+          <span className="mode-toggle-icon">
             <Icon name={modeIsDark ? 'sun' : 'moon'} size={17} />
-          </motion.span>
+          </span>
         </button>
         {version && (
           <span className="sidebar-version">

@@ -95,10 +95,10 @@ export default function PackageModal({
       <motion.div
         className="modal-panel"
         style={{ width: 'min(40rem, 94vw)' }}
-        initial={{ opacity: 0, y: 24, scale: 0.97 }}
+        initial={{ opacity: 0, y: 10, scale: 0.985 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
-        exit={{ opacity: 0, y: 12, scale: 0.98 }}
-        transition={{ type: 'spring', stiffness: 320, damping: 30 }}
+        exit={{ opacity: 0, y: 6, scale: 0.99 }}
+        transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-head">
@@ -121,7 +121,7 @@ export default function PackageModal({
                 <motion.span
                   layoutId="pkg-mode-pill"
                   className="segmented-pill"
-                  transition={{ type: 'spring', stiffness: 500, damping: 38 }}
+                  transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
                 />
               )}
               <span className="segmented-label">{t.allFiles}</span>
@@ -137,7 +137,7 @@ export default function PackageModal({
                 <motion.span
                   layoutId="pkg-mode-pill"
                   className="segmented-pill"
-                  transition={{ type: 'spring', stiffness: 500, damping: 38 }}
+                  transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
                 />
               )}
               <span className="segmented-label">{t.examPack}</span>
@@ -184,7 +184,7 @@ export default function PackageModal({
                       />
                       <KindTile kind={file.kind ?? 'سایر'} size={32} />
                       <span className="review-row-name" title={file.originalName}>
-                        {file.originalName}
+                        <bdi>{file.originalName}</bdi>
                       </span>
                       <span className="row-meta">
                         {file.subjectName ?? t.noSubject}
@@ -209,7 +209,6 @@ export default function PackageModal({
             className="btn btn-primary"
             onClick={() => void handleExport()}
             disabled={saving || exportIds.length === 0}
-            whileTap={{ scale: 0.97 }}
           >
             <Icon name="package" size={16} />
             {saving ? t.saving : t.makePackage}

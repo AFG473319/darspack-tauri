@@ -82,10 +82,10 @@ export default function HelpModal({ t, onClose }: { t: Strings; onClose: () => v
       <motion.div
         className="modal-panel"
         style={{ width: 'min(44rem, 94vw)' }}
-        initial={{ opacity: 0, y: 24, scale: 0.97 }}
+        initial={{ opacity: 0, y: 10, scale: 0.985 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
-        exit={{ opacity: 0, y: 12, scale: 0.98 }}
-        transition={{ type: 'spring', stiffness: 320, damping: 30 }}
+        exit={{ opacity: 0, y: 6, scale: 0.99 }}
+        transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-head">

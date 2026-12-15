@@ -69,6 +69,15 @@ function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+/** Split a library path into the quiet parent and the folder name that
+ * identifies it in the top bar. */
+function splitPath(full: string): { parent: string; name: string } {
+  const trimmed = full.replace(/[/\\]+$/, '');
+  const cut = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  if (cut < 0) return { parent: '', name: trimmed };
+  return { parent: trimmed.slice(0, cut + 1), name: trimmed.slice(cut + 1) };
+}
+
 function SkeletonList() {
   return (
     <div className="screen-pad" aria-hidden="true">
@@ -665,6 +674,8 @@ export default function App() {
     }
   };
   const libraryEmpty = !loading && summary != null && summary.total === 0;
+  const libraryPath = summary?.libraryPath ?? '';
+  const pathParts = splitPath(libraryPath);
 
   const themeValue: ThemeContextValue = useMemo(
     () => ({ tokens, mode: effectiveMode, kindColors }),
@@ -698,8 +709,11 @@ export default function App() {
 
           <div className="main-col">
             <header className="topbar">
-              <span className="topbar-path mono" dir="ltr" title={summary?.libraryPath ?? ''}>
-                {summary?.libraryPath ?? '…'}
+              <span className="topbar-path" dir="ltr" title={libraryPath}>
+                {pathParts.parent && (
+                  <span className="topbar-path-parent">{pathParts.parent}</span>
+                )}
+                <span className="topbar-path-name">{pathParts.name || '…'}</span>
               </span>
               <span className="topbar-spacer" />
               {isLibraryView && (
@@ -709,7 +723,7 @@ export default function App() {
                     className="btn btn-ghost topbar-add"
                     onClick={() => void handleImport('folder')}
                   >
-                    <Icon name="folder-open" size={16} />
+                    <Icon name="folder-open" size={15} />
                     <span className="topbar-add-label">{t.addFolder}</span>
                   </button>
                   <button
@@ -717,12 +731,11 @@ export default function App() {
                     className="btn btn-primary topbar-add"
                     onClick={() => void handleImport('files')}
                   >
-                    <Icon name="plus" size={16} />
+                    <Icon name="plus" size={15} />
                     <span className="topbar-add-label">{t.addFiles}</span>
                   </button>
                 </>
               )}
-              <span className="topbar-hint">{t.clickFileHint}</span>
               <button
                 type="button"
                 className={`icon-btn${lanRunning ? ' lan-active' : ''}`}
@@ -794,10 +807,10 @@ export default function App() {
                 <motion.div
                   key={view}
                   className="screen-anim"
-                  initial={{ opacity: 0, y: 14 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -10 }}
-                  transition={{ duration: 0.18, ease: 'easeOut' }}
+                  initial={{ opacity: 0 }}
+                  animate={{ opacity: 1 }}
+                  exit={{ opacity: 0 }}
+                  transition={{ duration: 0.16, ease: 'easeOut' }}
                 >
                   {error ? (
                     <div className="screen-pad">
@@ -1009,10 +1022,10 @@ export default function App() {
                 <motion.div
                   key={toast.id}
                   className={`toast ${toast.kind}`}
-                  initial={{ opacity: 0, y: 16, scale: 0.96 }}
-                  animate={{ opacity: 1, y: 0, scale: 1 }}
-                  exit={{ opacity: 0, y: 8, scale: 0.97 }}
-                  transition={{ type: 'spring', stiffness: 380, damping: 30 }}
+                  initial={{ opacity: 0, y: 10 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: 6 }}
+                  transition={{ duration: 0.18, ease: 'easeOut' }}
                 >
                   <Icon
                     name={toast.kind === 'error' ? 'triangle-alert' : 'check'}

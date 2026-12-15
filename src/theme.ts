@@ -1,13 +1,17 @@
 // Desktop colour families (تم‌های رنگی دسکتاپ).
 //
-// A fresh desktop take on the paper-and-ink system the Android app uses:
-// same family idea (classic / pine / plum / honey × dark / light) built
-// for larger screens — deeper backgrounds, glassy layered surfaces and
-// hairline borders instead of boxes around every row. Every colour the
-// UI paints comes from these token objects. Components never hard-code
-// hex; App.tsx writes the active tokens onto CSS custom properties, so
-// switching family or mode animates through CSS transitions like a
-// crossfade.
+// Paper-and-ink families built around the app icon: a deep navy desk,
+// warm cream paper and one saffron bookmark in classic, with three
+// kindred palettes (pine, plum, honey) that keep the same contrast
+// contract. Every colour the UI paints comes from these token objects;
+// components never hard-code hex. App.tsx writes the active tokens onto
+// CSS custom properties, so switching family or mode crossfades.
+//
+// Two accent tokens keep text readable in every family:
+//   accent     — fills (primary button, focus ring, selection marks)
+//   accentInk  — accent-coloured text and icons on paper surfaces
+// Light palettes darken accentInk (and give accent a dark onAccent ink
+// or a deep fill) so every text pair clears WCAG AA.
 
 import type { FileKind } from './lib/types';
 
@@ -25,6 +29,7 @@ export type ThemeTokens = {
   muted: string;
   faint: string;
   accent: string;
+  accentInk: string;
   accentSoft: string;
   onAccent: string;
   primary: string;
@@ -48,115 +53,116 @@ export const FAMILIES: Record<FamilyId, ThemeFamily> = {
   classic: {
     labelFa: 'کلاسیک',
     labelEn: 'Classic',
-    swatch: '#e5ac3b',
+    swatch: '#e2a93b',
     dark: {
-      bg: '#0b0f1c', surface: '#141b30', surface2: '#1c2742', surface3: '#253352',
-      border: '#273354', borderSoft: '#1d2640', text: '#f2ecdc',
-      muted: '#a9b0c6', faint: '#727e9c', accent: '#e5ac3b',
-      accentSoft: '#33270f', onAccent: '#241703', primary: '#31477c',
-      selection: '#26365f', danger: '#e58a84', dangerSoft: '#3a2226',
-      success: '#8fd0a0', successSoft: '#17331f',
-      warningSoft: 'rgba(229, 172, 59, 0.12)',
+      bg: '#0d111b', surface: '#141a27', surface2: '#1b2333', surface3: '#243047',
+      border: '#2a3650', borderSoft: '#1d2639', text: '#f1ebdb',
+      muted: '#a3acc0', faint: '#76829e', accent: '#e2a93b',
+      accentInk: '#e2a93b', accentSoft: '#2f2612', onAccent: '#211603',
+      primary: '#3a5286', selection: '#24355c', danger: '#e6857f',
+      dangerSoft: '#3a2125', success: '#82c99a', successSoft: '#16301f',
+      warningSoft: 'rgba(226, 169, 59, 0.10)',
     },
     light: {
-      bg: '#f5eedf', surface: '#fffdf6', surface2: '#efe4cb', surface3: '#e7d9b8',
-      border: '#d9cca6', borderSoft: '#e7dcc0', text: '#1f2a45',
-      muted: '#5d6373', faint: '#9a9ca3', accent: '#d99a26',
-      accentSoft: '#f5e4b8', onAccent: '#241703', primary: '#31477c',
-      selection: '#dde5f5', danger: '#b23a34', dangerSoft: '#f9e8e2',
-      success: '#2e7d46', successSoft: '#e2f2e2',
-      warningSoft: 'rgba(217, 154, 38, 0.14)',
+      bg: '#f2ebdc', surface: '#fbf8f0', surface2: '#efe6d3', surface3: '#e4d7bb',
+      border: '#d5c6a3', borderSoft: '#e6dbc3', text: '#1d2437',
+      muted: '#575e70', faint: '#6f7483', accent: '#cf8f1f',
+      accentInk: '#8a5a0b', accentSoft: '#f3e3b9', onAccent: '#221703',
+      primary: '#31477c', selection: '#dbe3f3', danger: '#b03a34',
+      dangerSoft: '#f8e6e1', success: '#2c7443', successSoft: '#e0f0e1',
+      warningSoft: 'rgba(207, 143, 31, 0.12)',
     },
   },
   pine: {
     labelFa: 'کاجی',
     labelEn: 'Pine',
-    swatch: '#67c48a',
+    swatch: '#69bd88',
     dark: {
-      bg: '#0a120e', surface: '#121e17', surface2: '#1a2b20', surface3: '#233a2c',
-      border: '#274434', borderSoft: '#1c3327', text: '#ebf3e9',
-      muted: '#a3baa8', faint: '#6e8a78', accent: '#67c48a',
-      accentSoft: '#173526', onAccent: '#08170e', primary: '#1e5b40',
-      selection: '#1f4030', danger: '#e58a84', dangerSoft: '#3a2226',
-      success: '#8fd0a0', successSoft: '#17331f',
-      warningSoft: 'rgba(103, 196, 138, 0.12)',
+      bg: '#0b1310', surface: '#111d17', surface2: '#17281f', surface3: '#1f362a',
+      border: '#274535', borderSoft: '#1b3125', text: '#e9f2e7',
+      muted: '#9cb4a5', faint: '#708b7b', accent: '#69bd88',
+      accentInk: '#69bd88', accentSoft: '#12301f', onAccent: '#06180c',
+      primary: '#1f5a40', selection: '#1c3a2b', danger: '#e6857f',
+      dangerSoft: '#3a2125', success: '#82c99a', successSoft: '#16301f',
+      warningSoft: 'rgba(105, 189, 136, 0.10)',
     },
     light: {
-      bg: '#edf2e9', surface: '#fafcf7', surface2: '#e2eddb', surface3: '#cfdfc4',
-      border: '#c4d8bc', borderSoft: '#d8e8cf', text: '#1e3325',
-      muted: '#5c7163', faint: '#93a696', accent: '#4fa873',
-      accentSoft: '#d8edd9', onAccent: '#0b1f11', primary: '#1f5f43',
-      selection: '#d9ebd9', danger: '#b23a34', dangerSoft: '#f9e8e2',
-      success: '#2e7d46', successSoft: '#e2f2e2',
-      warningSoft: 'rgba(79, 168, 115, 0.14)',
+      bg: '#eef2e7', surface: '#f9fbf5', surface2: '#e4ecdc', surface3: '#d5e1c9',
+      border: '#c2d4b8', borderSoft: '#d6e3cc', text: '#1a2c20',
+      muted: '#52685a', faint: '#6a8075', accent: '#2f7d55',
+      accentInk: '#266a47', accentSoft: '#d6ebd9', onAccent: '#f7fbf6',
+      primary: '#1f5f43', selection: '#d6e8d7', danger: '#a83a34',
+      dangerSoft: '#f8e6e1', success: '#2c7443', successSoft: '#e0f0e1',
+      warningSoft: 'rgba(47, 125, 85, 0.10)',
     },
   },
   plum: {
     labelFa: 'آلویی',
     labelEn: 'Plum',
-    swatch: '#ee9cbd',
+    swatch: '#e595b7',
     dark: {
-      bg: '#130a12', surface: '#1e1220', surface2: '#2a1a2c', surface3: '#37223a',
-      border: '#422a40', borderSoft: '#331f33', text: '#f5eaf0',
-      muted: '#c2a3b3', faint: '#8c6f82', accent: '#ee9cbd',
-      accentSoft: '#3d1e30', onAccent: '#2b0a18', primary: '#6e2d4a',
-      selection: '#40253a', danger: '#e58a84', dangerSoft: '#3a2226',
-      success: '#8fd0a0', successSoft: '#17331f',
-      warningSoft: 'rgba(238, 156, 189, 0.12)',
+      bg: '#150d14', surface: '#1f141f', surface2: '#2a1c2b', surface3: '#372537',
+      border: '#462f44', borderSoft: '#352334', text: '#f4e9f0',
+      muted: '#bfa2b3', faint: '#8f7285', accent: '#e595b7',
+      accentInk: '#e595b7', accentSoft: '#3a1d2e', onAccent: '#2a0917',
+      primary: '#6b2d4a', selection: '#3d2439', danger: '#e6857f',
+      dangerSoft: '#3a2125', success: '#82c99a', successSoft: '#16301f',
+      warningSoft: 'rgba(229, 149, 183, 0.10)',
     },
     light: {
-      bg: '#f8edf1', surface: '#fff9fb', surface2: '#f5e1ea', surface3: '#eccad9',
-      border: '#e2bed0', borderSoft: '#eed3de', text: '#3a2230',
-      muted: '#7e5e6e', faint: '#ac92a0', accent: '#d96e98',
-      accentSoft: '#f9dce9', onAccent: '#300e1c', primary: '#8a3b5c',
-      selection: '#f6dee9', danger: '#b23a34', dangerSoft: '#f9e8e2',
-      success: '#2e7d46', successSoft: '#e2f2e2',
-      warningSoft: 'rgba(217, 110, 152, 0.14)',
+      bg: '#f7edf1', surface: '#fdf8fa', surface2: '#f3e0e9', surface3: '#e9ccd9',
+      border: '#dfbfd0', borderSoft: '#ecd3de', text: '#33202c',
+      muted: '#735667', faint: '#8a7080', accent: '#a8406c',
+      accentInk: '#953a61', accentSoft: '#f6dbe8', onAccent: '#fff8fb',
+      primary: '#86395b', selection: '#f2dbe6', danger: '#a83a34',
+      dangerSoft: '#f8e6e1', success: '#2c7443', successSoft: '#e0f0e1',
+      warningSoft: 'rgba(168, 64, 108, 0.10)',
     },
   },
   honey: {
     labelFa: 'عسلی',
     labelEn: 'Honey',
-    swatch: '#f0c75e',
+    swatch: '#ecc050',
     dark: {
-      bg: '#140f06', surface: '#201808', surface2: '#2c2110', surface3: '#3a2c15',
-      border: '#4a391d', borderSoft: '#382b16', text: '#f4ecda',
-      muted: '#b9aa87', faint: '#8a7b5d', accent: '#f0c75e',
-      accentSoft: '#3d3013', onAccent: '#241703', primary: '#6b4c1e',
-      selection: '#3d2c12', danger: '#e58a84', dangerSoft: '#3a2226',
-      success: '#8fd0a0', successSoft: '#17331f',
-      warningSoft: 'rgba(240, 199, 94, 0.12)',
+      bg: '#151006', surface: '#1f180a', surface2: '#2b2111', surface3: '#382b16',
+      border: '#4a391d', borderSoft: '#372a15', text: '#f3ebd9',
+      muted: '#b6a785', faint: '#8c7e60', accent: '#ecc050',
+      accentInk: '#ecc050', accentSoft: '#3a2d12', onAccent: '#241703',
+      primary: '#6a4c1f', selection: '#3a2b12', danger: '#e6857f',
+      dangerSoft: '#3a2125', success: '#82c99a', successSoft: '#16301f',
+      warningSoft: 'rgba(236, 192, 80, 0.10)',
     },
     light: {
-      bg: '#f7f0dc', surface: '#fffbee', surface2: '#f1e4c2', surface3: '#e6d5a3',
-      border: '#dfce9f', borderSoft: '#ead9b2', text: '#352b16',
-      muted: '#786b4d', faint: '#a39372', accent: '#d9a52c',
-      accentSoft: '#f6e8bf', onAccent: '#241703', primary: '#6b4c1e',
-      selection: '#f3e5bc', danger: '#b23a34', dangerSoft: '#f9e8e2',
-      success: '#2e7d46', successSoft: '#e2f2e2',
-      warningSoft: 'rgba(217, 165, 44, 0.14)',
+      bg: '#f6efdb', surface: '#fdf9ee', surface2: '#f1e4c4', surface3: '#e6d5a5',
+      border: '#dccb9c', borderSoft: '#e9d9b3', text: '#2f2714',
+      muted: '#6d6148', faint: '#857759', accent: '#c98d1c',
+      accentInk: '#845808', accentSoft: '#f4e5bc', onAccent: '#241703',
+      primary: '#6a4c1f', selection: '#f2e3ba', danger: '#a83a34',
+      dangerSoft: '#f8e6e1', success: '#2c7443', successSoft: '#e0f0e1',
+      warningSoft: 'rgba(201, 141, 28, 0.12)',
     },
   },
 };
 
 export const FAMILY_ORDER: FamilyId[] = ['classic', 'pine', 'plum', 'honey'];
 
-// File-kind badge colours, shared with the sibling apps so a جزوه is the
-// same colour everywhere in the family.
+// File-kind colours, shared with the sibling apps so a جزوه is the
+// same colour everywhere in the family. Used for small glyphs and dots
+// on paper surfaces, so each clears AA against both surface tones.
 export const KIND_COLORS: Record<PaletteMode, Record<FileKind, string>> = {
   dark: {
-    'جزوه': '#7cc7ff',
-    'نمونه‌سوال': '#f2c14e',
-    'کاربرگ': '#8fe3b0',
-    'تکلیف': '#c9a7eb',
-    'سایر': '#aab2c0',
+    'جزوه': '#79b6ee',
+    'نمونه‌سوال': '#e3b04b',
+    'کاربرگ': '#7bc99b',
+    'تکلیف': '#b597e0',
+    'سایر': '#9aa4b5',
   },
   light: {
-    'جزوه': '#1d6fb8',
-    'نمونه‌سوال': '#a8740a',
-    'کاربرگ': '#1e8a4c',
-    'تکلیف': '#7c4dbd',
-    'سایر': '#5b6472',
+    'جزوه': '#1e64a5',
+    'نمونه‌سوال': '#855606',
+    'کاربرگ': '#1d7747',
+    'تکلیف': '#6b45a8',
+    'سایر': '#556070',
   },
 };
 

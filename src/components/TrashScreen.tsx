@@ -128,22 +128,13 @@ export default function TrashScreen({
     return (
       <div className="screen-pad">
         <h1 className="screen-title">{t.trashTitle}</h1>
-        <motion.div
-          className="empty-box"
-          initial={{ opacity: 0, y: 16 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ type: 'spring', stiffness: 280, damping: 28 }}
-        >
-          <motion.span
-            className="empty-box-icon"
-            animate={{ rotate: [-3, 3, -3] }}
-            transition={{ duration: 4.5, repeat: Infinity, ease: 'easeInOut' }}
-          >
-            <Icon name="trash-2" size={34} />
-          </motion.span>
+        <div className="empty-box">
+          <span className="empty-box-icon">
+            <Icon name="trash-2" size={28} />
+          </span>
           <h2>{t.trashEmptyTitle}</h2>
           <p>{t.trashEmptyBody}</p>
-        </motion.div>
+        </div>
       </div>
     );
   }
@@ -164,40 +155,32 @@ export default function TrashScreen({
       </div>
 
       <ul className="trash-rows">
-        {entries.map((entry, i) => {
+        {entries.map((entry) => {
           const isChecked = checked.has(entry.trashName);
           return (
-            <motion.li
-              key={entry.trashName}
-              className="trash-row"
-              initial={{ opacity: 0, y: 12 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ delay: i * 0.05 }}
-            >
+            <li key={entry.trashName} className="trash-row">
               <div className="trash-row1">
                 <button
                   type="button"
                   className={`row-check ${isChecked ? 'on' : ''}`}
                   aria-label={t.selected}
+                  aria-pressed={isChecked}
                   onClick={() => toggleCheck(entry.trashName)}
                 >
                   {isChecked && (
-                    <motion.span
-                      className="row-check-box"
-                      initial={{ scale: 0.4, opacity: 0 }}
-                      animate={{ scale: 1, opacity: 1 }}
-                      transition={{ type: 'spring', stiffness: 600, damping: 24 }}
-                    >
+                    <span className="row-check-box">
                       <Icon name="check" size={13} />
-                    </motion.span>
+                    </span>
                   )}
                 </button>
                 <span className="trash-row1-main">
-                  <span className="trash-row-name">{entry.originalName}</span>
+                  <span className="trash-row-name">
+                    <bdi>{entry.originalName}</bdi>
+                  </span>
                   <span className="trash-row-meta">
                     {entry.subjectName && <span>{entry.subjectName}</span>}
                     {entry.kind && <KindBadge kind={entry.kind} />}
-                    <span>{formatSize(entry.sizeBytes, fa)}</span>
+                    <span dir="ltr">{formatSize(entry.sizeBytes, fa)}</span>
                     {entry.deletedAt && (
                       <span>
                         {t.deletedAt}: {formatDateJalali(entry.deletedAt, fa)}
@@ -213,10 +196,11 @@ export default function TrashScreen({
                   disabled={busy}
                   onClick={() => void runBusy(() => onRestore([entry.trashName]))}
                 >
-                  <Icon name="rotate-ccw" size={17} />
+                  <Icon name="rotate-ccw" size={15} />
+                  <span>{t.restoreFromTrash}</span>
                 </button>
               </div>
-            </motion.li>
+            </li>
           );
         })}
       </ul>
@@ -225,10 +209,10 @@ export default function TrashScreen({
         {selectedNames.length > 0 && (
           <motion.div
             className="selection-dock"
-            initial={{ y: 80, opacity: 0, scale: 0.95 }}
-            animate={{ y: 0, opacity: 1, scale: 1 }}
-            exit={{ y: 80, opacity: 0, scale: 0.95 }}
-            transition={{ type: 'spring', stiffness: 340, damping: 30 }}
+            initial={{ y: 24, opacity: 0 }}
+            animate={{ y: 0, opacity: 1 }}
+            exit={{ y: 16, opacity: 0 }}
+            transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
           >
             <span className="dock-count">
               {formatCount(selectedNames.length, fa)} {t.selected}

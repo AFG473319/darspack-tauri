@@ -101,10 +101,10 @@ export default function BulkEditModal({
       <motion.div
         className="modal-panel"
         style={{ width: 'min(34rem, 94vw)' }}
-        initial={{ opacity: 0, y: 24, scale: 0.97 }}
+        initial={{ opacity: 0, y: 10, scale: 0.985 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
-        exit={{ opacity: 0, y: 12, scale: 0.98 }}
-        transition={{ type: 'spring', stiffness: 320, damping: 30 }}
+        exit={{ opacity: 0, y: 6, scale: 0.99 }}
+        transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-head">
@@ -203,16 +203,10 @@ export default function BulkEditModal({
                     key={k}
                     type="button"
                     className={`kind-chip ${kind === k ? 'on' : ''}`}
+                    aria-pressed={kind === k}
                     disabled={!useKind}
                     onClick={() => setKind(k)}
                   >
-                    {kind === k && (
-                      <motion.span
-                        layoutId="bulk-kind-pill"
-                        className="kind-chip-pill"
-                        transition={{ type: 'spring', stiffness: 500, damping: 38 }}
-                      />
-                    )}
                     <span className="kind-chip-label">{k}</span>
                   </button>
                 ))}
@@ -269,7 +263,6 @@ export default function BulkEditModal({
             className="btn btn-primary"
             onClick={() => void handleApply()}
             disabled={saving}
-            whileTap={{ scale: 0.97 }}
           >
             <Icon name="check" size={16} />
             {saving ? t.saving : t.applyToSelected}

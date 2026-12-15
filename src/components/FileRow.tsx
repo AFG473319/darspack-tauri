@@ -1,31 +1,18 @@
-// One library row: checkbox, kind tile, name + meta line, flag pills.
+// One library row: checkbox, kind glyph, name + meta line, flags.
 //
-// Rows are motion components with layout enabled, so filtering and
-// sorting glide instead of jumping. Entrance is staggered by the parent
-// list (variants). The whole row is a button-like surface; the checkbox
-// is the only nested interactive element and stops propagation.
-import type { MouseEvent as ReactMouseEvent } from 'react';
-import { motion, type Variants } from 'motion/react';
+// The whole row is a button-like surface; the checkbox is the only
+// nested interactive element and stops propagation. The kind travels
+// as the glyph and a screen-reader label, so the meta line stays short
+// enough to scan. Names and sizes are wrapped in <bdi> / dir="ltr" so
+// mixed Persian–Latin text keeps the row's alignment and reads in the
+// right order.
+import { Fragment, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import Icon from './Icon';
 import { KindTile, FlagBadges } from './ui';
 import { persianDigits } from '../lib/normalize';
-import { formatSize, formatSchoolYear, formatDateJalali } from '../lib/format';
+import { formatSize, formatDateJalali } from '../lib/format';
 import type { LibraryFile } from '../lib/types';
 import type { Strings } from '../i18n';
-
-const rowVariants: Variants = {
-  hidden: { opacity: 0, y: 14 },
-  show: (index: number) => ({
-    opacity: 1,
-    y: 0,
-    transition: {
-      type: 'spring',
-      stiffness: 380,
-      damping: 32,
-      delay: Math.min(index * 0.035, 0.35),
-    },
-  }),
-};
 
 export default function FileRow({
   file,
@@ -33,7 +20,6 @@ export default function FileRow({
   fa,
   checked,
   active,
-  index = 0,
   onToggleCheck,
   onOpen,
   onOpenExternal,
@@ -44,35 +30,28 @@ export default function FileRow({
   fa: boolean;
   checked: boolean;
   active: boolean;
-  /** Position in the visible list — staggers the entrance. */
-  index?: number;
   onToggleCheck: (id: number) => void;
   onOpen: (file: LibraryFile) => void;
   /** Double-click opens the stored file in the OS default viewer. */
   onOpenExternal?: (file: LibraryFile) => void;
   onContextMenu?: (file: LibraryFile, e: ReactMouseEvent) => void;
 }) {
-  const metaParts: string[] = [];
-  metaParts.push(file.subjectName ?? t.noSubject);
+  const meta: ReactNode[] = [file.subjectName ?? t.noSubject];
   if (file.chapter != null) {
-    metaParts.push(`${t.chapter} ${fa ? persianDigits(file.chapter) : file.chapter}`);
+    meta.push(`${t.chapter} ${fa ? persianDigits(file.chapter) : file.chapter}`);
   }
   if (file.lesson != null) {
-    metaParts.push(`${t.lesson} ${fa ? persianDigits(file.lesson) : file.lesson}`);
+    meta.push(`${t.lesson} ${fa ? persianDigits(file.lesson) : file.lesson}`);
   }
-  if (file.schoolYear) metaParts.push(formatSchoolYear(file.schoolYear, fa));
-  metaParts.push(formatSize(file.sizeBytes, fa));
-  metaParts.push(formatDateJalali(file.importedAt, fa));
+  meta.push(
+    <span dir="ltr" key="size">
+      {formatSize(file.sizeBytes, fa)}
+    </span>,
+  );
+  meta.push(formatDateJalali(file.importedAt, fa));
 
   return (
-    <motion.li
-      layout
-      custom={index}
-      initial="hidden"
-      animate="show"
-      exit={{ opacity: 0, scale: 0.98, transition: { duration: 0.12 } }}
-      variants={rowVariants}
-      transition={{ type: 'spring', stiffness: 380, damping: 32 }}
+    <li
       onContextMenu={(e) => onContextMenu?.(file, e)}
       className={`file-row ${checked ? 'is-checked' : ''} ${active ? 'is-active' : ''} ${file.available ? '' : 'is-missing'}`}
     >
@@ -80,20 +59,16 @@ export default function FileRow({
         type="button"
         className={`row-check ${checked ? 'on' : ''}`}
         aria-label={t.selected}
+        aria-pressed={checked}
         onClick={(e) => {
           e.stopPropagation();
           onToggleCheck(file.id);
         }}
       >
         {checked && (
-          <motion.span
-            className="row-check-box"
-            initial={{ scale: 0.4, opacity: 0 }}
-            animate={{ scale: 1, opacity: 1 }}
-            transition={{ type: 'spring', stiffness: 600, damping: 24 }}
-          >
+          <span className="row-check-box">
             <Icon name="check" size={13} />
-          </motion.span>
+          </span>
         )}
       </button>
 
@@ -106,17 +81,22 @@ export default function FileRow({
         <KindTile kind={file.kind ?? 'سایر'} />
         <span className="row-text">
           <span className="row-name" title={file.originalName}>
-            {file.originalName}
+            <bdi>{file.originalName}</bdi>
           </span>
           <span className="row-meta">
-            {file.kind} {fa ? '، ' : ', '}
-            {metaParts.join(fa ? '، ' : ', ')}
+            <span className="sr-only">{file.kind}</span>
+            {meta.map((part, i) => (
+              <Fragment key={i}>
+                {i > 0 ? ' · ' : ''}
+                {part}
+              </Fragment>
+            ))}
           </span>
         </span>
         <span className="row-side">
           <FlagBadges file={file} t={t} />
         </span>
       </button>
-    </motion.li>
+    </li>
   );
 }

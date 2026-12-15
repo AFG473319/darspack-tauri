@@ -42,7 +42,7 @@ function Segmented<T extends string>({
               <motion.span
                 layoutId={layoutId}
                 className="segmented-pill"
-                transition={{ type: 'spring', stiffness: 500, damping: 38 }}
+                transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
               />
             )}
             <span className="segmented-label">{opt.label}</span>
@@ -125,20 +125,9 @@ export default function SettingsScreen({
   };
   return (
     <div className="screen-pad settings-screen">
-      <motion.h1
-        className="screen-title"
-        initial={{ opacity: 0, y: 12 }}
-        animate={{ opacity: 1, y: 0 }}
-      >
-        {t.settingsTitle}
-      </motion.h1>
+      <h1 className="screen-title">{t.settingsTitle}</h1>
 
-      <motion.section
-        className="settings-card"
-        initial={{ opacity: 0, y: 16 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ delay: 0.05 }}
-      >
+      <section className="settings-card">
         <h2 className="settings-heading">
           <Icon name="sparkles" size={17} />
           {t.appearance}
@@ -162,7 +151,7 @@ export default function SettingsScreen({
                     <motion.span
                       layoutId="family-ring"
                       className="family-ring"
-                      transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+                      transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
                     />
                   )}
                   <span
@@ -265,14 +254,9 @@ export default function SettingsScreen({
           <Icon name="info" size={15} />
           {t.motionNote}
         </p>
-      </motion.section>
+      </section>
 
-      <motion.section
-        className="settings-card"
-        initial={{ opacity: 0, y: 16 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ delay: 0.12 }}
-      >
+      <section className="settings-card">
         <h2 className="settings-heading">
           <Icon name="bookmark" size={17} />
           {t.about}
@@ -292,64 +276,58 @@ export default function SettingsScreen({
           </div>
         </dl>
         <a
-          className="btn btn-ghost about-link"
+          className="about-link"
           href="https://github.com/AFG473319/darspack-tauri"
           target="_blank"
           rel="noreferrer"
         >
-          <Icon name="external-link" size={16} />
+          <Icon name="external-link" size={15} />
           github.com/AFG473319/darspack-tauri
         </a>
         <div className="relocate-block">
           <div className="setting-label">{t.relocationTitle}</div>
           <p className="modal-sub">{t.relocationHint}</p>
-          <input
-            id="relocate-dest"
-            placeholder={libraryPath}
-            dir="ltr"
-            disabled={busy}
-            style={{ width: '100%', marginBottom: '0.6rem' }}
-          />
-          <button
-            type="button"
-            className="btn btn-ghost"
-            disabled={busy}
-            onClick={() => void runLocationChange(onRelocate)}
-          >
-            <Icon name="folder-open" size={16} />
-            {t.relocationTitle}
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost"
-            disabled={busy}
-            style={{ marginInlineStart: '0.4rem' }}
-            onClick={() => void chooseFolder()}
-          >
-            {t.relocationChoose}
-          </button>
-          <p className="modal-sub" style={{ marginTop: '0.9rem' }}>
-            {t.switchLibraryHint}
-          </p>
-          <button
-            type="button"
-            className="btn btn-ghost"
-            disabled={busy}
-            onClick={() => void runLocationChange(onSwitchLibrary)}
-          >
-            {t.switchLibraryTitle}
-          </button>
+          <input id="relocate-dest" placeholder={libraryPath} dir="ltr" disabled={busy} />
+          <div className="relocate-actions">
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={busy}
+              onClick={() => void runLocationChange(onRelocate)}
+            >
+              <Icon name="folder-open" size={15} />
+              {t.relocationTitle}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={busy}
+              onClick={() => void chooseFolder()}
+            >
+              {t.relocationChoose}
+            </button>
+          </div>
+          <p className="modal-sub">{t.switchLibraryHint}</p>
+          <div className="relocate-actions">
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={busy}
+              onClick={() => void runLocationChange(onSwitchLibrary)}
+            >
+              {t.switchLibraryTitle}
+            </button>
+          </div>
         </div>
         <button
           type="button"
-          className="btn btn-ghost about-link"
-          style={{ marginTop: '0.7rem' }}
+          className="about-link"
           onClick={onRestoreBackup}
         >
-          <Icon name="rotate-ccw" size={16} />
+          <Icon name="rotate-ccw" size={15} />
           {t.restoreBackup}
         </button>
-      </motion.section>
+      </section>
     </div>
   );
 }

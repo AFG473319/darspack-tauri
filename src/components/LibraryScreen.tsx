@@ -1,4 +1,4 @@
-// The library: stat cards, search + filters, the ruled file list,
+// The library: header, ledger strip, search + filters, the file list,
 // selection dock, context menu, and the detail inspector.
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
@@ -7,7 +7,7 @@ import FileRow from './FileRow';
 import DetailPane from './DetailPane';
 import SubjectSelect from './SubjectSelect';
 import ContextMenu from './ContextMenu';
-import { AnimatedNumber, StatCard } from './ui';
+import { StatCard } from './ui';
 import { useTheme } from '../lib/theme-context';
 import { KINDS } from '../theme';
 import { persianDigits } from '../lib/normalize';
@@ -207,6 +207,17 @@ export default function LibraryScreen({
   ];
 
   const title = view === 'unclassified' ? t.navUnclassified : t.allFiles;
+  const unclassifiedTotal = files.filter((f) => f.subjectId == null).length;
+  const narrowed = filtered.length !== (view === 'unclassified' ? unclassifiedTotal : files.length);
+  const scopeTotal = view === 'unclassified' ? unclassifiedTotal : files.length;
+  let subtitle = t.tagline;
+  if (view === 'unclassified') {
+    subtitle = narrowed
+      ? `${formatCount(filtered.length, fa)} ${t.of} ${formatCount(scopeTotal, fa)} ${t.totalFiles}`
+      : t.unclassifiedSub;
+  } else if (narrowed) {
+    subtitle = `${formatCount(filtered.length, fa)} ${t.of} ${formatCount(scopeTotal, fa)} ${t.totalFiles}`;
+  }
 
   return (
     <div
@@ -226,91 +237,45 @@ export default function LibraryScreen({
       }}
     >
       {(dragOver || nativeDragOver) && (
-        <motion.div
-          className="drop-overlay"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-        >
-          <motion.div
-            animate={{ y: [0, -8, 0] }}
-            transition={{ duration: 1.2, repeat: Infinity, ease: 'easeInOut' }}
-          >
+        <div className="drop-overlay">
+          <div>
             <Icon name="upload" size={40} />
             <p>{t.dropToImport}</p>
-          </motion.div>
-        </motion.div>
+          </div>
+        </div>
       )}
       <div className="library-head">
         <div>
           <h1 className="screen-title">{title}</h1>
-          <p className="screen-sub">
-            {formatCount(filtered.length, fa)} {t.totalFiles}
-            {summary?.libraryPath ? ` · ${summary.libraryPath}` : ''}
-          </p>
+          <p className="screen-sub">{subtitle}</p>
         </div>
       </div>
 
       {view !== 'unclassified' && summary && (
         <div className="stat-row">
-          <StatCard icon="file-text" label={t.totalFiles} delay={0}>
-            <AnimatedNumber value={summary.total} format={(n) => formatCount(n, fa)} />
+          <StatCard label={t.totalFiles}>{formatCount(summary.total, fa)}</StatCard>
+          <StatCard label={t.totalSubjects}>
+            {formatCount(summary.subjects.length, fa)}
           </StatCard>
-          <StatCard icon="book-open" label={t.totalSubjects} delay={0.06}>
-            <AnimatedNumber
-              value={summary.subjects.length}
-              format={(n) => formatCount(n, fa)}
-            />
+          <StatCard label={t.navUnclassified} onClick={() => onNavigate('unclassified')}>
+            {formatCount(summary.unclassified, fa)}
           </StatCard>
-          <StatCard
-            icon="circle-help"
-            label={t.navUnclassified}
-            delay={0.12}
-            onClick={() => onNavigate('unclassified')}
-          >
-            <AnimatedNumber value={summary.unclassified} format={(n) => formatCount(n, fa)} />
-          </StatCard>
-          <StatCard icon="copy" label={t.wastedBytes} delay={0.18}>
-            <AnimatedNumber value={summary.dupWastedBytes} format={(n) => formatSize(n, fa)} />
+          <StatCard label={t.wastedBytes}>
+            <span dir="ltr">{formatSize(summary.dupWastedBytes, fa)}</span>
           </StatCard>
         </div>
       )}
 
       <div className="toolbar">
-        <div className="search-box">
-          <Icon name="search" size={18} />
-          <input
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder={t.searchPlaceholder}
-            aria-label={t.searchPlaceholder}
-          />
-          <span className="search-bar" />
-        </div>
-
-        <div className="filter-row">
-          <div className="chip-row" role="tablist" aria-label={t.kind}>
-            <button
-              type="button"
-              className={`chip ${kindFilter === 'all' ? 'on' : ''}`}
-              onClick={() => setKindFilter('all')}
-            >
-              {t.allFiles}
-            </button>
-            {KINDS.map((k) => (
-              <button
-                key={k}
-                type="button"
-                className={`chip ${kindFilter === k ? 'on' : ''}`}
-                onClick={() => setKindFilter(k)}
-              >
-                <span
-                  className="chip-dot"
-                  style={{ backgroundColor: kindColors[k] }}
-                />
-                {k}
-              </button>
-            ))}
+        <div className="toolbar-row">
+          <div className="search-box">
+            <Icon name="search" size={17} />
+            <input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={t.searchPlaceholder}
+              aria-label={t.searchPlaceholder}
+            />
           </div>
 
           <SubjectSelect
@@ -323,67 +288,90 @@ export default function LibraryScreen({
             value={sortKey}
             onChange={(v: string) => setSortKey(v as SortKey)}
             ariaLabel={t.sortLabel}
+            prefix={t.sortLabel}
           />
           <SubjectSelect
             options={subjectOptions}
             value={subjectFilter}
             onChange={setSubjectFilter}
             ariaLabel={t.subject}
+            prefix={t.subject}
           />
         </div>
 
-        <div className="package-actions">
-          <button type="button" className="btn btn-ghost btn-sm" onClick={onOpenPackageModal}>
-            <Icon name="package" size={15} />
-            {t.makePackage}
-          </button>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={onVerifyPackage}>
-            <Icon name="circle-check" size={15} />
-            {t.verifyPackage}
-          </button>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={onImportPackage}>
-            <Icon name="download" size={15} />
-            {t.importPackage}
-          </button>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={onExportBackup}>
-            <Icon name="archive" size={15} />
-            {t.backupLibrary}
-          </button>
+        <div className="filter-row">
+          <div className="chip-row" role="group" aria-label={t.kind}>
+            <button
+              type="button"
+              className={`chip ${kindFilter === 'all' ? 'on' : ''}`}
+              aria-pressed={kindFilter === 'all'}
+              onClick={() => setKindFilter('all')}
+            >
+              {t.allFiles}
+            </button>
+            {KINDS.map((k) => (
+              <button
+                key={k}
+                type="button"
+                className={`chip ${kindFilter === k ? 'on' : ''}`}
+                aria-pressed={kindFilter === k}
+                onClick={() => setKindFilter(k)}
+              >
+                <span
+                  className="chip-dot"
+                  style={{ backgroundColor: kindColors[k] }}
+                />
+                {k}
+              </button>
+            ))}
+          </div>
+
+          <div className="package-actions">
+            <button type="button" className="btn btn-ghost btn-sm" onClick={onOpenPackageModal}>
+              <Icon name="package" size={15} />
+              {t.makePackage}
+            </button>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={onVerifyPackage}>
+              <Icon name="circle-check" size={15} />
+              {t.verifyPackage}
+            </button>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={onImportPackage}>
+              <Icon name="download" size={15} />
+              {t.importPackage}
+            </button>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={onExportBackup}>
+              <Icon name="archive" size={15} />
+              {t.backupLibrary}
+            </button>
+          </div>
         </div>
       </div>
 
       {filtered.length === 0 ? (
-        <motion.div
-          className="no-results"
-          initial={{ opacity: 0, y: 12 }}
-          animate={{ opacity: 1, y: 0 }}
-        >
+        <div className="no-results">
           <span className="no-results-icon">
-            <Icon name="search" size={26} />
+            <Icon name="search" size={22} />
           </span>
           <h2>{t.noResults}</h2>
           <p>{t.noResultsHint}</p>
-        </motion.div>
+        </div>
       ) : (
         <>
           <ul className="file-rows">
-            <AnimatePresence>
-              {visible.map((file, i) => (
-                <FileRow
-                  key={file.id}
-                  index={i}
-                  file={file}
-                  t={t}
-                  fa={fa}
-                  checked={checked.has(file.id)}
-                  active={detailFile?.id === file.id}
-                  onToggleCheck={toggleCheck}
-                  onOpen={onOpenFile}
-                  onOpenExternal={onOpenFileExternal}
-                  onContextMenu={openMenu}
-                />
-              ))}
-            </AnimatePresence>
+            {visible.map((file) => (
+              <FileRow
+                key={file.id}
+                file={file}
+                t={t}
+                fa={fa}
+                checked={checked.has(file.id)}
+                active={detailFile?.id === file.id}
+                onToggleCheck={toggleCheck}
+                onOpen={onOpenFile}
+                onOpenExternal={onOpenFileExternal}
+                onContextMenu={openMenu}
+              />
+            ))}
           </ul>
 
           <div className="list-foot">
@@ -408,10 +396,10 @@ export default function LibraryScreen({
         {checked.size > 0 && (
           <motion.div
             className="selection-dock"
-            initial={{ y: 80, opacity: 0, scale: 0.95 }}
-            animate={{ y: 0, opacity: 1, scale: 1 }}
-            exit={{ y: 80, opacity: 0, scale: 0.95 }}
-            transition={{ type: 'spring', stiffness: 340, damping: 30 }}
+            initial={{ y: 24, opacity: 0 }}
+            animate={{ y: 0, opacity: 1 }}
+            exit={{ y: 16, opacity: 0 }}
+            transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
           >
             <span className="dock-count">
               {formatCount(checked.size, fa)} {t.selected}

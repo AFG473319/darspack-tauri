@@ -138,10 +138,10 @@ export default function ImportReviewModal({
     >
       <motion.div
         className="modal-panel"
-        initial={{ opacity: 0, y: 24, scale: 0.97 }}
+        initial={{ opacity: 0, y: 10, scale: 0.985 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
-        exit={{ opacity: 0, y: 12, scale: 0.98 }}
-        transition={{ type: 'spring', stiffness: 320, damping: 30 }}
+        exit={{ opacity: 0, y: 6, scale: 0.99 }}
+        transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-head">
@@ -202,13 +202,14 @@ export default function ImportReviewModal({
                 <motion.div
                   key={file.id}
                   className="review-row"
-                  initial={{ opacity: 0, y: 10 }}
+                  initial={{ opacity: 0, y: 8 }}
                   animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.18, ease: 'easeOut' }}
                 >
                   <div className="review-row-head">
                     <KindTile kind={file.kind ?? 'سایر'} size={36} />
                     <span className="review-row-name" title={file.originalName}>
-                      {file.originalName}
+                      <bdi>{file.originalName}</bdi>
                     </span>
                   </div>
 
@@ -253,15 +254,9 @@ export default function ImportReviewModal({
                         key={k}
                         type="button"
                         className={`kind-chip ${row.kind === k ? 'on' : ''}`}
+                        aria-pressed={row.kind === k}
                         onClick={() => patchRow(file.id, { kind: k })}
                       >
-                        {row.kind === k && (
-                          <motion.span
-                            layoutId={`review-kind-${file.id}`}
-                            className="kind-chip-pill"
-                            transition={{ type: 'spring', stiffness: 500, damping: 38 }}
-                          />
-                        )}
                         <span className="kind-chip-label">{k}</span>
                       </button>
                     ))}
@@ -281,7 +276,6 @@ export default function ImportReviewModal({
             className="btn btn-primary"
             onClick={() => void handleSaveAll()}
             disabled={saving}
-            whileTap={{ scale: 0.97 }}
           >
             {saving ? t.saving : t.saveAll}
           </motion.button>

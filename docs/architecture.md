@@ -227,3 +227,21 @@ fed by `LanInfo.expiresAt` when armed; the share dialog lays PIN,
 addresses and QR side by side so it fits without scrolling. The MCP
 sidecar is smoke-tested over real stdio in the CI check and build
 jobs (`scripts/mcp_smoke.py`).
+### Paper-and-ink pass
+
+One coherent system replaces the layered notebook and rounded passes. A
+flat surface column holds navigation in two groups (library stops, then
+housekeeping), the content field is warm paper, and a ledger strip
+carries the four figures without icon cards. Sort and subject triggers
+name their field, the four package/backup actions sit as quiet text
+buttons at the end of the filter row, and each file row shows a kind
+glyph with a short meta line (subject, chapter/lesson, size, date).
+Names and sizes are isolated with `<bdi>` / `dir="ltr"` so mixed
+Persian–Latin text keeps row alignment. Controls share one radius scale
+(text buttons are no longer pills), accent text uses a dedicated
+`accentInk` token so every family clears WCAG AA in both modes, and
+headings carry no letter-spacing in Persian. Decorative loops, count-up
+springs and hover scaling are gone; motion is limited to 120–180 ms
+ease-out state transitions. Dialogs drop the tinted header band, the
+trash restore action is labelled, and the detail pane clears the top bar
+and the LAN banner.

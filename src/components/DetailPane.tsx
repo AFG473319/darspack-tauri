@@ -1,7 +1,7 @@
 // File detail inspector: editable metadata + flag explanations.
 //
 // A fixed panel with its own scroll area (the page never scrolls it
-// away), a themed header band, and a spring entrance from the end edge.
+// away) and a short slide-in from the end edge.
 // The form is a full-replace edit (same contract as the Python app's
 // metadata dialog): subject text (empty clears it — unclassified is a
 // first-class state, never silently invented), فصل/درس numbers, kind
@@ -129,21 +129,21 @@ export default function DetailPane({
   return (
     <motion.aside
       className="detail-pane"
-      initial={{ x: fa ? -48 : 48, opacity: 0 }}
+      initial={{ x: fa ? -24 : 24, opacity: 0 }}
       animate={{ x: 0, opacity: 1 }}
-      exit={{ x: fa ? -48 : 48, opacity: 0 }}
-      transition={{ type: 'spring', stiffness: 320, damping: 32 }}
+      exit={{ x: fa ? -24 : 24, opacity: 0 }}
+      transition={{ duration: 0.2, ease: [0.2, 0, 0, 1] }}
       aria-label={file.originalName}
     >
       <div className="detail-head">
-        <KindTile kind={file.kind ?? 'سایر'} size={48} />
+        <KindTile kind={file.kind ?? 'سایر'} size={44} />
         <div className="detail-title-wrap">
           <div className="detail-name" title={file.originalName}>
-            {file.originalName}
+            <bdi>{file.originalName}</bdi>
           </div>
           <div className="detail-sub">
             <KindBadge kind={file.kind ?? 'سایر'} />
-            <span>{formatSize(file.sizeBytes, fa)}</span>
+            <span dir="ltr">{formatSize(file.sizeBytes, fa)}</span>
             <span>{formatDateJalali(file.importedAt, fa)}</span>
           </div>
         </div>
@@ -175,7 +175,9 @@ export default function DetailPane({
               {issue.duplicateIds.map((id) => (
                 <button key={id} type="button" className="flag-link" onClick={() => onJump(id)}>
                   <Icon name="external-link" size={13} />
-                  <span>{nameOf(id)}</span>
+                  <span>
+                    <bdi>{nameOf(id)}</bdi>
+                  </span>
                 </button>
               ))}
             </div>
@@ -193,7 +195,9 @@ export default function DetailPane({
               {issue.conflictIds.map((id) => (
                 <button key={id} type="button" className="flag-link" onClick={() => onJump(id)}>
                   <Icon name="external-link" size={13} />
-                  <span>{nameOf(id)}</span>
+                  <span>
+                    <bdi>{nameOf(id)}</bdi>
+                  </span>
                 </button>
               ))}
             </div>
@@ -254,15 +258,9 @@ export default function DetailPane({
                   key={k}
                   type="button"
                   className={`kind-chip ${kind === k ? 'on' : ''}`}
+                  aria-pressed={kind === k}
                   onClick={() => setKind(k)}
                 >
-                  {kind === k && (
-                    <motion.span
-                      layoutId="kind-chip-pill"
-                      className="kind-chip-pill"
-                      transition={{ type: 'spring', stiffness: 500, damping: 38 }}
-                    />
-                  )}
                   <span className="kind-chip-label">{k}</span>
                 </button>
               ))}
@@ -277,7 +275,6 @@ export default function DetailPane({
                 onChange={(e) => setSchoolYear(latinDigits(e.target.value))}
                 placeholder="1405-1406"
                 dir="ltr"
-                style={{ textAlign: 'left' }}
               />
             </label>
 
@@ -311,22 +308,16 @@ export default function DetailPane({
             </div>
           )}
 
-          <motion.button
+          <button
             type="submit"
             className={`btn btn-primary detail-save ${saveState === 'saved' ? 'saved' : ''}`}
-            whileTap={{ scale: 0.97 }}
             disabled={saveState === 'saving'}
           >
             {saveState === 'saved' ? (
               <>
-                <motion.span
-                  initial={{ scale: 0.4, rotate: -30 }}
-                  animate={{ scale: 1, rotate: 0 }}
-                  transition={{ type: 'spring', stiffness: 500, damping: 20 }}
-                  className="saved-check"
-                >
+                <span className="saved-check">
                   <Icon name="check" size={17} />
-                </motion.span>
+                </span>
                 {t.saved}
               </>
             ) : saveState === 'saving' ? (
@@ -334,7 +325,7 @@ export default function DetailPane({
             ) : (
               t.save
             )}
-          </motion.button>
+          </button>
         </form>
 
         <div className="detail-delete">
@@ -351,14 +342,14 @@ export default function DetailPane({
         <dl className="detail-facts">
           <div>
             <dt>{t.storedPath}</dt>
-            <dd className="mono" dir="ltr" title={storedPath}>
-              {storedPath}
+            <dd className="mono" title={storedPath}>
+              <bdi>{storedPath}</bdi>
             </dd>
           </div>
           <div>
             <dt>{t.sha256}</dt>
-            <dd className="mono" dir="ltr" title={file.sha256}>
-              {String(file.sha256).slice(0, 16)}…
+            <dd className="mono" title={file.sha256}>
+              <bdi>{String(file.sha256).slice(0, 16)}…</bdi>
             </dd>
           </div>
           <div>
@@ -370,7 +361,9 @@ export default function DetailPane({
           </div>
           <div>
             <dt>{t.size}</dt>
-            <dd>{formatSize(file.sizeBytes, fa)}</dd>
+            <dd>
+              <span dir="ltr">{formatSize(file.sizeBytes, fa)}</span>
+            </dd>
           </div>
         </dl>
       </div>

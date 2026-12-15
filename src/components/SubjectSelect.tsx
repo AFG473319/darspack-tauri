@@ -1,8 +1,8 @@
 // Themed dropdown select (replaces the native <select>, whose popup
-// cannot be styled). Button shows the current choice; the popover lists
-// options with a check on the active one and closes on outside click.
-// `block` stretches the button to the container width, for use as a
-// form field; toolbar dropdowns keep their intrinsic width.
+// cannot be styled). Button shows an optional field prefix and the
+// current choice; the popover lists options with a check on the active
+// one and closes on outside click. `block` stretches the button to the
+// container width, for use as a form field.
 import { useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import Icon from './Icon';
@@ -14,12 +14,15 @@ export default function SubjectSelect({
   value,
   onChange,
   ariaLabel,
+  prefix,
   block = false,
 }: {
   options: SelectOption[];
   value: string;
   onChange: (v: string) => void;
   ariaLabel: string;
+  /** Quiet label before the value, so a bare "Newest" still reads as sort order. */
+  prefix?: string;
   block?: boolean;
 }) {
   const [open, setOpen] = useState(false);
@@ -35,10 +38,13 @@ export default function SubjectSelect({
         aria-expanded={open}
         aria-label={ariaLabel}
       >
-        <span>{selected?.label}</span>
+        <span className="dropdown-label">
+          {prefix && <span className="dropdown-prefix">{prefix}</span>}
+          <span className="dropdown-value">{selected?.label}</span>
+        </span>
         <motion.span
           animate={{ rotate: open ? 180 : 0 }}
-          transition={{ type: 'spring', stiffness: 400, damping: 26 }}
+          transition={{ duration: 0.15, ease: 'easeOut' }}
           style={{ display: 'inline-flex' }}
         >
           <Icon name="chevron-down" size={15} />
@@ -53,10 +59,10 @@ export default function SubjectSelect({
               role="listbox"
               aria-label={ariaLabel}
               className="dropdown-pop"
-              initial={{ opacity: 0, y: -4, scale: 0.99 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: -4, scale: 0.99 }}
-              transition={{ duration: 0.14 }}
+              initial={{ opacity: 0, y: -4 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -4 }}
+              transition={{ duration: 0.12, ease: 'easeOut' }}
             >
               {options.map((opt) => (
                 <li key={opt.value}>
