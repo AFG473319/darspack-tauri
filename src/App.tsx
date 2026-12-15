@@ -306,40 +306,6 @@ export default function App() {
     };
   }, [view, trashTick]);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        setDetailId(null);
-        setBulkIds(null);
-        setPackageOpen(false);
-        setHelpOpen(false);
-        setFeedbackOpen(false);
-        return;
-      }
-      if (e.key === 'F1') { e.preventDefault(); setHelpOpen(true); return; }
-      if (e.key === 'F5') { e.preventDefault(); void boot(); return; }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
-        e.preventDefault();
-        setView('library');
-        window.setTimeout(() => {
-          document.querySelector<HTMLInputElement>('.search-box input')?.focus();
-        }, 50);
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') {
-        e.preventDefault();
-        void handleImport('files');
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'e' && detailFile) {
-        e.preventDefault();
-        setBulkIds([detailFile.id]);
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  });
-
   const handleSeed = async (): Promise<void> => {
     setSeeding(true);
     try {
@@ -431,16 +397,19 @@ export default function App() {
     };
   }, [handleDropPaths, pushToast]);
 
-  const handleImport = async (mode: 'files' | 'folder'): Promise<void> => {
-    try {
-      const report = await api.importPickedFiles(mode, currentSchoolYear());
-      if (!report) return;
-      const opened = await openReviewForReport(report);
-      if (!opened) pushToast(t.noResults, 'error');
-    } catch (e) {
-      pushToast(errMsg(e), 'error');
-    }
-  };
+  const handleImport = useCallback(
+    async (mode: 'files' | 'folder'): Promise<void> => {
+      try {
+        const report = await api.importPickedFiles(mode, currentSchoolYear());
+        if (!report) return;
+        const opened = await openReviewForReport(report);
+        if (!opened) pushToast(t.noResults, 'error');
+      } catch (e) {
+        pushToast(errMsg(e), 'error');
+      }
+    },
+    [openReviewForReport, pushToast, t],
+  );
 
   const handleSaveAllImport = async (
     payloads: UpdateFileMetaPayload[],
@@ -672,6 +641,75 @@ export default function App() {
   const detailFile: LibraryFile | null =
     detailId != null ? files.find((f) => f.id === detailId) ?? null : null;
   const isLibraryView = view === 'library' || view === 'unclassified';
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.defaultPrevented) return;
+      if (e.key === 'Escape') {
+        setDetailId(null);
+        setBulkIds(null);
+        setPackageOpen(false);
+        setVerifyReport(null);
+        setShareOpen(false);
+        setImportState(null);
+        setHelpOpen(false);
+        setFeedbackOpen(false);
+        return;
+      }
+      // Action shortcuts stay off while typing or while a modal is open;
+      // Escape above still closes overlays from inside an input or modal.
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      const active =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const isEditable = (el: HTMLElement | null): boolean =>
+        el != null &&
+        (el.tagName === 'INPUT' ||
+          el.tagName === 'TEXTAREA' ||
+          el.tagName === 'SELECT' ||
+          el.isContentEditable);
+      const modalOpen =
+        bulkIds != null ||
+        packageOpen ||
+        verifyReport != null ||
+        shareOpen ||
+        importState != null ||
+        helpOpen ||
+        feedbackOpen;
+      if (isEditable(target) || isEditable(active) || modalOpen) return;
+      if (e.key === 'F1') { e.preventDefault(); setHelpOpen(true); return; }
+      if (e.key === 'F5') { e.preventDefault(); void boot(); return; }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        setView('library');
+        window.setTimeout(() => {
+          document.querySelector<HTMLInputElement>('.search-box input')?.focus();
+        }, 50);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') {
+        e.preventDefault();
+        void handleImport('files');
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'e' && detailFile) {
+        e.preventDefault();
+        setBulkIds([detailFile.id]);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [
+    boot,
+    bulkIds,
+    detailFile,
+    feedbackOpen,
+    handleImport,
+    helpOpen,
+    importState,
+    packageOpen,
+    shareOpen,
+    verifyReport,
+  ]);
 
   const loadExtras = useCallback(async (): Promise<void> => {
     try {
