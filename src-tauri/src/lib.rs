@@ -2,9 +2,32 @@ pub mod commands;
 pub mod core;
 pub mod lan;
 
+/// The configured library root when its feedback queue file is
+/// already on disk. A missing queue (including a first run, where
+/// the library folder may not exist yet) yields nothing, so the
+/// startup replay below never creates a fresh library.
+fn startup_pending_root() -> Option<std::path::PathBuf> {
+    let config_dir = core::settings::platform_config_dir();
+    let root = core::library::Library::configured(&config_dir)
+        .root()
+        .to_path_buf();
+    root.join("feedback_pending.json")
+        .is_file()
+        .then_some(root)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let pending_root = startup_pending_root();
     tauri::Builder::default()
+        .setup(move |_app| {
+            if let Some(root) = pending_root.clone() {
+                let _flush = tauri::async_runtime::spawn(async move {
+                    let _ = core::feedback::flush_pending_feedback(&root, None).await;
+                });
+            }
+            Ok(())
+        })
         .manage(lan::LanShared::default())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![

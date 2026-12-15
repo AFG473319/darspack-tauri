@@ -107,27 +107,124 @@ CREATE TABLE IF NOT EXISTS import_skips (
 );
 "#;
 
+/// The columns every table must carry at SCHEMA_VERSION. Extra
+/// columns are tolerated; a missing one means the file is not a
+/// catalog this build can safely open or migrate.
+const EXPECTED_COLUMNS: &[(&str, &[&str])] = &[
+    ("subjects", &["id", "name", "normalized"]),
+    ("teachers", &["id", "name", "normalized"]),
+    (
+        "files",
+        &[
+            "id",
+            "stored_name",
+            "original_name",
+            "name_norm",
+            "size_bytes",
+            "sha256",
+            "imported_at",
+            "subject_id",
+            "teacher_id",
+            "chapter",
+            "lesson",
+            "school_year",
+            "kind",
+            "note",
+            "available",
+        ],
+    ),
+    ("tags", &["id", "name", "normalized"]),
+    ("file_tags", &["file_id", "tag_id"]),
+    ("activity_log", &["id", "ts", "action", "detail"]),
+    ("hint_rules", &["token", "subject_id", "hits", "last_used"]),
+    ("hint_votes", &["token", "subject_id", "hits", "last_used"]),
+    (
+        "import_skips",
+        &["id", "ts", "sha256", "size_bytes", "original_name"],
+    ),
+];
+
+/// Read `PRAGMA user_version` and refuse a catalog written by a newer
+/// schema than this build understands. Returns the version found.
+pub(crate) fn check_schema_version(conn: &Connection) -> Result<i64, String> {
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if version > SCHEMA_VERSION {
+        return Err(format!(
+            "نسخه‌ی پایگاه داده‌ی این کتابخانه ({version}) از نسخه‌ی پشتیبانی‌شده ({SCHEMA_VERSION}) جدیدتر است؛ کتابخانه باز نشد."
+        ));
+    }
+    Ok(version)
+}
+
+/// Refuse a catalog missing any expected table column. The one gap a
+/// migration fills (`files.lesson`, added at version 1) is tolerated
+/// on a pre-version-1 catalog, since `init_schema` adds it on open.
+pub(crate) fn validate_expected_columns(conn: &Connection) -> Result<(), String> {
+    let version = check_schema_version(conn)?;
+    let mut missing: Vec<String> = Vec::new();
+    for (table, columns) in EXPECTED_COLUMNS {
+        let present: Vec<String> = {
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .map_err(|e| e.to_string())?;
+            let collected = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            collected
+        };
+        for &column in *columns {
+            if *table == "files" && column == "lesson" && version < 1 {
+                continue;
+            }
+            if !present.iter().any(|c| c == column) {
+                missing.push(format!("{table}.{column}"));
+            }
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "کاتالوگ کتابخانه ناقص است و ستون‌های مورد انتظار را ندارد: {}",
+            missing.join(", ")
+        ))
+    }
+}
+
 /// Open the catalog with the same pragmas as the Python app:
 /// WAL (readers never block the writer) and foreign keys ON.
-pub fn connect(db_path: &Path) -> Result<Connection, rusqlite::Error> {
-    let conn = Connection::open(db_path)?;
+/// A catalog from a newer schema is refused before any pragma
+/// changes the file.
+pub fn connect(db_path: &Path) -> Result<Connection, String> {
+    let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
+    check_schema_version(&conn)?;
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;\nPRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;",
-    )?;
+    )
+    .map_err(|e| e.to_string())?;
     Ok(conn)
 }
 
-/// Open an existing catalog for read-only checks (no file creation, no
-/// journal-mode or schema changes). Used to tell a real library folder
-/// from any other folder holding a file named `catalog.db` before the
-/// app switches to it.
+/// Open an existing catalog strictly read-only: no file creation, no
+/// journal-mode or schema changes, and writes fail. Used to tell a
+/// real library folder from any other folder holding a file named
+/// `catalog.db` before the app switches to it. A WAL catalog whose
+/// recovery files are absent can resist a read-only open; callers
+/// surface that as an unreadable catalog.
 pub fn open_existing(db_path: &Path) -> Result<Connection, rusqlite::Error> {
-    Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+    Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
 }
 
 /// Create all tables if missing, then migrate; safe on every open.
-pub fn init_schema(conn: &mut Connection) -> Result<(), rusqlite::Error> {
-    conn.execute_batch(SCHEMA)?;
+/// A catalog from a newer schema is refused before anything is
+/// created or altered.
+pub fn init_schema(conn: &mut Connection) -> Result<(), String> {
+    check_schema_version(conn)?;
+    conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
     migrate(conn)
 }
 
@@ -148,15 +245,18 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, rusq
 /// Bring an existing catalog up to SCHEMA_VERSION, one ordered step at a
 /// time, each in its own transaction. Steps are column-guarded so they
 /// are safe on both fresh installs and old catalogs.
-fn migrate(conn: &mut Connection) -> Result<(), rusqlite::Error> {
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+fn migrate(conn: &mut Connection) -> Result<(), String> {
+    let version = check_schema_version(conn)?;
     if version >= SCHEMA_VERSION {
         return Ok(());
     }
     for target in (version + 1)..=SCHEMA_VERSION {
-        let tx = conn.transaction()?;
-        if target == 1 && !has_column(&tx, "files", "lesson")? {
-            tx.execute("ALTER TABLE files ADD COLUMN lesson INTEGER", [])?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        if target == 1
+            && !has_column(&tx, "files", "lesson").map_err(|e| e.to_string())?
+        {
+            tx.execute("ALTER TABLE files ADD COLUMN lesson INTEGER", [])
+                .map_err(|e| e.to_string())?;
         }
         if target == 2 {
             tx.execute(
@@ -164,11 +264,13 @@ fn migrate(conn: &mut Connection) -> Result<(), rusqlite::Error> {
                  SELECT token, subject_id, hits, last_used FROM hint_rules \
                  WHERE subject_id IS NOT NULL AND hits > 0",
                 [],
-            )?;
+            )
+            .map_err(|e| e.to_string())?;
         }
-        tx.execute_batch(&format!("PRAGMA user_version = {target}"))?;
-        log(&tx, "migrate", &format!("schema v{target}"))?;
-        tx.commit()?;
+        tx.execute_batch(&format!("PRAGMA user_version = {target}"))
+            .map_err(|e| e.to_string())?;
+        log(&tx, "migrate", &format!("schema v{target}")).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -321,6 +423,66 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM hint_votes", [], |r| r.get(0))
             .unwrap();
         assert_eq!(votes, 1);
+    }
+
+    #[test]
+    fn newer_schema_version_is_refused_with_clear_message() {
+        let (path, mut conn) = temp_db("newerversion");
+        init_schema(&mut conn).unwrap();
+        conn.execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION + 97))
+            .unwrap();
+        let err = check_schema_version(&conn).unwrap_err();
+        assert!(err.contains("99"), "message names the found version: {err}");
+        let err = init_schema(&mut conn).unwrap_err();
+        assert!(err.contains("99"), "message names the found version: {err}");
+        let err = connect(&path).unwrap_err();
+        assert!(err.contains("99"), "message names the found version: {err}");
+    }
+
+    #[test]
+    fn expected_columns_pass_on_current_schema_and_flag_gaps() {
+        let (_path, mut conn) = temp_db("expectedcols");
+        init_schema(&mut conn).unwrap();
+        validate_expected_columns(&conn).unwrap();
+        conn.execute("ALTER TABLE files DROP COLUMN lesson", [])
+            .unwrap();
+        let err = validate_expected_columns(&conn).unwrap_err();
+        assert!(
+            err.contains("files.lesson"),
+            "message names the missing column: {err}"
+        );
+        // A pre-version-1 catalog missing only that column is the
+        // shape the version-1 migration step fills in.
+        conn.execute_batch("PRAGMA user_version = 0;").unwrap();
+        validate_expected_columns(&conn).unwrap();
+    }
+
+    #[test]
+    fn expected_columns_flag_a_catalog_without_tables() {
+        let (_path, conn) = temp_db("expectedcolsempty");
+        let err = validate_expected_columns(&conn).unwrap_err();
+        assert!(err.contains("files.id"), "message lists gaps: {err}");
+        assert!(
+            err.contains("hint_votes.token"),
+            "message lists gaps: {err}"
+        );
+    }
+
+    #[test]
+    fn open_existing_is_truly_read_only() {
+        let (path, mut conn) = temp_db("readonlyexisting");
+        init_schema(&mut conn).unwrap();
+        drop(conn);
+        let read_conn = open_existing(&path).unwrap();
+        let write = read_conn.execute(
+            "INSERT INTO activity_log(ts, action, detail) VALUES ('t', 'x', '')",
+            [],
+        );
+        assert!(write.is_err(), "read-only open must refuse writes");
+        drop(read_conn);
+        let missing = path.with_file_name("absent-catalog.db");
+        assert!(open_existing(&missing).is_err());
+        assert!(!missing.exists(), "read-only open creates nothing");
     }
 
     #[test]
