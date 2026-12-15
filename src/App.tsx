@@ -27,8 +27,10 @@ import { KIND_COLORS, tokensFor, type FamilyId, type PaletteMode } from './theme
 import { stringsFor, type Lang, type Strings } from './i18n';
 import * as api from './lib/api';
 import { currentSchoolYear, formatCount, formatRemaining } from './lib/format';
+import { summarizeBatchFailures } from './lib/batch';
 import { runSequentially, type SaveFailure } from './lib/sequential-save';
 import type {
+  BatchOutcome,
   ImportReport,
   ActivityEntry,
   LanInfo,
@@ -471,9 +473,14 @@ export default function App() {
 
   const handleDeleteFiles = async (ids: number[]): Promise<boolean> => {
     let ok = true;
+    let outcome: BatchOutcome | null = null;
     try {
-      await api.deleteFiles(ids);
-      setDetailId((prev) => (prev != null && ids.includes(prev) ? null : prev));
+      outcome = await api.deleteFiles(ids);
+      if (outcome.failed.length > 0) {
+        ok = false;
+      } else {
+        setDetailId((prev) => (prev != null && ids.includes(prev) ? null : prev));
+      }
     } catch (e) {
       ok = false;
       pushToast(errMsg(e), 'error');
@@ -487,6 +494,8 @@ export default function App() {
       pushToast(errMsg(e), 'error');
     }
     if (ok) pushToast(t.movedToTrash);
+    else if (outcome && outcome.failed.length > 0)
+      pushToast(summarizeBatchFailures(outcome.failed, t.failedTitle, fa), 'error');
     return ok;
   };
 
@@ -532,8 +541,10 @@ export default function App() {
 
   const handleRestoreTrash = async (names: string[]): Promise<boolean> => {
     let ok = true;
+    let outcome: BatchOutcome | null = null;
     try {
-      await api.restoreTrash(names);
+      outcome = await api.restoreTrash(names);
+      if (outcome.failed.length > 0) ok = false;
     } catch (e) {
       ok = false;
       pushToast(errMsg(e), 'error');
@@ -547,32 +558,42 @@ export default function App() {
     }
     setTrashTick((n) => n + 1);
     if (ok) pushToast(t.restoredFromTrash);
+    else if (outcome && outcome.failed.length > 0)
+      pushToast(summarizeBatchFailures(outcome.failed, t.failedTitle, fa), 'error');
     return ok;
   };
 
   const handlePurgeTrash = async (names: string[]): Promise<boolean> => {
     let ok = true;
+    let outcome: BatchOutcome | null = null;
     try {
-      await api.purgeTrash(names);
+      outcome = await api.purgeTrash(names);
+      if (outcome.failed.length > 0) ok = false;
     } catch (e) {
       ok = false;
       pushToast(errMsg(e), 'error');
     }
     setTrashTick((n) => n + 1);
     if (ok) pushToast(t.purgedFromTrash);
+    else if (outcome && outcome.failed.length > 0)
+      pushToast(summarizeBatchFailures(outcome.failed, t.failedTitle, fa), 'error');
     return ok;
   };
 
   const handleEmptyTrash = async (): Promise<boolean> => {
     let ok = true;
+    let outcome: BatchOutcome | null = null;
     try {
-      await api.emptyTrash();
+      outcome = await api.emptyTrash();
+      if (outcome.failed.length > 0) ok = false;
     } catch (e) {
       ok = false;
       pushToast(errMsg(e), 'error');
     }
     setTrashTick((n) => n + 1);
     if (ok) pushToast(t.trashEmptied);
+    else if (outcome && outcome.failed.length > 0)
+      pushToast(summarizeBatchFailures(outcome.failed, t.failedTitle, fa), 'error');
     return ok;
   };
 
