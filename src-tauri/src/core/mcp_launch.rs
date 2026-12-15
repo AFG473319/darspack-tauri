@@ -126,12 +126,105 @@ impl McpLaunch {
 }
 
 /// Quote one command part for a terminal only when it needs it.
+/// The rule set follows the build platform: Windows argv parsing
+/// for Windows builds, POSIX shell quoting elsewhere.
 fn quote_part(part: &str) -> String {
-    if !part.is_empty() && !part.chars().any(|c| c.is_whitespace()) && !part.contains('"') {
-        part.to_string()
+    if cfg!(windows) {
+        quote_part_windows(part)
     } else {
-        format!("\"{part}\"")
+        quote_part_posix(part)
     }
+}
+
+/// Windows quoting follows the standard `CommandLineToArgvW`
+/// rules: a double quote is escaped with a backslash, a run of
+/// backslashes right before a quote (or before the closing quote)
+/// is doubled, and other backslashes stay literal. Parts holding
+/// whitespace or terminal metacharacters are wrapped in double
+/// quotes so a Windows terminal passes them as one argument.
+fn quote_part_windows(part: &str) -> String {
+    let needs_quotes = part.is_empty()
+        || part.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\''
+                        | '&'
+                        | '|'
+                        | '<'
+                        | '>'
+                        | '^'
+                        | '%'
+                        | '$'
+                        | '`'
+                        | ';'
+                        | '('
+                        | ')'
+                        | ','
+                        | '{'
+                        | '}'
+                )
+        });
+    if !needs_quotes {
+        return part.to_string();
+    }
+    let mut out = String::with_capacity(part.len() + 2);
+    out.push('"');
+    let mut slashes = 0usize;
+    for c in part.chars() {
+        match c {
+            '\\' => slashes += 1,
+            '"' => {
+                for _ in 0..slashes * 2 {
+                    out.push('\\');
+                }
+                out.push('\\');
+                out.push('"');
+                slashes = 0;
+            }
+            _ => {
+                for _ in 0..slashes {
+                    out.push('\\');
+                }
+                slashes = 0;
+                out.push(c);
+            }
+        }
+    }
+    for _ in 0..slashes * 2 {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// POSIX quoting: parts made of plain path characters stay bare,
+/// everything else is wrapped in single quotes with embedded
+/// single quotes escaped as `'\''`, which keeps spaces, quotes,
+/// backslashes, and expansions literal in `sh`-family shells.
+fn quote_part_posix(part: &str) -> String {
+    let bare = !part.is_empty()
+        && part.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-'
+                )
+        });
+    if bare {
+        return part.to_string();
+    }
+    let mut out = String::with_capacity(part.len() + 2);
+    out.push('\'');
+    for c in part.chars() {
+        if c == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\'');
+    out
 }
 
 /// Locate the server binary relative to the running executable: the
@@ -417,9 +510,63 @@ mod tests {
 
     #[test]
     fn command_parts_are_quoted_only_when_needed() {
-        assert_eq!(quote_part("plain"), "plain");
-        assert_eq!(quote_part("with space"), "\"with space\"");
-        assert_eq!(quote_part(""), "\"\"");
+        // Dispatch follows the build platform; the two helpers are
+        // pinned directly by the tests below.
+        if cfg!(windows) {
+            assert_eq!(quote_part("plain"), quote_part_windows("plain"));
+            assert_eq!(quote_part("with space"), quote_part_windows("with space"));
+        } else {
+            assert_eq!(quote_part("plain"), quote_part_posix("plain"));
+            assert_eq!(quote_part("with space"), quote_part_posix("with space"));
+        }
+    }
+
+    #[test]
+    fn windows_quoting_escapes_quotes_and_backslashes() {
+        assert_eq!(quote_part_windows("plain"), "plain");
+        assert_eq!(
+            quote_part_windows(r"C:\apps\darspack-mcp.exe"),
+            r"C:\apps\darspack-mcp.exe"
+        );
+        assert_eq!(quote_part_windows("with space"), "\"with space\"");
+        assert_eq!(quote_part_windows(""), "\"\"");
+        // Embedded quotes gain a backslash escape.
+        assert_eq!(quote_part_windows(r#"say "hi""#), r##""say \"hi\""##);
+        // A backslash right before a quote is doubled, then the
+        // quote itself is escaped.
+        assert_eq!(quote_part_windows(r#"a\"b"#), r##""a\\\"b""##);
+        // Trailing backslashes are doubled before the closing quote.
+        assert_eq!(quote_part_windows(r"C:\my dir\"), r#""C:\my dir\\""#);
+        // Interior backslashes stay single.
+        assert_eq!(
+            quote_part_windows(r"C:\my dir\file.exe"),
+            r#""C:\my dir\file.exe""#
+        );
+        // Terminal metacharacters trigger quoting.
+        assert_eq!(quote_part_windows("R&D"), "\"R&D\"");
+        assert_eq!(quote_part_windows("O'Brien"), "\"O'Brien\"");
+    }
+
+    #[test]
+    fn posix_quoting_escapes_quotes_and_metacharacters() {
+        assert_eq!(quote_part_posix("plain"), "plain");
+        assert_eq!(
+            quote_part_posix("/usr/bin/darspack-mcp"),
+            "/usr/bin/darspack-mcp"
+        );
+        assert_eq!(quote_part_posix("with space"), "'with space'");
+        assert_eq!(quote_part_posix(""), "''");
+        // Embedded single quotes use the '\'' sequence.
+        assert_eq!(quote_part_posix("it's"), r"'it'\''s'");
+        // Double quotes and backslashes stay literal inside
+        // single quotes.
+        assert_eq!(quote_part_posix(r#"say "hi""#), r#"'say "hi"'"#);
+        assert_eq!(quote_part_posix(r"a\b c"), r"'a\b c'");
+        assert_eq!(quote_part_posix(r"/opt/my dir/"), r"'/opt/my dir/'");
+        // Expansions and separators trigger quoting.
+        assert_eq!(quote_part_posix("$HOME"), "'$HOME'");
+        assert_eq!(quote_part_posix("a;b"), "'a;b'");
+        assert_eq!(quote_part_posix("a&b"), "'a&b'");
     }
 
     #[test]
