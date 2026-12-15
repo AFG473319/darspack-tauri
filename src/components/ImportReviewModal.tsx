@@ -11,8 +11,8 @@ import Icon from './Icon';
 import { KindTile } from './ui';
 import SubjectField from './SubjectField';
 import { KINDS } from '../theme';
-import { latinDigits } from '../lib/normalize';
 import { errorMessage, type SaveFailure } from '../lib/sequential-save';
+import { parsePositiveIntField } from '../lib/metadata';
 import type { Strings } from '../i18n';
 import type {
   FileKind,
@@ -22,13 +22,6 @@ import type {
   SubjectCount,
   UpdateFileMetaPayload,
 } from '../lib/types';
-
-function parsePositiveInt(text: string): number | null {
-  const digits = latinDigits(text).trim();
-  if (!digits) return null;
-  const n = Number.parseInt(digits, 10);
-  return Number.isFinite(n) && n > 0 ? n : null;
-}
 
 type RowState = {
   subject: string;
@@ -100,19 +93,39 @@ export default function ImportReviewModal({
     setSaving(true);
     setSaveErrors([]);
     try {
-      const payloads: UpdateFileMetaPayload[] = items.map(({ file, suggestion }) => {
+      const validationErrors: SaveFailure[] = [];
+      const payloads: UpdateFileMetaPayload[] = [];
+      for (const { file, suggestion } of items) {
         const row = rows[file.id];
-        return {
+        const parsedChapter = parsePositiveIntField(row.chapter);
+        const parsedLesson = parsePositiveIntField(row.lesson);
+        const messages: string[] = [];
+        if (!parsedChapter.ok) messages.push(`${t.chapter} ${t.invalidPositiveInt}`);
+        if (!parsedLesson.ok) messages.push(`${t.lesson} ${t.invalidPositiveInt}`);
+        if (messages.length > 0) {
+          validationErrors.push({
+            id: file.id,
+            name: file.originalName,
+            message: messages.join('; '),
+          });
+          continue;
+        }
+        payloads.push({
           fileId: file.id,
           subjectName: row.subject.trim(),
-          chapter: parsePositiveInt(row.chapter),
-          lesson: parsePositiveInt(row.lesson),
+          chapter: parsedChapter.ok ? parsedChapter.value : null,
+          lesson: parsedLesson.ok ? parsedLesson.value : null,
           kind: row.kind,
           schoolYear: file.schoolYear,
           note: file.note,
           tags: suggestion.tags.length ? suggestion.tags : file.tags,
-        };
-      });
+        });
+      }
+      if (validationErrors.length > 0) {
+        setSaveErrors(validationErrors);
+        setSaving(false);
+        return;
+      }
       const failures = await onSaveAll(payloads);
       if (failures.length > 0) {
         setSaveErrors(failures);

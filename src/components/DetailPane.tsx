@@ -15,6 +15,7 @@ import { KindTile, KindBadge } from './ui';
 import SubjectField from './SubjectField';
 import { KINDS } from '../theme';
 import { latinDigits } from '../lib/normalize';
+import { parsePositiveIntField } from '../lib/metadata';
 import { formatSize, formatSchoolYear, formatDateJalali } from '../lib/format';
 import type { Strings } from '../i18n';
 import type {
@@ -23,13 +24,6 @@ import type {
   SubjectCount,
   UpdateFileMetaPayload,
 } from '../lib/types';
-
-function parsePositiveInt(text: string): number | null {
-  const digits = latinDigits(text).trim();
-  if (!digits) return null;
-  const n = Number.parseInt(digits, 10);
-  return Number.isFinite(n) && n > 0 ? n : null;
-}
 
 function parseTags(text: string): string[] {
   return String(text ?? '')
@@ -79,10 +73,12 @@ export default function DetailPane({
   const [saveError, setSaveError] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
   const confirmTimer = useRef<number | undefined>(undefined);
+  const savedTimer = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     return () => {
       if (confirmTimer.current) window.clearTimeout(confirmTimer.current);
+      if (savedTimer.current) window.clearTimeout(savedTimer.current);
     };
   }, []);
 
@@ -91,22 +87,35 @@ export default function DetailPane({
     allFiles.find((f) => f.id === id)?.originalName ?? `#${id}`;
 
   const handleSave = async (): Promise<void> => {
+    const parsedChapter = parsePositiveIntField(chapter);
+    const parsedLesson = parsePositiveIntField(lesson);
+    if (!parsedChapter.ok || !parsedLesson.ok) {
+      if (savedTimer.current) window.clearTimeout(savedTimer.current);
+      const labels: string[] = [];
+      if (!parsedChapter.ok) labels.push(`${t.chapter} ${t.invalidPositiveInt}`);
+      if (!parsedLesson.ok) labels.push(`${t.lesson} ${t.invalidPositiveInt}`);
+      setSaveState('idle');
+      setSaveError(labels.join(fa ? '؛ ' : '; '));
+      return;
+    }
     setSaveState('saving');
     setSaveError('');
     try {
       await onSave({
         fileId: file.id,
         subjectName: subjectName.trim(),
-        chapter: parsePositiveInt(chapter),
-        lesson: parsePositiveInt(lesson),
+        chapter: parsedChapter.value,
+        lesson: parsedLesson.value,
         kind,
         schoolYear: schoolYear.trim() || null,
         note,
         tags: parseTags(tagsText),
       });
       setSaveState('saved');
-      setTimeout(() => setSaveState('idle'), 1600);
+      if (savedTimer.current) window.clearTimeout(savedTimer.current);
+      savedTimer.current = window.setTimeout(() => setSaveState('idle'), 1600);
     } catch (e) {
+      if (savedTimer.current) window.clearTimeout(savedTimer.current);
       setSaveState('idle');
       setSaveError(errMsg(e));
     }

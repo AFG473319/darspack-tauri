@@ -63,6 +63,8 @@ const STRINGS_FA = {
   trashTitle: 'زباله',
   trashLoadErrorTitle: 'زباله باز نشد',
   saveFailedTitle: 'ذخیره نشد',
+  invalidPositiveInt: 'عدد صحیح مثبت نیست',
+  positiveIntRequired: 'یک عدد صحیح مثبت وارد کنید',
   trashEmptyTitle: 'زباله خالی است',
   trashEmptyBody:
     'فایل‌هایی که پاک می‌کنی اول به زباله می‌آیند و می‌توانی برگردانیشان.',
@@ -262,6 +264,8 @@ const STRINGS_EN: Strings = {
   trashTitle: 'Trash',
   trashLoadErrorTitle: 'Trash could not be loaded',
   saveFailedTitle: 'Could not be saved',
+  invalidPositiveInt: 'is not a positive whole number',
+  positiveIntRequired: 'Enter a positive whole number',
   trashEmptyTitle: 'Trash is empty',
   trashEmptyBody:
     'Files you delete land here first and can be restored.',
