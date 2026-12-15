@@ -13,7 +13,7 @@
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -176,7 +176,10 @@ impl Library {
         std::fs::create_dir_all(self.root.join("files")).map_err(err_text)?;
         let mut conn = db::connect(&self.db_path()).map_err(err_text)?;
         db::init_schema(&mut conn).map_err(err_text)?;
-        self.reconcile_available(&conn)?;
+        // Opening a catalog only opens it and ensures the schema.
+        // Availability flags are refreshed by the paths that report
+        // them (`list_files`, `file_by_id`), so a plain open never
+        // stats every stored file.
         Ok(conn)
     }
 
@@ -185,7 +188,12 @@ impl Library {
     /// hashing — presence only. Rows with a stored name that is
     /// not one plain component count as missing and are never
     /// joined onto a path.
-    fn reconcile_available(&self, conn: &Connection) -> Result<(), String> {
+    ///
+    /// Explicit refresh for callers that report availability for
+    /// the whole catalog outside a listing (a sync manifest, a
+    /// catalog snapshot): they ask for the pass directly instead
+    /// of paying it on every open.
+    pub(crate) fn reconcile_available(&self, conn: &Connection) -> Result<(), String> {
         let mut stmt = conn
             .prepare("SELECT id, stored_name, available FROM files")
             .map_err(err_text)?;
@@ -362,26 +370,167 @@ impl Library {
             }
         }
 
-        let mut tag_stmt = conn
-            .prepare(
-                "SELECT t.name FROM tags t \
-                 JOIN file_tags ft ON ft.tag_id = t.id \
-                 WHERE ft.file_id = ?1 ORDER BY t.name",
-            )
-            .map_err(err_text)?;
+        // One batched tag query for the whole listing, grouped in
+        // memory. Ordering by file id then tag name keeps each
+        // row's tags in name order.
+        let mut tags_by_file: HashMap<i64, Vec<String>> = HashMap::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT ft.file_id, t.name FROM tags t \
+                     JOIN file_tags ft ON ft.tag_id = t.id \
+                     ORDER BY ft.file_id, t.name",
+                )
+                .map_err(err_text)?;
+            let tag_rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(err_text)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(err_text)?;
+            for (file_id, tag) in tag_rows {
+                tags_by_file.entry(file_id).or_default().push(tag);
+            }
+        }
         for row in rows.iter_mut() {
             if let Some(issue) = issues.get(&row.id) {
                 row.issue = issue.clone();
             }
-            let tags = tag_stmt
+            if let Some(tags) = tags_by_file.remove(&row.id) {
+                row.tags = tags;
+            }
+        }
+
+        Ok(rows)
+    }
+
+    /// Duplicate/conflict flags for one row (rules R1–R3, see
+    /// `dedup`): same-hash rows are duplicates, same-normalized-name
+    /// rows with a different hash are conflicts.
+    fn issue_for_row(
+        conn: &Connection,
+        file_id: i64,
+        sha256: &str,
+        name_norm: &str,
+    ) -> Result<FileIssue, String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name_norm FROM files \
+                 WHERE sha256 = ?1 AND id <> ?2 ORDER BY id",
+            )
+            .map_err(err_text)?;
+        let duplicates = stmt
+            .query_map(params![sha256, file_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(err_text)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(err_text)?;
+        drop(stmt);
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT id FROM files \
+                 WHERE name_norm = ?1 AND sha256 <> ?2 AND id <> ?3 ORDER BY id",
+            )
+            .map_err(err_text)?;
+        let conflict_ids = stmt
+            .query_map(params![name_norm, sha256, file_id], |r| r.get::<_, i64>(0))
+            .map_err(err_text)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(err_text)?;
+
+        Ok(FileIssue {
+            duplicate_ids: duplicates.iter().map(|(id, _)| *id).collect(),
+            conflict_ids,
+            same_content_different_name: duplicates
+                .iter()
+                .any(|(_, other_name)| other_name != name_norm),
+        })
+    }
+
+    /// One catalogued file by id, in the same shape `list_files`
+    /// returns, without reading or statting the rest of the
+    /// library. Flags come from targeted lookups on the row's
+    /// hash and normalized name, tags from one per-file query,
+    /// and the availability flag is refreshed for this row alone
+    /// (one stat, persisted only when stale). Returns `Ok(None)`
+    /// when no row carries the id.
+    pub fn file_by_id(
+        &self,
+        conn: &Connection,
+        file_id: i64,
+    ) -> Result<Option<FileRow>, String> {
+        let found = conn
+            .query_row(
+                "SELECT f.id, f.original_name, f.stored_name, f.size_bytes, f.sha256, \
+                 f.imported_at, f.subject_id, s.name, f.chapter, f.lesson, \
+                 f.school_year, f.kind, f.note, f.available, f.name_norm \
+                 FROM files f LEFT JOIN subjects s ON s.id = f.subject_id \
+                 WHERE f.id = ?1",
+                params![file_id],
+                |r| {
+                    Ok((
+                        FileRow {
+                            id: r.get(0)?,
+                            original_name: r.get(1)?,
+                            stored_name: r.get(2)?,
+                            size_bytes: r.get(3)?,
+                            sha256: r.get(4)?,
+                            imported_at: r.get(5)?,
+                            subject_id: r.get(6)?,
+                            subject_name: r.get(7)?,
+                            chapter: r.get(8)?,
+                            lesson: r.get(9)?,
+                            school_year: r.get(10)?,
+                            kind: r.get(11)?,
+                            note: r.get::<_, Option<String>>(12)?.unwrap_or_default(),
+                            tags: Vec::new(),
+                            available: r.get::<_, i64>(13)? != 0,
+                            issue: FileIssue::default(),
+                        },
+                        r.get::<_, String>(14)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(err_text)?;
+        let Some((mut row, name_norm)) = found else {
+            return Ok(None);
+        };
+
+        let issue = Self::issue_for_row(conn, row.id, &row.sha256, &name_norm)?;
+        row.issue = issue;
+
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT t.name FROM tags t \
+                     JOIN file_tags ft ON ft.tag_id = t.id \
+                     WHERE ft.file_id = ?1 ORDER BY t.name",
+                )
+                .map_err(err_text)?;
+            row.tags = stmt
                 .query_map(params![row.id], |r| r.get::<_, String>(0))
                 .map_err(err_text)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(err_text)?;
-            row.tags = tags;
         }
 
-        Ok(rows)
+        let files_dir = self.root.join("files");
+        let present = is_plain_stored_name(&row.stored_name)
+            && files_dir.join(&row.stored_name).is_file();
+        if present != row.available {
+            row.available = present;
+            conn.execute(
+                "UPDATE files SET available = ?1 WHERE id = ?2",
+                params![if present { 1 } else { 0 }, row.id],
+            )
+            .map_err(err_text)?;
+        }
+
+        Ok(Some(row))
     }
 
     /// Replace one file's editable metadata in a single transaction.
@@ -475,9 +624,10 @@ impl Library {
         db::log(&tx, "edit", &original_name).map_err(err_text)?;
         tx.commit().map_err(err_text)?;
 
-        self.list_files(conn)?
-            .into_iter()
-            .find(|f| f.id == meta.file_id)
+        // Read back only the edited row: its tags and issue flags
+        // come from targeted lookups, and only its own
+        // availability flag is refreshed.
+        self.file_by_id(conn, meta.file_id)?
             .ok_or_else(|| "فایل پیدا نشد".to_string())
     }
 
@@ -2273,6 +2423,11 @@ pub fn relocate_to(src: &Library, dest: &Path) -> Result<PathBuf, String> {
     let escaped = snapshot_tmp.replace('\'', "''");
     let copy_result = (|| -> Result<Vec<(String, String, String)>, String> {
         let conn = src.connect()?;
+        // The snapshot carries the source availability flags, so
+        // refresh them explicitly here: the copy below hashes every
+        // file anyway, and a stale flag would otherwise travel
+        // into the destination catalog.
+        src.reconcile_available(&conn)?;
         conn.execute_batch(&format!("VACUUM INTO '{escaped}'"))
             .map_err(err_text)?;
         drop(conn);
@@ -2735,6 +2890,167 @@ mod tests {
     }
 
     #[test]
+    fn file_by_id_matches_list_row_without_touching_other_flags() {
+        let dir = std::env::temp_dir().join(format!(
+            "darspack-filebyid-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = Library::new(dir.clone());
+        let mut conn = lib.connect().unwrap();
+        lib.seed_sample(&mut conn).unwrap();
+        let listed = lib.list_files(&conn).unwrap();
+
+        // Listed tags stay in name order.
+        for row in &listed {
+            let mut sorted = row.tags.clone();
+            sorted.sort();
+            assert_eq!(row.tags, sorted, "tags of {}", row.original_name);
+        }
+
+        // Every listed row comes back identical through the
+        // single-row lookup, issue flags included.
+        for expected in &listed {
+            let got = lib
+                .file_by_id(&conn, expected.id)
+                .unwrap()
+                .expect("listed row must be found by id");
+            assert_eq!(got.original_name, expected.original_name);
+            assert_eq!(got.stored_name, expected.stored_name);
+            assert_eq!(got.sha256, expected.sha256);
+            assert_eq!(got.subject_id, expected.subject_id);
+            assert_eq!(got.subject_name, expected.subject_name);
+            assert_eq!(got.chapter, expected.chapter);
+            assert_eq!(got.lesson, expected.lesson);
+            assert_eq!(got.kind, expected.kind);
+            assert_eq!(got.school_year, expected.school_year);
+            assert_eq!(got.note, expected.note);
+            assert_eq!(got.tags, expected.tags);
+            assert_eq!(got.available, expected.available);
+            assert_eq!(got.issue.duplicate_ids, expected.issue.duplicate_ids);
+            assert_eq!(got.issue.conflict_ids, expected.issue.conflict_ids);
+            assert_eq!(
+                got.issue.same_content_different_name,
+                expected.issue.same_content_different_name
+            );
+        }
+        assert!(lib.file_by_id(&conn, 999_999).unwrap().is_none());
+
+        // Two files vanish externally. Looking up one refreshes
+        // only that row's flag; the other's stored flag is stale
+        // until a listing runs.
+        let victim = listed[0].clone();
+        let other = listed[1].clone();
+        std::fs::remove_file(dir.join("files").join(&victim.stored_name)).unwrap();
+        std::fs::remove_file(dir.join("files").join(&other.stored_name)).unwrap();
+        let got = lib.file_by_id(&conn, victim.id).unwrap().unwrap();
+        assert!(!got.available);
+        let victim_flag: i64 = conn
+            .query_row(
+                "SELECT available FROM files WHERE id = ?1",
+                rusqlite::params![victim.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(victim_flag, 0);
+        let other_flag: i64 = conn
+            .query_row(
+                "SELECT available FROM files WHERE id = ?1",
+                rusqlite::params![other.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(other_flag, 1, "single-row lookup leaves other flags alone");
+        let rows = lib.list_files(&conn).unwrap();
+        assert!(
+            !rows.iter().find(|f| f.id == other.id).unwrap().available,
+            "listing refreshes the other row"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_meta_returns_row_without_restatting_the_library() {
+        let dir = std::env::temp_dir().join(format!(
+            "darspack-updateone-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = Library::new(dir.clone());
+        let mut conn = lib.connect().unwrap();
+        lib.seed_sample(&mut conn).unwrap();
+        let before = lib.list_files(&conn).unwrap();
+        let target = before
+            .iter()
+            .find(|f| f.subject_id.is_none())
+            .unwrap()
+            .clone();
+        let other = before
+            .iter()
+            .find(|f| f.id != target.id)
+            .unwrap()
+            .clone();
+        // The other file vanishes externally, so its stored flag
+        // is stale by the time the metadata save runs.
+        std::fs::remove_file(dir.join("files").join(&other.stored_name)).unwrap();
+
+        let updated = lib
+            .update_meta(
+                &mut conn,
+                &UpdateMeta {
+                    file_id: target.id,
+                    subject_name: "مطالعات اجتماعی".to_string(),
+                    chapter: Some(1),
+                    lesson: None,
+                    kind: Some("جزوه".to_string()),
+                    school_year: Some("1405-1406".to_string()),
+                    note: "حالا دسته‌بندی شد".to_string(),
+                    tags: vec!["مهم".to_string(), "تازه".to_string()],
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.subject_name.as_deref(), Some("مطالعات اجتماعی"));
+        assert_eq!(updated.chapter, Some(1));
+        assert_eq!(updated.tags, vec!["تازه".to_string(), "مهم".to_string()]);
+        assert!(updated.available);
+
+        // The save read back only the edited row: the other
+        // row's stale flag is still in the catalog.
+        let other_flag: i64 = conn
+            .query_row(
+                "SELECT available FROM files WHERE id = ?1",
+                rusqlite::params![other.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(other_flag, 1, "metadata save leaves other flags alone");
+
+        // The returned row matches what a listing reports for
+        // the same file, issue flags included.
+        let listed = lib.list_files(&conn).unwrap();
+        let listed_target = listed.iter().find(|f| f.id == target.id).unwrap();
+        assert_eq!(updated.tags, listed_target.tags);
+        assert_eq!(updated.available, listed_target.available);
+        assert_eq!(
+            updated.issue.duplicate_ids,
+            listed_target.issue.duplicate_ids
+        );
+        assert_eq!(
+            updated.issue.conflict_ids,
+            listed_target.issue.conflict_ids
+        );
+        assert_eq!(
+            updated.issue.same_content_different_name,
+            listed_target.issue.same_content_different_name
+        );
+        assert!(
+            !listed.iter().find(|f| f.id == other.id).unwrap().available,
+            "listing refreshes the other row"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn import_copies_hashes_and_skips_duplicates() {
         let base = std::env::temp_dir().join(format!(
             "darspack-importtest-{}",
@@ -3141,6 +3457,59 @@ mod tests {
         drop(conn);
         assert!(dir.join("catalog.db").is_file());
         assert!(lib.connect_existing().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connect_does_not_reconcile_availability_flags() {
+        let dir = std::env::temp_dir().join(format!(
+            "darspack-connectreconcile-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = Library::new(dir.clone());
+        let mut conn = lib.connect().unwrap();
+        lib.seed_sample(&mut conn).unwrap();
+        let victim = lib.list_files(&conn).unwrap().remove(0);
+        drop(conn);
+        let stored_path = dir.join("files").join(&victim.stored_name);
+        std::fs::remove_file(&stored_path).unwrap();
+
+        // Opening the catalog alone leaves the stored flag as it
+        // is; listing is the path that refreshes it.
+        let conn = lib.connect_existing().unwrap();
+        let flag: i64 = conn
+            .query_row(
+                "SELECT available FROM files WHERE id = ?1",
+                rusqlite::params![victim.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(flag, 1, "open alone does not refresh the flag");
+        let rows = lib.list_files(&conn).unwrap();
+        assert!(
+            !rows.iter().find(|f| f.id == victim.id).unwrap().available,
+            "listing marks the missing file unavailable"
+        );
+        drop(conn);
+
+        // A file that comes back is picked up by listing too,
+        // not by reopening.
+        std::fs::write(&stored_path, "back again\n").unwrap();
+        let conn = lib.connect_existing().unwrap();
+        let flag: i64 = conn
+            .query_row(
+                "SELECT available FROM files WHERE id = ?1",
+                rusqlite::params![victim.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(flag, 0, "reopening alone does not refresh the flag");
+        let rows = lib.list_files(&conn).unwrap();
+        assert!(
+            rows.iter().find(|f| f.id == victim.id).unwrap().available,
+            "listing marks the returned file available again"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3853,7 +4222,7 @@ mod tests {
         assert!(dir.join("catalog.db").is_file());
         drop(conn);
 
-        // Reopening the catalog reconciles the same way.
+        // Listing after a reopen reads the same way.
         let conn = lib.connect().unwrap();
         let rows = lib.list_files(&conn).unwrap();
         assert!(!rows.iter().find(|f| f.id == victim.id).unwrap().available);
