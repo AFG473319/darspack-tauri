@@ -10,6 +10,11 @@
 
 use std::io::Read;
 
+/// Per-stream ceiling for inflated bytes, sized like the 4 MiB PDF
+/// sample cap at the call sites. Normal page streams fit well under
+/// it; a tiny compressed stream can no longer expand without bound.
+const MAX_INFLATED_BYTES: usize = 4 * 1024 * 1024;
+
 fn find_bytes(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() || from > haystack.len() - needle.len() {
         // still allow from == len-needle handled by windows check below
@@ -183,9 +188,11 @@ pub fn stream_text(data: &[u8], max_chars: usize) -> String {
         pos = end_rel + "endstream".len();
 
         let body: Vec<u8> = {
-            let mut decoder = flate2::read::ZlibDecoder::new(raw);
+            let decoder = flate2::read::ZlibDecoder::new(raw);
             let mut out = Vec::new();
-            match decoder.read_to_end(&mut out) {
+            // Take caps the inflated prefix; the scan below then
+            // works on at most MAX_INFLATED_BYTES per stream.
+            match decoder.take(MAX_INFLATED_BYTES as u64).read_to_end(&mut out) {
                 Ok(_) => out,
                 Err(_) => raw.to_vec(),
             }
@@ -284,6 +291,20 @@ mod tests {
         let text = stream_text(&pdf, 4000);
         assert!(text.contains("جزوه ریاضی"), "got: {text}");
         assert!(text.contains("فصل"), "got: {text}");
+    }
+
+    #[test]
+    fn inflated_stream_is_capped() {
+        // Highly compressible filler past the cap: text before the
+        // cap is found, text after it never reaches the scan.
+        let mut content = Vec::new();
+        content.extend_from_slice(b"(early) Tj ");
+        content.extend(std::iter::repeat(b'a').take(MAX_INFLATED_BYTES + 4096));
+        content.extend_from_slice(b" (late) Tj");
+        let pdf = compressed_pdf(&content, None);
+        let text = stream_text(&pdf, 4000);
+        assert!(text.contains("early"), "got: {text}");
+        assert!(!text.contains("late"), "picked up text past the cap: {text}");
     }
 
     #[test]
