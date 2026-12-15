@@ -288,6 +288,8 @@ export class Page {
   /** Sets a form control's value the way a change from the page itself would. */
   async setValue(target, value) {
     const spec = typeof target === 'string' ? { css: target } : target;
+    // A control can mount a moment after the click that opens its pane.
+    await this.locate(target);
     await this.evaluate(`(() => {
       const el = document.querySelectorAll(${JSON.stringify(spec.css)})[${spec.index ?? 0}];
       if (!el) throw new Error('no element matches ${JSON.stringify(spec)}');
