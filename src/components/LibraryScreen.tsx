@@ -67,7 +67,7 @@ export default function LibraryScreen({
   onCloseDetail: () => void;
   onSaveMeta: (payload: UpdateFileMetaPayload) => Promise<LibraryFile>;
   onJumpToFile: (id: number) => void;
-  onDeleteFiles: (ids: number[]) => Promise<void>;
+  onDeleteFiles: (ids: number[]) => Promise<boolean>;
   onBulkEdit: (ids: number[]) => void;
   onNotify: (message: string) => void;
   onOpenPackageModal: () => void;
@@ -171,8 +171,8 @@ export default function LibraryScreen({
     if (dockTimer.current) window.clearTimeout(dockTimer.current);
     setConfirmDockDelete(false);
     const ids = [...checked];
-    setChecked(new Set());
-    await onDeleteFiles(ids);
+    const ok = await onDeleteFiles(ids);
+    if (ok) setChecked(new Set());
   };
 
   const openMenu = (file: LibraryFile, e: ReactMouseEvent): void => {
@@ -457,9 +457,9 @@ export default function LibraryScreen({
             onOpenExternal={onOpenFileExternal}
             onSave={onSaveMeta}
             onJump={onJumpToFile}
-            onDelete={(f) => {
-              uncheck([f.id]);
-              return onDeleteFiles([f.id]);
+            onDelete={async (f) => {
+              const ok = await onDeleteFiles([f.id]);
+              if (ok) uncheck([f.id]);
             }}
             allFiles={files}
           />

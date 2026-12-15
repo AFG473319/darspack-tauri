@@ -26,9 +26,9 @@ export default function TrashScreen({
   entries: TrashEntry[] | null;
   loadError?: string;
   onRetry?: () => void;
-  onRestore: (trashNames: string[]) => Promise<void>;
-  onPurge: (trashNames: string[]) => Promise<void>;
-  onEmpty: () => Promise<void>;
+  onRestore: (trashNames: string[]) => Promise<boolean>;
+  onPurge: (trashNames: string[]) => Promise<boolean>;
+  onEmpty: () => Promise<boolean>;
 }) {
   const [checked, setChecked] = useState<Set<string>>(() => new Set());
   const [confirmEmpty, setConfirmEmpty] = useState(false);
@@ -60,13 +60,15 @@ export default function TrashScreen({
     });
   };
 
-  const runBusy = async (fn: () => Promise<void>): Promise<void> => {
+  const runBusy = async (fn: () => Promise<boolean>): Promise<void> => {
     setBusy(true);
     try {
-      await fn();
-      setChecked(new Set());
-      setConfirmEmpty(false);
-      setConfirmPurge(false);
+      const ok = await fn();
+      if (ok) {
+        setChecked(new Set());
+        setConfirmEmpty(false);
+        setConfirmPurge(false);
+      }
     } finally {
       setBusy(false);
     }
