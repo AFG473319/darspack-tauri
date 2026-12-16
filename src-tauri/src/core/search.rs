@@ -14,6 +14,11 @@ use super::normalize::match_key;
 
 const MAX_TOKENS: usize = 8;
 const MAX_TOKEN_LEN: usize = 64;
+/// Total query length bound, in chars, applied before tokenizing:
+/// the token work and the folded remainder stay proportional to
+/// this, never to an unbounded input.
+const MAX_QUERY_CHARS: usize = 1024;
+const MAX_FOLDED_TOKEN_CHARS: usize = 512;
 
 /// Word numbers in the Python phrase regex's alternation order
 /// (longest first, so «دوازده» is never read as «دو»).
@@ -88,6 +93,8 @@ fn parse_phrase_number(key: &str, idx: usize, label: &str) -> Option<(i64, usize
 }
 
 fn tokenize(key: &str) -> Vec<Token> {
+    let bounded: String = key.chars().take(MAX_QUERY_CHARS).collect();
+    let key: &str = &bounded;
     let mut out: Vec<Token> = Vec::new();
     let mut seg_start = 0usize;
     let mut scan = 0usize;
@@ -135,63 +142,176 @@ fn tokenize(key: &str) -> Vec<Token> {
         }
     }
     add_plain(&mut out, &key[seg_start..]);
-    out.truncate(MAX_TOKENS);
+    if out.len() > MAX_TOKENS {
+        // Tokens past the eighth are not dropped: they fold, in
+        // order, into the eighth token as one phrase (bounded by
+        // the query-length cap above and the folded cap here).
+        // The eighth token keeps any structured فصل/درس number it
+        // carried; the folded remainder matches as phrase text.
+        let mut tail: Vec<Token> = out.drain(MAX_TOKENS - 1..).collect();
+        let folded: String = tail
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(MAX_FOLDED_TOKEN_CHARS)
+            .collect();
+        tail[0].text = folded;
+        out.push(tail.remove(0));
+    }
     out
 }
 
-fn escape_like(text: &str) -> String {
-    text.replace('/', "//")
-        .replace('%', "/%")
-        .replace('_', "/_")
+/// One candidate row with its match-keyed fields, ready for the
+/// in-Rust token filter. `note` and `kind` are display text, so
+/// their keys are computed here with the same `match_key` the
+/// query goes through; the name, subject, and tag keys come from
+/// the stored normalized columns.
+struct CandidateRow {
+    row: SearchRow,
+    name_key: String,
+    subject_key: String,
+    note_key: String,
+    kind_key: String,
+    tag_keys: Vec<String>,
 }
 
-/// Shared WHERE builder for `search()` and `search_total()`, mirroring
-/// the Python app's clause construction exactly.
-fn build_where(
+fn token_matches(cand: &CandidateRow, tok: &Token) -> bool {
+    if let (Some(num), Some(field)) = (tok.num, tok.field) {
+        let value = match field {
+            "chapter" => cand.row.chapter,
+            "lesson" => cand.row.lesson,
+            _ => None,
+        };
+        if value == Some(num) {
+            return true;
+        }
+    }
+    cand.name_key.contains(&tok.text)
+        || cand.subject_key.contains(&tok.text)
+        || cand.note_key.contains(&tok.text)
+        || cand.kind_key.contains(&tok.text)
+        || cand.tag_keys.iter().any(|t| t.contains(&tok.text))
+}
+
+fn query_tokens(query: &str) -> Vec<Token> {
+    let bounded: String = query.chars().take(MAX_QUERY_CHARS).collect();
+    tokenize(&match_key(&bounded))
+}
+
+/// Rows passing the structured filters (subject, kind,
+/// unclassified), newest first, with normalized tag keys attached.
+fn fetch_candidates(
+    conn: &Connection,
+    subject_id: Option<i64>,
+    kind: Option<&str>,
+    unclassified_only: bool,
+) -> Result<Vec<CandidateRow>, String> {
+    let mut sql = String::from(
+        "SELECT f.id, f.original_name, s.name, f.chapter, f.lesson, f.kind, \
+         f.size_bytes, f.available, f.school_year, f.note, f.imported_at, \
+         f.name_norm, s.normalized \
+         FROM files f LEFT JOIN subjects s ON s.id = f.subject_id",
+    );
+    let mut clauses: Vec<String> = Vec::new();
+    let mut params: Vec<Value> = Vec::new();
+    if let Some(sid) = subject_id {
+        clauses.push("f.subject_id = ?".to_string());
+        params.push(Value::Integer(sid));
+    }
+    if unclassified_only {
+        clauses.push("f.subject_id IS NULL".to_string());
+    }
+    if let Some(k) = kind {
+        clauses.push("f.kind = ?".to_string());
+        params.push(Value::Text(k.to_string()));
+    }
+    if !clauses.is_empty() {
+        sql.push_str(&format!(" WHERE {}", clauses.join(" AND ")));
+    }
+    sql.push_str(" ORDER BY f.imported_at DESC, f.id DESC");
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let raw = stmt
+        .query_map(params_from_iter(params.iter()), |r| {
+            Ok((
+                SearchRow {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    subject: r.get(2)?,
+                    chapter: r.get(3)?,
+                    lesson: r.get(4)?,
+                    kind: r.get(5)?,
+                    size: r.get(6)?,
+                    available: r.get::<_, i64>(7)? != 0,
+                    school_year: r.get(8)?,
+                    note: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                    imported_at: r.get(10)?,
+                },
+                r.get::<_, String>(11)?,
+                r.get::<_, Option<String>>(12)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    drop(stmt);
+
+    let mut tags_by_file: std::collections::HashMap<i64, Vec<String>> =
+        std::collections::HashMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT ftg.file_id, tgt.normalized FROM file_tags ftg \
+                 JOIN tags tgt ON tgt.id = ftg.tag_id ORDER BY ftg.file_id",
+            )
+            .map_err(|e| e.to_string())?;
+        let tag_rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        for (file_id, tag_key) in tag_rows {
+            tags_by_file.entry(file_id).or_default().push(tag_key);
+        }
+    }
+
+    Ok(raw
+        .into_iter()
+        .map(|(row, name_key, subject_norm)| {
+            let subject_key = subject_norm
+                .unwrap_or_else(|| match_key(row.subject.as_deref().unwrap_or_default()));
+            let note_key = match_key(&row.note);
+            let kind_key = match_key(row.kind.as_deref().unwrap_or_default());
+            let tag_keys = tags_by_file.remove(&row.id).unwrap_or_default();
+            CandidateRow {
+                row,
+                name_key,
+                subject_key,
+                note_key,
+                kind_key,
+                tag_keys,
+            }
+        })
+        .collect())
+}
+
+fn filtered_candidates(
+    conn: &Connection,
     query: &str,
     subject_id: Option<i64>,
     kind: Option<&str>,
     unclassified_only: bool,
-) -> (String, Vec<Value>, Vec<Token>) {
-    let tokens = tokenize(&match_key(query));
-    let mut params: Vec<Value> = Vec::new();
-    let mut parts: Vec<String> = Vec::new();
-
-    for tok in &tokens {
-        let like = format!("%{}%", escape_like(&tok.text));
-        let mut clause = String::from(
-            "(f.name_norm LIKE ? ESCAPE '/' OR s.normalized LIKE ? ESCAPE '/' \
-             OR f.note LIKE ? ESCAPE '/' OR f.kind LIKE ? ESCAPE '/' \
-             OR EXISTS (SELECT 1 FROM file_tags ftg JOIN tags tgt ON tgt.id = ftg.tag_id \
-             WHERE ftg.file_id = f.id AND tgt.normalized LIKE ? ESCAPE '/')",
-        );
-        for _ in 0..5 {
-            params.push(Value::Text(like.clone()));
-        }
-        if let (Some(num), Some(field)) = (tok.num, tok.field) {
-            clause.push_str(&format!(" OR f.{field} = ?"));
-            params.push(Value::Integer(num));
-        }
-        clause.push(')');
-        parts.push(clause);
-    }
-    if let Some(sid) = subject_id {
-        parts.push("f.subject_id = ?".to_string());
-        params.push(Value::Integer(sid));
-    }
-    if unclassified_only {
-        parts.push("f.subject_id IS NULL".to_string());
-    }
-    if let Some(k) = kind {
-        parts.push("f.kind = ?".to_string());
-        params.push(Value::Text(k.to_string()));
-    }
-    let where_sql = if parts.is_empty() {
-        "1".to_string()
-    } else {
-        parts.join("\n  AND ")
-    };
-    (where_sql, params, tokens)
+) -> Result<(Vec<CandidateRow>, Vec<Token>), String> {
+    let tokens = query_tokens(query);
+    let candidates = fetch_candidates(conn, subject_id, kind, unclassified_only)?;
+    let filtered = candidates
+        .into_iter()
+        .filter(|cand| tokens.iter().all(|tok| token_matches(cand, tok)))
+        .collect();
+    Ok((filtered, tokens))
 }
 
 pub fn search(
@@ -202,53 +322,22 @@ pub fn search(
     unclassified_only: bool,
     limit: i64,
 ) -> Result<Vec<SearchRow>, String> {
-    let (where_sql, where_params, tokens) =
-        build_where(query, subject_id, kind, unclassified_only);
-
-    // The rank placeholder precedes the WHERE placeholders in the SQL
-    // text, so positional params must be ordered accordingly.
-    let mut params: Vec<Value> = Vec::new();
-    let rank = if let Some(first) = tokens.first() {
-        params.push(Value::Text(format!(
-            "{}%",
-            escape_like(&first.text)
-        )));
-        "CASE WHEN f.name_norm LIKE ? ESCAPE '/' THEN 0 ELSE 1 END".to_string()
-    } else {
-        "0".to_string()
-    };
-    params.extend(where_params);
-    params.push(Value::Integer(limit));
-
-    let sql = format!(
-        "SELECT f.id, f.original_name, s.name, f.chapter, f.lesson, f.kind, \
-         f.size_bytes, f.available, f.school_year, f.note, f.imported_at, {rank} AS rank \
-         FROM files f LEFT JOIN subjects s ON s.id = f.subject_id \
-         WHERE {where_sql} \
-         ORDER BY rank, f.imported_at DESC \
-         LIMIT ?"
-    );
-    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(params_from_iter(params.iter()), |r| {
-            Ok(SearchRow {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                subject: r.get(2)?,
-                chapter: r.get(3)?,
-                lesson: r.get(4)?,
-                kind: r.get(5)?,
-                size: r.get(6)?,
-                available: r.get::<_, i64>(7)? != 0,
-                school_year: r.get(8)?,
-                note: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
-                imported_at: r.get(10)?,
-            })
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    Ok(rows)
+    let (mut rows, tokens) =
+        filtered_candidates(conn, query, subject_id, kind, unclassified_only)?;
+    // Prefix match on the first token ranks first; the stable
+    // sort keeps the newest-first order inside each rank.
+    let first_text = tokens.first().map(|t| t.text.as_str());
+    rows.sort_by_key(|cand| {
+        match first_text {
+            Some(text) if cand.name_key.starts_with(text) => 0,
+            _ => 1,
+        }
+    });
+    let mut out: Vec<SearchRow> = rows.into_iter().map(|cand| cand.row).collect();
+    if limit >= 0 {
+        out.truncate(limit as usize);
+    }
+    Ok(out)
 }
 
 pub fn search_total(
@@ -258,13 +347,9 @@ pub fn search_total(
     kind: Option<&str>,
     unclassified_only: bool,
 ) -> Result<i64, String> {
-    let (where_sql, params, _) = build_where(query, subject_id, kind, unclassified_only);
-    let sql = format!(
-        "SELECT COUNT(*) FROM files f \
-         LEFT JOIN subjects s ON s.id = f.subject_id WHERE {where_sql}"
-    );
-    conn.query_row(&sql, params_from_iter(params.iter()), |r| r.get(0))
-        .map_err(|e| e.to_string())
+    let (rows, _) =
+        filtered_candidates(conn, query, subject_id, kind, unclassified_only)?;
+    Ok(rows.len() as i64)
 }
 
 pub fn unclassified_count(conn: &Connection) -> Result<i64, String> {
@@ -322,6 +407,51 @@ mod tests {
         let rows = search(&conn, "فصل ۵", None, None, false, 300).unwrap();
         assert!(rows.iter().any(|r| r.chapter == Some(5)));
         let total = search_total(&conn, "فصل ۵", None, None, false).unwrap();
+        assert_eq!(total as usize, rows.len());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tokenize_folds_tokens_past_eighth_into_last() {
+        let toks = tokenize(&match_key(
+            "one two three four five six seven eight nine ten ویژه",
+        ));
+        assert_eq!(toks.len(), MAX_TOKENS);
+        let last = &toks[MAX_TOKENS - 1];
+        assert!(last.text.contains("eight"), "folded: {}", last.text);
+        assert!(last.text.contains("ten"), "folded: {}", last.text);
+        assert!(last.text.contains("ویژه"), "folded: {}", last.text);
+    }
+
+    #[test]
+    fn tokenize_bounds_total_query_length() {
+        let mut long = String::new();
+        for _ in 0..600 {
+            long.push_str("واژه ");
+        }
+        long.push_str("نشانویژه");
+        let toks = tokenize(&match_key(&long));
+        let joined: String = toks.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ");
+        assert!(
+            !joined.contains("نشانویژه"),
+            "tokens past the length bound are not carried: {joined}"
+        );
+    }
+
+    #[test]
+    fn search_matches_note_after_normalizing_both_sides() {
+        let (base, conn) = setup("note-norm");
+        // Arabic-letter spelling in the stored note, Persian
+        // spelling in the query: both sides normalize, so the
+        // note matches (a raw LIKE against the note would not).
+        conn.execute(
+            "UPDATE files SET note = 'يادداشت كتابخانه' WHERE chapter = 5",
+            [],
+        )
+        .unwrap();
+        let rows = search(&conn, "یادداشت کتابخانه", None, None, false, 300).unwrap();
+        assert!(rows.iter().any(|r| r.chapter == Some(5)), "rows: {rows:?}");
+        let total = search_total(&conn, "یادداشت کتابخانه", None, None, false).unwrap();
         assert_eq!(total as usize, rows.len());
         let _ = std::fs::remove_dir_all(&base);
     }

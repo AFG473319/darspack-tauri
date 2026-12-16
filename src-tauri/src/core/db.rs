@@ -7,7 +7,7 @@
 //! this file changes in the same step — see the compatibility contract
 //! in `docs/architecture.md`.
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
 /// Keep in lockstep with the CHECK constraint on `files.kind`.
@@ -219,13 +219,32 @@ pub fn open_existing(db_path: &Path) -> Result<Connection, rusqlite::Error> {
     Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
 }
 
+/// Open an already-existing catalog read-write without creating the
+/// file, any table, or a new journal mode. A missing catalog is an
+/// error here, so a vanished file can never be silently recreated
+/// by opening it. Callers validate the expected columns next.
+pub fn open_existing_readwrite(db_path: &Path) -> Result<Connection, String> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .map_err(|e| e.to_string())?;
+    check_schema_version(&conn)?;
+    conn.execute_batch("PRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;")
+        .map_err(|e| e.to_string())?;
+    Ok(conn)
+}
+
 /// Create all tables if missing, then migrate; safe on every open.
 /// A catalog from a newer schema is refused before anything is
 /// created or altered.
 pub fn init_schema(conn: &mut Connection) -> Result<(), String> {
     check_schema_version(conn)?;
     conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
-    migrate(conn)
+    migrate(conn)?;
+    // After creation and migration, the catalog must carry every
+    // expected column before any caller trusts it.
+    validate_expected_columns(conn)
 }
 
 fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, rusqlite::Error> {
@@ -289,8 +308,14 @@ pub fn log(conn: &Connection, action: &str, detail: &str) -> Result<(), rusqlite
 /// new. Matching uses the normalized key, so «رياضي» (Arabic ي) finds
 /// «ریاضی». `table` is whitelisted — callers only ever pass internal
 /// constants, and this closes the SQL-injection question forever.
-/// One atomic upsert: the conflict branch rewrites the value it already
-/// has, so `RETURNING` always hands back the existing row's id.
+///
+/// The returned row's stored `normalized` value is verified against
+/// the requested key before its id is handed back. A hand-edited
+/// catalog can hold a row whose display name matches but whose stored
+/// key has drifted; returning that row untouched would attach the
+/// wrong-key row to a file. Drift is repaired deterministically: the
+/// conditional update rewrites only that row's key, and if another
+/// row now owns the key, that row is returned instead.
 pub fn get_or_create(
     conn: &Connection,
     table: &str,
@@ -304,13 +329,69 @@ pub fn get_or_create(
     if key.is_empty() || trimmed.is_empty() {
         return Ok(None);
     }
+    let by_key = format!("SELECT id FROM {table} WHERE normalized = ?1");
+    if let Some(id) = conn
+        .query_row(&by_key, params![key], |r| r.get::<_, i64>(0))
+        .optional()?
+    {
+        return Ok(Some(id));
+    }
     let sql = format!(
         "INSERT INTO {table}(name, normalized) VALUES (?1, ?2) \
-         ON CONFLICT DO UPDATE SET normalized = {table}.normalized \
-         RETURNING id"
+         ON CONFLICT(normalized) DO UPDATE SET normalized = {table}.normalized \
+         RETURNING id, normalized"
     );
-    let id: i64 = conn.query_row(&sql, params![trimmed, key], |r| r.get(0))?;
-    Ok(Some(id))
+    match conn.query_row(&sql, params![trimmed, key], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    }) {
+        Ok((id, stored_key)) if stored_key == key => Ok(Some(id)),
+        Ok((id, stored_key)) => {
+            // The upsert handed back a row whose key is not the
+            // requested one. Repair that row's key conditionally;
+            // when the update does not land, the key has meanwhile
+            // been taken by the row that owns it now.
+            let repaired = conn.execute(
+                &format!("UPDATE {table} SET normalized = ?1 WHERE id = ?2 AND normalized = ?3"),
+                params![key, id, stored_key],
+            )?;
+            if repaired == 1 {
+                return Ok(Some(id));
+            }
+            let owner = conn
+                .query_row(&by_key, params![key], |r| r.get::<_, i64>(0))
+                .optional()?;
+            Ok(owner)
+        }
+        Err(insert_err) => {
+            // The insert can still refuse on a display-name conflict
+            // when that row's stored key has drifted. Find the row by
+            // its exact display name and repair its key with the same
+            // conditional update; anything else keeps the insert error.
+            let by_name = format!("SELECT id, normalized FROM {table} WHERE name = ?1");
+            let existing = conn
+                .query_row(&by_name, params![trimmed], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })
+                .optional()?;
+            let Some((id, stored_key)) = existing else {
+                return Err(insert_err);
+            };
+            if stored_key == key {
+                return Ok(Some(id));
+            }
+            let repaired = conn.execute(
+                &format!("UPDATE {table} SET normalized = ?1 WHERE id = ?2 AND normalized = ?3"),
+                params![key, id, stored_key],
+            )?;
+            if repaired == 1 {
+                return Ok(Some(id));
+            }
+            let owner = conn
+                .query_row(&by_key, params![key], |r| r.get::<_, i64>(0))
+                .optional()?;
+            Ok(owner)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -483,6 +564,46 @@ mod tests {
         let missing = path.with_file_name("absent-catalog.db");
         assert!(open_existing(&missing).is_err());
         assert!(!missing.exists(), "read-only open creates nothing");
+    }
+
+    #[test]
+    fn get_or_create_repairs_drifted_normalized_key() {
+        let (_path, mut conn) = temp_db("driftedkey");
+        init_schema(&mut conn).unwrap();
+        // A hand-edited catalog row: the display name matches, but
+        // the stored match key has drifted away from it.
+        conn.execute(
+            "INSERT INTO subjects(name, normalized) VALUES (?1, ?2)",
+            params!["ریاضی", "drifted-value"],
+        )
+        .unwrap();
+        let drifted_id = conn.last_insert_rowid();
+
+        let found = get_or_create(&conn, "subjects", "ریاضی").unwrap().unwrap();
+        assert_eq!(found, drifted_id, "the drifted row is repaired, not duplicated");
+        let stored_key: String = conn
+            .query_row(
+                "SELECT normalized FROM subjects WHERE id = ?1",
+                params![found],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_key, super::super::normalize::match_key("ریاضی"));
+        // The Arabic-letter spelling now resolves to the same row.
+        let arabic = get_or_create(&conn, "subjects", "رياضي").unwrap().unwrap();
+        assert_eq!(arabic, drifted_id);
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM subjects", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn open_existing_readwrite_never_creates_a_missing_catalog() {
+        let (path, _conn) = temp_db("readwriteexisting");
+        let missing = path.with_file_name("absent-readwrite.db");
+        assert!(open_existing_readwrite(&missing).is_err());
+        assert!(!missing.exists(), "a refused open creates nothing");
     }
 
     #[test]

@@ -85,13 +85,32 @@ fn truncate_chars(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
+fn suffix_of(path: &Path) -> String {
+    path.extension()
+        .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+        .unwrap_or_default()
+}
+
 /// Read a small text sample from a file; "" when there is none.
 /// Never raises: detection is a bonus, not a requirement.
 pub fn sample_text(path: &Path) -> String {
-    let suffix = path
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
-        .unwrap_or_default();
+    sample_text_inner(path, &suffix_of(path))
+}
+
+/// Sample a file whose on-disk name carries no usable extension
+/// (an importer temp copy), taking the format from the original
+/// file name instead. The content read is still the file at
+/// `path` itself.
+pub fn sample_text_named(path: &Path, original_name: &str) -> String {
+    let named = suffix_of(Path::new(original_name));
+    if named.is_empty() {
+        sample_text(path)
+    } else {
+        sample_text_inner(path, &named)
+    }
+}
+
+fn sample_text_inner(path: &Path, suffix: &str) -> String {
     let result = if TEXT_SUFFIXES.contains(&suffix.as_str()) {
         read_text_file(path)
     } else if suffix == ".pdf" {
@@ -559,6 +578,23 @@ mod tests {
         assert_eq!(d.subject.as_deref(), Some("علوم تجربی"));
         assert_eq!(d.chapter, Some(2));
         let _ = pdftext::pdf_title(&pdf); // exercised via sample_text already
+    }
+
+    #[test]
+    fn sample_text_named_reads_temp_copy_by_original_name() {
+        // An importer temp copy has no extension of its own; the
+        // sample is still read from that copy, formatted by the
+        // original name.
+        let tmp = std::env::temp_dir().join(format!(
+            "darspack-detectnamed-{}",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, "علوم تجربی فصل ۲ — متن نمونه برای تشخیص").unwrap();
+        let sample = sample_text_named(&tmp, "جزوه علوم.txt");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(sample.contains("علوم تجربی"), "sample: {sample}");
+        let d = detect(&sample, "جزوه علوم", &active_subjects(&[]));
+        assert_eq!(d.chapter, Some(2));
     }
 
     #[test]

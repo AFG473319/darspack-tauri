@@ -274,6 +274,17 @@ pub fn is_hint_stopword(key: &str) -> bool {
     CAMERA_PREFIXES.iter().any(|p| key.starts_with(p))
 }
 
+/// Bounds on learned-vote growth: tokens voted per filename, the
+/// length of one voted token, the stored hit count, and the rows
+/// and hints the loader will read back. Legitimate filenames sit
+/// far below these; the caps only keep a hostile or hand-edited
+/// value from growing the table or the loaded map without limit.
+const MAX_VOTE_TOKENS: usize = 32;
+const MAX_VOTE_TOKEN_CHARS: usize = 64;
+const MAX_VOTE_HITS: i64 = 1_000_000;
+const MAX_LEARNED_ROWS: usize = 8192;
+const MAX_LEARNED_TOKENS: usize = 4096;
+
 /// Record one confirmed token→subject vote for every learnable token in
 /// the filename stem. Called from the metadata edit path when (and only
 /// when) the user confirms a subject.
@@ -284,15 +295,15 @@ pub fn vote_tokens(
 ) -> Result<(), rusqlite::Error> {
     let now = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
     let key = match_key(stem_of(original_name));
-    for token in key.split_whitespace() {
-        if is_hint_stopword(token) {
+    for token in key.split_whitespace().take(MAX_VOTE_TOKENS) {
+        if token.chars().count() > MAX_VOTE_TOKEN_CHARS || is_hint_stopword(token) {
             continue;
         }
         conn.execute(
             "INSERT INTO hint_votes(token, subject_id, hits, last_used) VALUES (?1, ?2, 1, ?3) \
-             ON CONFLICT(token, subject_id) DO UPDATE SET hits = hits + 1, \
-             last_used = excluded.last_used",
-            params![token, subject_id, now],
+             ON CONFLICT(token, subject_id) DO UPDATE SET \
+             hits = MIN(hits + 1, ?4), last_used = excluded.last_used",
+            params![token, subject_id, now, MAX_VOTE_HITS],
         )?;
     }
     Ok(())
@@ -306,10 +317,11 @@ pub fn load_learned_hints(
 ) -> Result<HashMap<String, LearnedHint>, rusqlite::Error> {
     let mut stmt = conn.prepare(
         "SELECT hv.token, s.name, hv.hits FROM hint_votes hv \
-         JOIN subjects s ON s.id = hv.subject_id",
+         JOIN subjects s ON s.id = hv.subject_id \
+         ORDER BY hv.hits DESC LIMIT ?1",
     )?;
     let rows = stmt
-        .query_map([], |r| {
+        .query_map(params![MAX_LEARNED_ROWS as i64], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -339,6 +351,14 @@ pub fn load_learned_hints(
                 );
             }
         }
+    }
+    if out.len() > MAX_LEARNED_TOKENS {
+        // Deterministic bound: keep the strongest leads, token
+        // order breaking ties.
+        let mut entries: Vec<(String, LearnedHint)> = out.into_iter().collect();
+        entries.sort_by(|a, b| b.1.hits.cmp(&a.1.hits).then_with(|| a.0.cmp(&b.0)));
+        entries.truncate(MAX_LEARNED_TOKENS);
+        out = entries.into_iter().collect();
     }
     Ok(out)
 }
@@ -387,7 +407,7 @@ pub fn suggest_from_filename(
 
     for (hint, kind) in KIND_HINTS {
         let hint_key = match_key(hint);
-        if !hint_key.is_empty() && key.contains(&hint_key) {
+        if !hint_key.is_empty() && has_phrase(&key, &hint_key) {
             out.kind = Some(kind.to_string());
             break;
         }
@@ -478,6 +498,40 @@ mod tests {
         );
         let s = suggest_from_filename("جزوه ازمونک", &defaults(), &learned);
         assert_eq!(s.subject.as_deref(), Some("مطالعات اجتماعی"));
+    }
+
+    #[test]
+    fn kind_hint_matches_whole_word_only() {
+        // «جزوه» inside the longer word «منجزوه» is no kind hint.
+        let s = suggest_from_filename("منجزوه ریاضی", &defaults(), &HashMap::new());
+        assert_eq!(s.kind, None);
+        assert_eq!(s.subject.as_deref(), Some("ریاضی"));
+        // As a whole word it still hints, as before.
+        let s2 = suggest_from_filename("جزوه ریاضی", &defaults(), &HashMap::new());
+        assert_eq!(s2.kind.as_deref(), Some("جزوه"));
+    }
+
+    #[test]
+    fn vote_tokens_bounds_tokens_per_filename() {
+        let dir = std::env::temp_dir().join(format!(
+            "darspack-votebounds-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut conn = crate::core::db::connect(&dir.join("catalog.db")).unwrap();
+        crate::core::db::init_schema(&mut conn).unwrap();
+        let subject = crate::core::db::get_or_create(&conn, "subjects", "ریاضی")
+            .unwrap()
+            .unwrap();
+        let stem: Vec<String> = (0..100).map(|i| format!("واژه{i}")).collect();
+        let name = format!("{}.txt", stem.join(" "));
+        vote_tokens(&conn, &name, subject).unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM hint_votes", [], |r| r.get(0))
+            .unwrap();
+        assert!(rows > 0 && rows <= MAX_VOTE_TOKENS as i64, "rows: {rows}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
