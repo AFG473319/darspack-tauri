@@ -5,9 +5,12 @@
 //! auto-stop option is on (the default) it stops by itself after
 //! 30 minutes; with it off it stays on until stopped manually.
 //! Every `/api/*` call needs the per-session
-//! 6-digit PIN (`?pin=`); 5 wrong attempts from one IP lock it out for
-//! 30 seconds. Plain HTTP on the LAN is a documented limitation (the
-//! threat model is casual classmates, not attackers).
+//! 6-digit PIN (`?pin=` query parameter, also accepted as the
+//! `X-DarsPack-Pin` header); 5 wrong attempts from one address lock
+//! that address out, and a burst of wrong attempts across addresses
+//! adds a delay instead of locking out a correct PIN. Plain HTTP on
+//! the LAN is a documented limitation (the threat model is casual
+//! classmates, not attackers).
 //!
 //! Endpoints mirror the Python app's `web/server.py`, plus the mobile
 //! sync endpoints its client speaks (`/api/sync-manifest`,
@@ -28,7 +31,7 @@
 //! Content-Length (the keep-alive invariant: a phone reuses one
 //! connection for a whole browse-download-upload round).
 
-use rusqlite::params;
+use rusqlite::{params, params_from_iter, TransactionBehavior};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -50,17 +53,31 @@ const MAX_SYNC_META: usize = 1024 * 1024;
 const MAX_FAILS: usize = 5;
 const MAX_GLOBAL_FAILS: usize = 20;
 const LOCKOUT: Duration = Duration::from_secs(30);
+const GLOBAL_PIN_DELAY: Duration = Duration::from_secs(1);
 const MAX_HANDLERS: usize = 8;
+const MAX_PREAUTH_HANDLERS: usize = 4;
+const PREAUTH_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
+const UPLOAD_BODY_DEADLINE: Duration = Duration::from_secs(600);
+const SYNC_META_BODY_DEADLINE: Duration = Duration::from_secs(60);
+// Ten per-file caps per session: generous for a phone syncing a whole
+// batch, still a hard stop against filling the disk upload by upload.
+const SESSION_UPLOAD_CAP_BYTES: u64 = (MAX_UPLOAD as u64) * 10;
 const STREAM_CHUNK: usize = 16 * 1024;
 const SHARE_TTL: Duration = Duration::from_secs(30 * 60);
 const SEARCH_LIMIT: i64 = 300;
+
+const BLOCKED_TYPE_MESSAGE: &str = "این نوع فایل پذیرفته نمی‌شود";
+
+// Active-content types run in a browser when opened, so uploads of
+// them are refused outright, on top of the executable/script list.
+const ACTIVE_CONTENT_EXTS: &[&str] = &[".html", ".htm", ".xhtml", ".svg", ".xml", ".swf"];
 
 const BLOCKED_UPLOAD_EXTS: &[&str] = &[
     ".exe", ".dll", ".sys", ".drv", ".com", ".scr", ".cpl", ".ocx", ".bat", ".cmd", ".ps1",
     ".psm1", ".psd1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".msi", ".msp",
     ".msm", ".apk", ".appx", ".appxbundle", ".msix", ".msixbundle", ".gadget", ".jar", ".py",
     ".pyw", ".pyc", ".sh", ".bash", ".zsh", ".pl", ".rb", ".php", ".reg", ".inf", ".lnk",
-    ".pif", ".application", ".scf", ".sct",
+    ".pif", ".application", ".scf", ".sct", ".html", ".htm", ".xhtml", ".svg", ".xml", ".swf",
 ];
 
 // Extensions served inline (the phone browser shows them in place),
@@ -102,6 +119,17 @@ struct Inner {
     /// auto-stop option is disabled for this session.
     deadline: Option<Instant>,
     stop: Option<Arc<AtomicBool>>,
+    /// Session identity, bumped on every start, stop, and expiry.
+    /// A handler gate carrying an older value can never validate
+    /// again, even after a fresh session starts on the same port.
+    generation: u64,
+    /// Upload bytes reserved by this session (see
+    /// `reserve_upload_bytes`); reset on every start.
+    upload_bytes: u64,
+    /// Small separate bound for handlers still proving the PIN:
+    /// unauthenticated attempts queue here, never ahead of the
+    /// authenticated handler slots.
+    preauth_gate: Arc<HandlerSemaphore>,
 }
 
 impl Default for Inner {
@@ -116,6 +144,9 @@ impl Default for Inner {
             global_lockout_until: None,
             deadline: None,
             stop: None,
+            generation: 0,
+            upload_bytes: 0,
+            preauth_gate: Arc::new(HandlerSemaphore::new(MAX_PREAUTH_HANDLERS)),
         }
     }
 }
@@ -194,21 +225,72 @@ fn gen_pin() -> String {
 
 /// One session's liveness handle, handed to each handler thread so
 /// checks read the same running flag, deadline, and stop flag from
-/// any point of a request.
+/// any point of a request. The generation is captured when the
+/// request is accepted: a handler from an earlier session keeps the
+/// earlier value and stops validating the moment the session ends,
+/// even if a new session has already started.
 #[derive(Clone)]
 struct LiveGate {
     inner: Arc<Mutex<Inner>>,
     stop: Arc<AtomicBool>,
+    generation: u64,
 }
 
 impl LiveGate {
-    fn new(inner: Arc<Mutex<Inner>>, stop: Arc<AtomicBool>) -> Self {
-        LiveGate { inner, stop }
+    fn new(inner: Arc<Mutex<Inner>>, stop: Arc<AtomicBool>, generation: u64) -> Self {
+        LiveGate {
+            inner,
+            stop,
+            generation,
+        }
     }
 
     fn is_live(&self) -> bool {
-        session_live(&self.inner, &self.stop)
+        session_live(&self.inner, &self.stop, self.generation)
     }
+}
+
+/// Reserve `bytes` against this session's cumulative upload cap.
+/// Returns false when the session is no longer the gate's session
+/// or the cap would be exceeded. Reserved bytes stay reserved even
+/// when the upload then fails, so repeated aborted uploads cannot
+/// churn the staging disk without ever tripping the cap.
+fn reserve_upload_bytes(gate: &LiveGate, bytes: u64) -> bool {
+    let mut g = gate.inner.lock().unwrap();
+    if !g.running || g.generation != gate.generation {
+        return false;
+    }
+    if expire_if_passed(&mut g) {
+        return false;
+    }
+    if g.upload_bytes.saturating_add(bytes) > SESSION_UPLOAD_CAP_BYTES {
+        return false;
+    }
+    g.upload_bytes += bytes;
+    true
+}
+
+/// True when `path` itself is a symbolic link (the final component
+/// is the link). Such entries are never followed for stored files:
+/// serving, refreshing, or importing through one could reach a
+/// file outside the library.
+fn path_is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// The on-disk path of a stored file, only when neither the `files`
+/// directory entry nor the file itself is a symbolic link.
+fn stored_file_path(files_dir: &Path, stored_name: &str) -> Option<PathBuf> {
+    if path_is_symlink(files_dir) {
+        return None;
+    }
+    let path = files_dir.join(stored_name);
+    if path_is_symlink(&path) {
+        return None;
+    }
+    Some(path)
 }
 
 /// Body reader for streamed files: each read re-checks the gate, so
@@ -232,31 +314,58 @@ impl<R: Read> Read for GateReader<R> {
     }
 }
 
+fn next_generation(current: u64) -> u64 {
+    let next = current.wrapping_add(1);
+    if next == 0 {
+        1
+    } else {
+        next
+    }
+}
+
 fn expire_locked(g: &mut Inner) {
     g.running = false;
+    g.pin.clear();
     g.deadline = None;
+    g.upload_bytes = 0;
+    g.generation = next_generation(g.generation);
     if let Some(flag) = &g.stop {
         flag.store(true, Ordering::SeqCst);
     }
     g.stop = None;
 }
 
-/// True only while the session runs and its deadline has not passed.
-/// An expired deadline ends the session in place, whatever traffic
-/// is in flight.
-fn session_live(inner: &Arc<Mutex<Inner>>, stop: &Arc<AtomicBool>) -> bool {
+/// End the session in place when its deadline has passed and report
+/// whether it did. Callers holding the lock use this before reading
+/// or reporting session state, so an expired session never reads as
+/// still running.
+fn expire_if_passed(g: &mut Inner) -> bool {
+    if g.running {
+        if let Some(deadline) = g.deadline {
+            if Instant::now() >= deadline {
+                expire_locked(g);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True only while the gate's own session runs, its generation is
+/// still current, and its deadline has not passed. An expired
+/// deadline ends the session in place, whatever traffic is in
+/// flight; a generation mismatch simply refuses this gate without
+/// touching the newer session.
+fn session_live(inner: &Arc<Mutex<Inner>>, stop: &Arc<AtomicBool>, generation: u64) -> bool {
     if stop.load(Ordering::SeqCst) {
         return false;
     }
     let mut g = inner.lock().unwrap();
-    if !g.running {
+    if !g.running || g.generation != generation {
         return false;
     }
-    if let Some(deadline) = g.deadline {
-        if Instant::now() >= deadline {
-            expire_locked(&mut g);
-            return false;
-        }
+    if expire_if_passed(&mut g) {
+        return false;
     }
     true
 }
@@ -297,9 +406,10 @@ impl HandlerSemaphore {
         self: &Arc<Self>,
         inner: &Arc<Mutex<Inner>>,
         stop: &Arc<AtomicBool>,
+        generation: u64,
     ) -> Option<HandlerPermit> {
         loop {
-            if !session_live(inner, stop) {
+            if !session_live(inner, stop, generation) {
                 return None;
             }
             let mut active = self.active.lock().unwrap();
@@ -313,6 +423,35 @@ impl HandlerSemaphore {
                 .freed
                 .wait_timeout(active, Duration::from_millis(50))
                 .unwrap();
+        }
+    }
+
+    /// Like `acquire`, but gives up once `timeout` passes instead of
+    /// waiting for a slot indefinitely: pre-authentication waiters
+    /// must never queue without bound behind slow attempts.
+    fn acquire_timeout(
+        self: &Arc<Self>,
+        gate: &LiveGate,
+        timeout: Duration,
+    ) -> Option<HandlerPermit> {
+        let end = Instant::now() + timeout;
+        loop {
+            if !gate.is_live() {
+                return None;
+            }
+            let mut active = self.active.lock().unwrap();
+            if *active < self.max {
+                *active += 1;
+                return Some(HandlerPermit {
+                    sem: self.clone(),
+                });
+            }
+            let now = Instant::now();
+            if now >= end {
+                return None;
+            }
+            let wait = (end - now).min(Duration::from_millis(50));
+            let _ = self.freed.wait_timeout(active, wait).unwrap();
         }
     }
 }
@@ -354,7 +493,8 @@ fn make_qr(url: &str) -> String {
     }
 }
 
-fn info_locked(g: &Inner) -> LanInfo {
+fn info_locked(g: &mut Inner) -> LanInfo {
+    expire_if_passed(g);
     let urls = if g.running { urls_for(g.port) } else { Vec::new() };
     let qr_svg = if g.running {
         urls.first().map(|u| make_qr(u)).unwrap_or_default()
@@ -380,7 +520,11 @@ fn info_locked(g: &Inner) -> LanInfo {
     };
     LanInfo {
         running: g.running,
-        pin: g.pin.clone(),
+        pin: if g.running {
+            g.pin.clone()
+        } else {
+            String::new()
+        },
         port: g.port,
         urls,
         qr_svg,
@@ -396,21 +540,45 @@ fn info_locked(g: &Inner) -> LanInfo {
 /// on until [`stop`] is called.
 pub fn start(shared: &LanShared, root: PathBuf, auto_stop: bool) -> Result<LanInfo, String> {
     let mut g = shared.inner.lock().unwrap();
+    expire_if_passed(&mut g);
     if g.running {
-        return Ok(info_locked(&g));
+        return Ok(info_locked(&mut g));
     }
     // Learn an ephemeral port from a throwaway std listener first
-    // (tiny_http does not expose its bound port).
-    let listener = std::net::TcpListener::bind(("0.0.0.0", 0))
-        .map_err(|e| format!("خطا در روشن کردن اشتراک‌گذاری: {e}"))?;
-    let port = listener
-        .local_addr()
-        .map(|a| a.port())
-        .map_err(|e| format!("خطا در روشن کردن اشتراک‌گذاری: {e}"))?;
-    drop(listener);
-    let server = Server::http(("0.0.0.0", port))
-        .map_err(|e| format!("خطا در روشن کردن اشتراک‌گذاری: {e}"))?;
+    // (tiny_http does not expose its bound port). Another process
+    // may take the port between the probe and the real bind, so a
+    // failed bind retries with a fresh port a bounded number of
+    // times; the session only counts as running once a bind has
+    // actually succeeded. The server stays bound to all interfaces
+    // because phones reach it over the LAN; the advertised URLs
+    // list local addresses only, and the PIN plus the session
+    // deadline guard every endpoint.
+    let mut bound: Option<(Server, u16)> = None;
+    for _ in 0..8 {
+        let listener = std::net::TcpListener::bind(("0.0.0.0", 0))
+            .map_err(|e| format!("خطا در روشن کردن اشتراک‌گذاری: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map(|a| a.port())
+            .map_err(|e| format!("خطا در روشن کردن اشتراک‌گذاری: {e}"))?;
+        drop(listener);
+        match Server::http(("0.0.0.0", port)) {
+            Ok(server) => {
+                bound = Some((server, port));
+                break;
+            }
+            Err(_) => continue,
+        }
+    }
+    let (server, port) = match bound {
+        Some(v) => v,
+        None => {
+            return Err("خطا در روشن کردن اشتراک‌گذاری: پورت آزاد پیدا نشد".to_string());
+        }
+    };
     let stop = Arc::new(AtomicBool::new(false));
+    g.generation = next_generation(g.generation);
+    let generation = g.generation;
     g.running = true;
     g.pin = gen_pin();
     g.port = port;
@@ -418,6 +586,7 @@ pub fn start(shared: &LanShared, root: PathBuf, auto_stop: bool) -> Result<LanIn
     g.failures.clear();
     g.global_failures.clear();
     g.global_lockout_until = None;
+    g.upload_bytes = 0;
     g.deadline = if auto_stop {
         Some(Instant::now() + SHARE_TTL)
     } else {
@@ -425,8 +594,8 @@ pub fn start(shared: &LanShared, root: PathBuf, auto_stop: bool) -> Result<LanIn
     };
     g.stop = Some(stop.clone());
     let inner = shared.inner.clone();
-    std::thread::spawn(move || serve_loop(server, inner, stop));
-    Ok(info_locked(&g))
+    std::thread::spawn(move || serve_loop(server, inner, stop, generation));
+    Ok(info_locked(&mut g))
 }
 
 pub fn stop(shared: &LanShared) -> LanInfo {
@@ -435,9 +604,12 @@ pub fn stop(shared: &LanShared) -> LanInfo {
         flag.store(true, Ordering::SeqCst);
     }
     g.running = false;
+    g.pin.clear();
     g.deadline = None;
+    g.upload_bytes = 0;
+    g.generation = next_generation(g.generation);
     g.stop = None;
-    info_locked(&g)
+    info_locked(&mut g)
 }
 
 /// Turn the 30-minute auto-stop on or off for the running session,
@@ -446,6 +618,9 @@ pub fn stop(shared: &LanShared) -> LanInfo {
 /// the value it already has leaves the current deadline untouched.
 pub fn set_auto_stop(shared: &LanShared, auto_stop: bool) -> LanInfo {
     let mut g = shared.inner.lock().unwrap();
+    // An expired session is ended first: arming a deadline must
+    // never bring it back.
+    expire_if_passed(&mut g);
     if g.running {
         let armed = g.deadline.is_some();
         if auto_stop && !armed {
@@ -454,34 +629,39 @@ pub fn set_auto_stop(shared: &LanShared, auto_stop: bool) -> LanInfo {
             g.deadline = None;
         }
     }
-    info_locked(&g)
+    info_locked(&mut g)
 }
 
 pub fn status(shared: &LanShared) -> LanInfo {
-    let g = shared.inner.lock().unwrap();
-    info_locked(&g)
+    let mut g = shared.inner.lock().unwrap();
+    info_locked(&mut g)
 }
 
-fn serve_loop(server: Server, inner: Arc<Mutex<Inner>>, stop: Arc<AtomicBool>) {
+fn serve_loop(
+    server: Server,
+    inner: Arc<Mutex<Inner>>,
+    stop: Arc<AtomicBool>,
+    generation: u64,
+) {
     let semaphore = Arc::new(HandlerSemaphore::new(MAX_HANDLERS));
     loop {
         match server.recv_timeout(Duration::from_millis(200)) {
             Ok(Some(req)) => {
-                if !session_live(&inner, &stop) {
+                if !session_live(&inner, &stop, generation) {
                     break;
                 }
-                let Some(permit) = semaphore.acquire(&inner, &stop) else {
+                let Some(permit) = semaphore.acquire(&inner, &stop, generation) else {
                     break;
                 };
                 let inner2 = inner.clone();
                 let stop2 = stop.clone();
                 std::thread::spawn(move || {
                     let _permit = permit;
-                    handle(req, inner2, stop2);
+                    handle(req, inner2, stop2, generation);
                 });
             }
             Ok(None) => {
-                if !session_live(&inner, &stop) {
+                if !session_live(&inner, &stop, generation) {
                     break;
                 }
             }
@@ -639,54 +819,84 @@ enum PinVerdict {
 }
 
 fn check_pin(inner: &Arc<Mutex<Inner>>, ip: &str, given: &str) -> PinVerdict {
-    let mut g = inner.lock().unwrap();
-    let now = Instant::now();
-    // Session-wide budget in addition to the per-address one: wrong
-    // guesses spread across addresses still trip a lockout.
-    g.global_failures
-        .retain(|t| now.duration_since(*t) < LOCKOUT);
-    if let Some(until) = g.global_lockout_until {
-        if now < until {
+    // The verdict is decided under the lock; an added delay (see
+    // below) is applied after the lock is released, so one delayed
+    // attempt never blocks the bookkeeping for the others.
+    let (verdict, delay) = {
+        let mut g = inner.lock().unwrap();
+        let now = Instant::now();
+        g.global_failures
+            .retain(|t| now.duration_since(*t) < LOCKOUT);
+        // A burst of wrong attempts across addresses arms a fixed
+        // cooldown. During it, wrong attempts are refused without
+        // being recorded (so the cooldown is never extended), and a
+        // correct PIN still gets in after a short added delay: the
+        // burst slows guessing down, it cannot lock out the right
+        // PIN from a fresh address indefinitely.
+        let cooldown_active = match g.global_lockout_until {
+            Some(until) if now < until => true,
+            Some(_) => {
+                g.global_lockout_until = None;
+                false
+            }
+            None => false,
+        };
+        let per_ip_locked = {
+            let fails = g.failures.entry(ip.to_string()).or_default();
+            fails.retain(|t| now.duration_since(*t) < LOCKOUT);
+            fails.len() >= MAX_FAILS
+        };
+        if per_ip_locked {
             return PinVerdict::Locked;
         }
-        g.global_lockout_until = None;
-    }
-    if g.global_failures.len() >= MAX_GLOBAL_FAILS {
-        g.global_lockout_until = Some(now + LOCKOUT);
-        return PinVerdict::Locked;
-    }
-    let per_ip_locked = {
-        let fails = g.failures.entry(ip.to_string()).or_default();
-        fails.retain(|t| now.duration_since(*t) < LOCKOUT);
-        fails.len() >= MAX_FAILS
-    };
-    if per_ip_locked {
-        return PinVerdict::Locked;
-    }
-    // Compare as bytes: any percent-decoded oddity is simply a wrong PIN.
-    let given_bytes: Vec<u8> = given.bytes().filter(|b| b.is_ascii()).collect();
-    if constant_time_eq(&given_bytes, g.pin.as_bytes()) {
-        g.failures.remove(ip);
-        PinVerdict::Ok
-    } else {
-        g.global_failures.push(now);
-        let global_tripped = g.global_failures.len() >= MAX_GLOBAL_FAILS;
-        if global_tripped {
-            g.global_lockout_until = Some(now + LOCKOUT);
-        }
-        let fails = g.failures.entry(ip.to_string()).or_default();
-        fails.push(now);
-        if global_tripped || fails.len() >= MAX_FAILS {
-            PinVerdict::Locked
+        // Compare as bytes: any percent-decoded oddity is simply a wrong PIN.
+        let given_bytes: Vec<u8> = given.bytes().filter(|b| b.is_ascii()).collect();
+        if constant_time_eq(&given_bytes, g.pin.as_bytes()) {
+            g.failures.remove(ip);
+            (
+                PinVerdict::Ok,
+                if cooldown_active {
+                    Some(GLOBAL_PIN_DELAY)
+                } else {
+                    None
+                },
+            )
+        } else if cooldown_active {
+            (PinVerdict::Locked, None)
         } else {
-            PinVerdict::Wrong
+            g.global_failures.push(now);
+            let global_tripped = g.global_failures.len() >= MAX_GLOBAL_FAILS;
+            if global_tripped {
+                g.global_lockout_until = Some(now + LOCKOUT);
+                // The burst is spent: once the cooldown passes, the
+                // budget starts from empty instead of re-tripping on
+                // the failures that armed it.
+                g.global_failures.clear();
+            }
+            let fails = g.failures.entry(ip.to_string()).or_default();
+            fails.push(now);
+            if global_tripped || fails.len() >= MAX_FAILS {
+                (PinVerdict::Locked, None)
+            } else {
+                (PinVerdict::Wrong, None)
+            }
         }
+    };
+    if let Some(delay) = delay {
+        std::thread::sleep(delay);
     }
+    verdict
 }
 
 /// Gate for `/api/*`: checks the PIN exactly once (recording failures
 /// for the lockout) and answers 403 itself on rejection, returning the
-/// request only when the PIN is accepted.
+/// request only when the PIN is accepted. Proving the PIN runs under
+/// the small pre-auth bound with a short wait: attempts that cannot
+/// get a pre-auth slot in time are turned away here, and once the PIN
+/// passes the permit is released so the actual work never competes
+/// for pre-auth slots. The PIN may travel as the `?pin=` query
+/// parameter (the sync protocol) or as the `X-DarsPack-Pin` header
+/// (the served browser page).
 fn pin_gate(
     req: Request,
     gate: &LiveGate,
@@ -696,11 +906,22 @@ fn pin_gate(
     if !gate.is_live() {
         return None;
     }
+    let preauth_gate = {
+        let g = inner.lock().unwrap();
+        g.preauth_gate.clone()
+    };
+    let Some(_preauth_permit) = preauth_gate.acquire_timeout(gate, PREAUTH_ACQUIRE_TIMEOUT)
+    else {
+        send_error(req, gate, 503, "busy");
+        return None;
+    };
     let ip = req
         .remote_addr()
         .map(|a| a.ip().to_string())
         .unwrap_or_default();
-    let given = param(params, "pin").unwrap_or_default();
+    let given = header(&req, "X-DarsPack-Pin")
+        .or_else(|| param(params, "pin"))
+        .unwrap_or_default();
     match check_pin(inner, &ip, &given) {
         PinVerdict::Ok => Some(req),
         PinVerdict::Wrong => {
@@ -721,49 +942,109 @@ fn root_of(inner: &Arc<Mutex<Inner>>) -> PathBuf {
 fn open_lib(root: &Path) -> Result<(Library, rusqlite::Connection), String> {
     let lib = Library::new(root.to_path_buf());
     // Serving paths open an existing catalog only: a folder without
-    // one errors instead of gaining a fresh empty library.
+    // one errors instead of gaining a fresh empty library. The
+    // existence check runs before any open, because opening a
+    // database path would itself create the file, and nothing on
+    // these paths creates the `files` folder either: a vanished
+    // library stays vanished instead of being resurrected. The
+    // schema is then validated before the usual idempotent
+    // schema-ensuring open, so an existing but incomplete catalog
+    // is refused rather than quietly repaired into shape.
     // Opening alone does not refresh availability flags; endpoints
     // that report them refresh explicitly (the sync manifest) or
     // for their own result rows (search).
-    let conn = lib.connect_existing()?;
+    let db_path = lib.db_path();
+    if path_is_symlink(&db_path) || !db_path.is_file() {
+        return Err(
+            "کتابخانه در این پوشه پیدا نشد؛ پوشه‌ی کتابخانه وجود ندارد یا هنوز ساخته نشده است."
+                .to_string(),
+        );
+    }
+    let mut conn = db::connect(&db_path)?;
+    db::validate_expected_columns(&conn)?;
+    db::init_schema(&mut conn)?;
     Ok((lib, conn))
 }
 
 /// Refresh the availability flag for just the rows a search is
 /// about to return: stat each returned row's stored file and
 /// persist only stale flags. Rows outside the result keep their
-/// stored flags until a listing refreshes them.
+/// stored flags until a listing refreshes them. The stored names
+/// come from one query for the whole result set, and the flag
+/// writes land in one IMMEDIATE transaction whose updates are
+/// conditional on the flag still differing from the value the
+/// search snapshot carried, so a concurrent repair of the same
+/// rows is not overwritten by this pass. The session gate is
+/// re-checked before the transaction commits; a stopped or expired
+/// session writes nothing.
 fn refresh_search_availability(
     lib: &Library,
-    conn: &rusqlite::Connection,
+    conn: &mut rusqlite::Connection,
     rows: &mut [search::SearchRow],
+    gate: &LiveGate,
 ) {
+    if rows.is_empty() || !gate.is_live() {
+        return;
+    }
     let files_dir = lib.root().join("files");
+    let placeholders = rows.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!("SELECT id, stored_name FROM files WHERE id IN ({placeholders})");
+    let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    let stored_names: HashMap<i64, String> = {
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            return;
+        };
+        let collected = stmt
+            .query_map(params_from_iter(ids.iter().copied()), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .and_then(|mapped| mapped.collect::<Result<HashMap<_, _>, _>>());
+        match collected {
+            Ok(map) => map,
+            Err(_) => return,
+        }
+    };
+
+    // (id, desired availability, snapshot availability) per stale row.
+    let mut updates: Vec<(i64, bool, bool)> = Vec::new();
     for row in rows.iter_mut() {
-        let stored_name: Option<String> = conn
-            .query_row(
-                "SELECT stored_name FROM files WHERE id = ?1",
-                params![row.id],
-                |r| r.get(0),
-            )
-            .ok();
-        let Some(stored_name) = stored_name else {
+        let Some(stored_name) = stored_names.get(&row.id) else {
             continue;
         };
-        let present = is_plain_stored_name(&stored_name)
-            && files_dir.join(&stored_name).is_file();
+        let present = is_plain_stored_name(stored_name)
+            && stored_file_path(&files_dir, stored_name)
+                .map(|p| p.is_file())
+                .unwrap_or(false);
         if present != row.available {
+            updates.push((row.id, present, row.available));
             row.available = present;
-            let _ = conn.execute(
-                "UPDATE files SET available = ?1 WHERE id = ?2",
-                params![if present { 1 } else { 0 }, row.id],
-            );
         }
     }
+    if updates.is_empty() || !gate.is_live() {
+        return;
+    }
+    let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) else {
+        return;
+    };
+    for (id, present, expected) in &updates {
+        let _ = tx.execute(
+            "UPDATE files SET available = ?1 WHERE id = ?2 AND available <> ?3",
+            params![if *present { 1 } else { 0 }, id, if *expected { 1 } else { 0 }],
+        );
+    }
+    if !gate.is_live() {
+        return;
+    }
+    let _ = tx.commit();
 }
 
-fn handle(req: Request, inner: Arc<Mutex<Inner>>, stop: Arc<AtomicBool>) {
-    let gate = LiveGate::new(inner.clone(), stop);
+fn handle(
+    req: Request,
+    inner: Arc<Mutex<Inner>>,
+    stop: Arc<AtomicBool>,
+    generation: u64,
+) {
+    let gate = LiveGate::new(inner.clone(), stop, generation);
     if !gate.is_live() {
         return;
     }
@@ -832,6 +1113,9 @@ fn handle_get(
             let root = root_of(inner);
             match open_lib(&root) {
                 Ok((lib, conn)) => {
+                    if !gate.is_live() {
+                        return;
+                    }
                     // This endpoint reports availability for every
                     // row and stats every stored file in any case,
                     // so refresh the flags explicitly here instead
@@ -900,7 +1184,7 @@ fn handle_get(
             };
             let root = root_of(inner);
             match open_lib(&root) {
-                Ok((lib, conn)) => {
+                Ok((lib, mut conn)) => {
                     let q = param(params, "q").unwrap_or_default();
                     let subject_id = int_param(params, "subject_id");
                     let kind = param(params, "kind").filter(|k| !k.is_empty());
@@ -914,7 +1198,7 @@ fn handle_get(
                         SEARCH_LIMIT,
                     )
                     .map(|mut found| {
-                        refresh_search_availability(&lib, &conn, &mut found);
+                        refresh_search_availability(&lib, &mut conn, &mut found, gate);
                         found
                     });
                     let total = search::search_total(
@@ -1061,7 +1345,10 @@ fn serve_file(
     if !is_plain_stored_name(&stored_name) {
         return send_error(req, gate, 404, "file missing");
     }
-    let path = lib.root().join("files").join(&stored_name);
+    let files_dir = lib.root().join("files");
+    let Some(path) = stored_file_path(&files_dir, &stored_name) else {
+        return send_error(req, gate, 404, "file missing");
+    };
     let Ok(metadata) = std::fs::metadata(&path) else {
         return send_error(req, gate, 404, "file missing");
     };
@@ -1107,12 +1394,17 @@ fn serve_file(
         .filter(|_| original_name.contains('.'))
         .map(|e| format!(".{}", e.to_lowercase()))
         .unwrap_or_default();
-    let ctype = INLINE_TYPES
-        .iter()
-        .find(|(suffix, _)| *suffix == ext)
-        .map(|(_, t)| *t)
-        .unwrap_or("application/octet-stream");
-    let whitelisted = INLINE_TYPES.iter().any(|(_, t)| *t == ctype);
+    let active_content = ACTIVE_CONTENT_EXTS.contains(&ext.as_str());
+    let ctype = if active_content {
+        "application/octet-stream"
+    } else {
+        INLINE_TYPES
+            .iter()
+            .find(|(suffix, _)| *suffix == ext)
+            .map(|(_, t)| *t)
+            .unwrap_or("application/octet-stream")
+    };
+    let whitelisted = !active_content && INLINE_TYPES.iter().any(|(_, t)| *t == ctype);
     let disposition = if flag_param(params, "download") {
         "attachment"
     } else if flag_param(params, "inline") && whitelisted {
@@ -1137,6 +1429,9 @@ fn serve_file(
         }
     };
     push_header(&b"Content-Type"[..], ctype.as_bytes());
+    // Never let the browser second-guess the fixed type above into
+    // something executable.
+    push_header(&b"X-Content-Type-Options"[..], &b"nosniff"[..]);
     let disposition_value =
         format!("{disposition}; filename*=UTF-8''{}", pct_encode_segment(&original_name));
     push_header(
@@ -1294,7 +1589,13 @@ fn stage_upload(
     if let Some(dir) = tmp.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let mut out = match std::fs::File::create(&tmp) {
+    // create_new: a pre-existing entry at the staging path (for
+    // example a planted link) is refused instead of written through.
+    let mut out = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+    {
         Ok(f) => f,
         Err(e) => {
             remove_stage(&tmp);
@@ -1305,9 +1606,17 @@ fn stage_upload(
     let mut written: usize = 0;
     let reader = req.as_reader();
     let mut buffer = [0u8; 64 * 1024];
+    // The body must finish by this deadline: checked before every
+    // read, so a sender that stalls or trickles bytes past it is
+    // aborted and its staging file removed below, instead of
+    // holding a handler slot indefinitely.
+    let deadline = Instant::now() + UPLOAD_BODY_DEADLINE;
     let result = loop {
         if !gate.is_live() {
             break Err("stopped".to_string());
+        }
+        if Instant::now() >= deadline {
+            break Err("timeout".to_string());
         }
         match reader.read(&mut buffer) {
             Ok(0) => break Ok(()),
@@ -1317,6 +1626,9 @@ fn stage_upload(
                     break Err("space".to_string());
                 }
                 written += read;
+                if written > declared_len {
+                    break Err("incomplete".to_string());
+                }
             }
             Err(_) => break Err("incomplete".to_string()),
         }
@@ -1350,6 +1662,35 @@ fn duplicate_message(name: &str, existing: &str) -> String {
     format!("«{name}» تکرارِ «{existing}» است")
 }
 
+/// Bounds for one sync metadata record, generous for real records
+/// and small enough that no field can grow without limit: subject
+/// 120 characters, school year 32, note 5000, at most 64 tags of
+/// 100 characters each, chapter/lesson inside 1..=40 when present.
+fn sync_meta_fields_bounded(meta: &SyncMeta) -> bool {
+    let within = |value: &Option<String>, max: usize| {
+        value
+            .as_ref()
+            .map(|s| s.chars().count() <= max)
+            .unwrap_or(true)
+    };
+    let number_ok = |value: Option<i64>| {
+        value
+            .map(|n| (1..=40).contains(&n))
+            .unwrap_or(true)
+    };
+    within(&meta.subject, 120)
+        && within(&meta.school_year, 32)
+        && within(&meta.note, 5000)
+        && within(&meta.kind, 120)
+        && number_ok(meta.chapter)
+        && number_ok(meta.lesson)
+        && meta.tags.len() <= 64
+        && meta
+            .tags
+            .iter()
+            .all(|t| t.chars().count() <= 100)
+}
+
 fn handle_browser_upload(
     mut req: Request,
     root: &Path,
@@ -1358,7 +1699,7 @@ fn handle_browser_upload(
 ) {
     let name = upload_basename(&param(params, "name").unwrap_or_default());
     if BLOCKED_UPLOAD_EXTS.contains(&extension_of(&name).as_str()) {
-        return send_error(req, gate, 415, "type");
+        return send_error(req, gate, 415, BLOCKED_TYPE_MESSAGE);
     }
     let Some(length) = content_length(&req) else {
         return send_error(req, gate, 413, "size");
@@ -1374,20 +1715,31 @@ fn handle_browser_upload(
         },
         None => None,
     };
-    let lesson_hint = int_param(params, "lesson").filter(|n| *n > 0);
-    let subject_hint = param(params, "subject").filter(|s| !s.is_empty());
+    let lesson_hint = int_param(params, "lesson").filter(|n| (1..=40).contains(n));
+    let subject_hint = param(params, "subject")
+        .filter(|s| !s.is_empty() && s.chars().count() <= 120);
 
+    if !reserve_upload_bytes(gate, length as u64) {
+        return send_error(req, gate, 413, "size");
+    }
     let (tmp_path, _digest) = match stage_upload(&mut req, &name, length, gate) {
         Ok(v) => v,
+        Err(e) if e == "timeout" => return send_error(req, gate, 408, "timeout"),
         Err(e) if e == "incomplete" || e == "stopped" => {
             return send_error(req, gate, 400, "incomplete")
         }
         Err(_) => return send_error(req, gate, 507, "space"),
     };
 
-    let lib = Library::new(root.to_path_buf());
-    let mut conn = match lib.connect() {
-        Ok(c) => c,
+    if !gate.is_live() || path_is_symlink(&root.join("files")) {
+        remove_stage(&tmp_path);
+        if gate.is_live() {
+            return send_error(req, gate, 500, "db");
+        }
+        return;
+    }
+    let (lib, mut conn) = match open_lib(root) {
+        Ok(v) => v,
         Err(_) => {
             remove_stage(&tmp_path);
             return send_error(req, gate, 500, "db");
@@ -1406,6 +1758,9 @@ fn handle_browser_upload(
         Err(_) => return send_error(req, gate, 500, "import"),
     };
 
+    if !gate.is_live() {
+        return;
+    }
     let (status, message) = if let Some(imported) = report.imported.first() {
         set_original_name(&conn, imported.file_id, &name);
         if let Some(kind) = &resolved_kind {
@@ -1430,6 +1785,9 @@ fn handle_browser_upload(
         return send_error(req, gate, 500, "import");
     };
 
+    if !gate.is_live() {
+        return;
+    }
     let _ = db::log(&conn, "web_upload", &name);
     let mut reply = serde_json::json!({ "status": status, "message": message });
     if let Some(subject) = &subject_hint {
@@ -1446,7 +1804,7 @@ fn handle_sync_upload(
 ) {
     let name = upload_basename(&param(params, "name").unwrap_or_default());
     if BLOCKED_UPLOAD_EXTS.contains(&extension_of(&name).as_str()) {
-        return send_error(req, gate, 415, "type");
+        return send_error(req, gate, 415, BLOCKED_TYPE_MESSAGE);
     }
     let Some(length) = content_length(&req) else {
         return send_error(req, gate, 413, "size");
@@ -1465,8 +1823,28 @@ fn handle_sync_upload(
         return send_error(req, gate, 400, "sha");
     }
 
+    // Metadata bounds are checked before the body is staged, so an
+    // out-of-bounds record is refused without spending disk or time
+    // on the upload itself.
+    let meta = SyncMeta {
+        subject: param(params, "subject").filter(|s| !s.trim().is_empty()),
+        chapter: int_param(params, "chapter"),
+        lesson: int_param(params, "lesson"),
+        kind: param(params, "kind").filter(|k| !k.is_empty()),
+        school_year: param(params, "school_year").filter(|s| !s.trim().is_empty()),
+        note: param(params, "note").filter(|n| !n.is_empty()),
+        tags: params.get("tag").cloned().unwrap_or_default(),
+    };
+    if !sync_meta_fields_bounded(&meta) {
+        return send_error(req, gate, 400, "meta");
+    }
+    if !reserve_upload_bytes(gate, length as u64) {
+        return send_error(req, gate, 413, "size");
+    }
+
     let (tmp_path, computed_sha) = match stage_upload(&mut req, &name, length, gate) {
         Ok(v) => v,
+        Err(e) if e == "timeout" => return send_error(req, gate, 408, "timeout"),
         Err(e) if e == "incomplete" || e == "stopped" => {
             return send_error(req, gate, 400, "incomplete")
         }
@@ -1477,22 +1855,15 @@ fn handle_sync_upload(
         return send_error(req, gate, 400, "sha mismatch");
     }
 
-    let meta = SyncMeta {
-        subject: param(params, "subject").filter(|s| !s.trim().is_empty()),
-        chapter: int_param(params, "chapter"),
-        lesson: int_param(params, "lesson"),
-        kind: param(params, "kind").filter(|k| !k.is_empty()),
-        school_year: param(params, "school_year").filter(|s| !s.trim().is_empty()),
-        note: param(params, "note").filter(|n| !n.is_empty()),
-        tags: params
-            .get("tag")
-            .cloned()
-            .unwrap_or_default(),
-    };
-
-    let lib = Library::new(root.to_path_buf());
-    let mut conn = match lib.connect() {
-        Ok(c) => c,
+    if !gate.is_live() || path_is_symlink(&root.join("files")) {
+        remove_stage(&tmp_path);
+        if gate.is_live() {
+            return send_error(req, gate, 500, "db");
+        }
+        return;
+    }
+    let (lib, mut conn) = match open_lib(root) {
+        Ok(v) => v,
         Err(_) => {
             remove_stage(&tmp_path);
             return send_error(req, gate, 500, "db");
@@ -1518,13 +1889,16 @@ fn handle_sync_upload(
         remove_stage(&tmp_path);
         match report {
             Ok(r) if !r.imported.is_empty() => {
+                if !gate.is_live() {
+                    return send_error(req, gate, 500, "db");
+                }
                 let file_id = r.imported[0].file_id;
                 set_original_name(&conn, file_id, &name);
                 // Same fill-blanks merge as the duplicate path: the
                 // fresh row is blank, so the merge decides which
                 // fields land, and only a successful merge reports
                 // any of them as applied.
-                match sync::apply_meta_fill_blanks(&mut conn, &computed_sha, &meta) {
+                match sync::apply_meta_fill_blanks_if_live(&mut conn, &computed_sha, &meta, &|| gate.is_live()) {
                     Ok((_merged_rows, applied_fields, conflicts)) => (
                         "imported",
                         format!("«{name}» افزوده شد"),
@@ -1544,7 +1918,7 @@ fn handle_sync_upload(
             Ok(r) if !r.skipped.is_empty() => {
                 // Raced with a concurrent import of the same content.
                 let dup = r.skipped[0].duplicate_of.clone();
-                match sync::apply_meta_fill_blanks(&mut conn, &computed_sha, &meta) {
+                match sync::apply_meta_fill_blanks_if_live(&mut conn, &computed_sha, &meta, &|| gate.is_live()) {
                     Ok((rows, applied, conflicts)) => {
                         ("duplicate", duplicate_message(&name, &dup), applied, conflicts, rows)
                     }
@@ -1562,7 +1936,7 @@ fn handle_sync_upload(
                 |r| r.get(0),
             )
             .unwrap_or_default();
-        match sync::apply_meta_fill_blanks(&mut conn, &computed_sha, &meta) {
+        match sync::apply_meta_fill_blanks_if_live(&mut conn, &computed_sha, &meta, &|| gate.is_live()) {
             Ok((rows, applied, conflicts)) => (
                 "duplicate",
                 duplicate_message(&name, &existing_name),
@@ -1594,10 +1968,37 @@ fn handle_sync_meta(mut req: Request, root: &Path, gate: &LiveGate) {
         return;
     }
     let mut body: Vec<u8> = Vec::new();
+    // Chunked read with the session gate and a body deadline
+    // re-checked between chunks: a sender that stalls past the
+    // deadline is aborted here instead of holding the handler.
+    let deadline = Instant::now() + SYNC_META_BODY_DEADLINE;
     let read_result = {
         let reader = req.as_reader();
-        let mut limited = reader.take(MAX_SYNC_META as u64 + 1);
-        limited.read_to_end(&mut body)
+        let mut buffer = [0u8; 16 * 1024];
+        loop {
+            if !gate.is_live() {
+                break Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "sharing stopped",
+                ));
+            }
+            if Instant::now() >= deadline {
+                break Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "body deadline",
+                ));
+            }
+            match reader.read(&mut buffer) {
+                Ok(0) => break Ok(body.len()),
+                Ok(read) => {
+                    body.extend_from_slice(&buffer[..read]);
+                    if body.len() > MAX_SYNC_META {
+                        break Ok(body.len());
+                    }
+                }
+                Err(e) => break Err(e),
+            }
+        }
     };
     if read_result.is_err() {
         return send_error(req, gate, 400, "incomplete");
@@ -1617,6 +2018,14 @@ fn handle_sync_meta(mut req: Request, root: &Path, gate: &LiveGate) {
     let sha_valid = sha.len() == 64 && sha.chars().all(|c| c.is_ascii_hexdigit());
     if !sha_valid {
         return send_error(req, gate, 400, "sha");
+    }
+    if value
+        .get("tags")
+        .and_then(|t| t.as_array())
+        .map(|arr| arr.len() > 64)
+        .unwrap_or(false)
+    {
+        return send_error(req, gate, 400, "meta");
     }
     let meta = SyncMeta {
         subject: value.get("subject").and_then(|s| s.as_str()).map(str::to_string),
@@ -1638,13 +2047,17 @@ fn handle_sync_meta(mut req: Request, root: &Path, gate: &LiveGate) {
             })
             .unwrap_or_default(),
     };
-
-    let lib = Library::new(root.to_path_buf());
-    let mut conn = match lib.connect() {
-        Ok(c) => c,
+    if !sync_meta_fields_bounded(&meta) {
+        return send_error(req, gate, 400, "meta");
+    }
+    if !gate.is_live() {
+        return;
+    }
+    let (_lib, mut conn) = match open_lib(root) {
+        Ok(v) => v,
         Err(_) => return send_error(req, gate, 500, "db"),
     };
-    match sync::apply_meta_fill_blanks(&mut conn, &sha, &meta) {
+    match sync::apply_meta_fill_blanks_if_live(&mut conn, &sha, &meta, &|| gate.is_live()) {
         Ok((rows, applied, conflicts)) => send_json(
             req,
             gate,
@@ -1756,8 +2169,9 @@ const $ = (id) => document.getElementById(id);
 let subjectId = 'all';
 let timer = null;
 
-function pin() { return localStorage.getItem('dp-pin') || ''; }
-function setPin(v) { localStorage.setItem('dp-pin', v); }
+let pinValue = '';
+function pin() { return pinValue; }
+function setPin(v) { pinValue = v; }
 function url(path) { return path + (path.includes('?') ? '&' : '?') + 'pin=' + encodeURIComponent(pin()); }
 function faNum(n) { return Number(n).toLocaleString('fa-IR'); }
 function faSize(b) {
@@ -1767,7 +2181,7 @@ function faSize(b) {
 }
 
 async function api(path) {
-  const res = await fetch(url(path));
+  const res = await fetch(path, { headers: { 'X-DarsPack-Pin': pin() } });
   if (res.status === 403) { $('main').hidden = true; $('pin-card').hidden = false; $('pin-msg').textContent = 'رمز درست نیست.'; throw new Error('pin'); }
   if (!res.ok) throw new Error('http ' + res.status);
   return res.json();
@@ -1829,6 +2243,7 @@ async function enter() {
   $('pin-card').hidden = true;
   await loadSubjects();
   await loadFiles();
+  $('pin').value = '';
 }
 
 $('pin-btn').onclick = async () => {
@@ -1843,7 +2258,7 @@ $('up-btn').onclick = async () => {
   const out = $('up-result');
   out.replaceChildren();
   for (const file of files) {
-    const params = new URLSearchParams({ pin: pin(), name: file.name });
+    const params = new URLSearchParams({ name: file.name });
     const kind = $('up-kind').value;
     if (kind) params.set('kind', kind);
     const lesson = $('up-lesson').value.trim();
@@ -1852,7 +2267,7 @@ $('up-btn').onclick = async () => {
     if (subject) params.set('subject', subject);
     const line = document.createElement('div');
     try {
-      const res = await fetch('/api/upload?' + params.toString(), { method: 'POST', body: file });
+      const res = await fetch('/api/upload?' + params.toString(), { method: 'POST', body: file, headers: { 'X-DarsPack-Pin': pin() } });
       const data = await res.json();
       line.className = res.ok ? 'ok' : 'err';
       line.textContent = file.name + ': ' + (data.message || data.error || res.status);
@@ -1865,7 +2280,6 @@ $('up-btn').onclick = async () => {
   loadFiles();
 };
 
-if (pin()) { enter().catch(() => {}); }
 </script>
 </body>
 </html>
@@ -1902,6 +2316,17 @@ mod tests {
             .nth(1)
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(0)
+    }
+
+    /// A live gate over a fresh running session, for tests that
+    /// exercise gated paths without a server.
+    fn test_gate() -> LiveGate {
+        let inner = Arc::new(Mutex::new(Inner {
+            running: true,
+            ..Default::default()
+        }));
+        let generation = inner.lock().unwrap().generation;
+        LiveGate::new(inner, Arc::new(AtomicBool::new(false)), generation)
     }
 
     #[test]
@@ -2013,7 +2438,8 @@ mod tests {
             let mut conn = lib.connect().unwrap();
             lib.seed_sample(&mut conn).unwrap();
         }
-        let conn = lib.connect().unwrap();
+        let mut conn = lib.connect().unwrap();
+        let gate = test_gate();
         let mut rows = crate::core::search::search(
             &conn,
             "",
@@ -2043,7 +2469,7 @@ mod tests {
 
         // Refreshing only the first row in memory leaves the
         // second row's flag alone, in memory and in the catalog.
-        refresh_search_availability(&lib, &conn, &mut rows[..1]);
+        refresh_search_availability(&lib, &mut conn, &mut rows[..1], &gate);
         assert!(!rows[0].available);
         assert!(rows[1].available, "row outside the slice stays untouched");
         let second_flag: i64 = conn
@@ -2055,12 +2481,71 @@ mod tests {
             .unwrap();
         assert_eq!(second_flag, 1);
 
-        refresh_search_availability(&lib, &conn, &mut rows);
+        refresh_search_availability(&lib, &mut conn, &mut rows, &gate);
         assert!(!rows[1].available);
 
         std::fs::write(&first_path, "back again\n").unwrap();
-        refresh_search_availability(&lib, &conn, &mut rows);
+        refresh_search_availability(&lib, &mut conn, &mut rows, &gate);
         assert!(rows[0].available, "returned file reads available again");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn search_refresh_keeps_a_concurrent_connections_repair() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-lansearchrace-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = Library::new(base.join("library"));
+        {
+            let mut conn = lib.connect().unwrap();
+            lib.seed_sample(&mut conn).unwrap();
+        }
+        let mut conn = lib.connect().unwrap();
+        let gate = test_gate();
+        let mut rows = crate::core::search::search(
+            &conn,
+            "",
+            None,
+            None,
+            false,
+            SEARCH_LIMIT,
+        )
+        .unwrap();
+        let first_id = rows[0].id;
+        let stored_name: String = conn
+            .query_row(
+                "SELECT stored_name FROM files WHERE id = ?1",
+                rusqlite::params![first_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        std::fs::remove_file(lib.root().join("files").join(&stored_name)).unwrap();
+
+        // A second connection repairs the flag first, as a
+        // concurrent listing would. The refresh below works from
+        // the older snapshot (available) and must land on the same
+        // cleared flag, not restore the stale one.
+        let mut other = lib.connect().unwrap();
+        other
+            .execute(
+                "UPDATE files SET available = 0 WHERE id = ?1",
+                rusqlite::params![first_id],
+            )
+            .unwrap();
+        drop(other);
+
+        refresh_search_availability(&lib, &mut conn, &mut rows[..1], &gate);
+        assert!(!rows[0].available);
+        let flag: i64 = conn
+            .query_row(
+                "SELECT available FROM files WHERE id = ?1",
+                rusqlite::params![first_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(flag, 0, "the concurrent repair stays in place");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2293,9 +2778,43 @@ mod tests {
                 assert!(matches!(verdict, PinVerdict::Locked), "attempt {i} locks");
             }
         }
-        // Even the right PIN is refused while the budget lockout runs.
-        let verdict = check_pin(&inner, "10.9.9.9", "123456");
+        // Wrong attempts during the cooldown stay refused, without
+        // extending it.
+        let verdict = check_pin(&inner, "10.9.9.8", "000000");
         assert!(matches!(verdict, PinVerdict::Locked));
+        // The right PIN from a fresh address still gets in (after
+        // the added delay): the burst slows guessing, it does not
+        // lock out the correct PIN.
+        let verdict = check_pin(&inner, "10.9.9.9", "123456");
+        assert!(matches!(verdict, PinVerdict::Ok));
+    }
+
+    #[test]
+    fn per_address_pin_lockout_blocks_only_that_address() {
+        let inner = Arc::new(Mutex::new(Inner {
+            pin: "123456".to_string(),
+            ..Default::default()
+        }));
+        for _ in 0..MAX_FAILS - 1 {
+            assert!(matches!(
+                check_pin(&inner, "10.1.1.1", "000000"),
+                PinVerdict::Wrong
+            ));
+        }
+        assert!(matches!(
+            check_pin(&inner, "10.1.1.1", "000000"),
+            PinVerdict::Locked
+        ));
+        // That address stays locked even with the right PIN...
+        assert!(matches!(
+            check_pin(&inner, "10.1.1.1", "123456"),
+            PinVerdict::Locked
+        ));
+        // ...while a fresh address is unaffected.
+        assert!(matches!(
+            check_pin(&inner, "10.2.2.2", "123456"),
+            PinVerdict::Ok
+        ));
     }
 
     #[test]
@@ -2303,12 +2822,17 @@ mod tests {
         // Deadline already reached: liveness ends the session in place.
         let inner = Arc::new(Mutex::new(Inner {
             running: true,
+            pin: "123456".to_string(),
             deadline: Some(Instant::now()),
             ..Default::default()
         }));
         let stop = Arc::new(AtomicBool::new(false));
-        assert!(!session_live(&inner, &stop));
-        assert!(!inner.lock().unwrap().running);
+        assert!(!session_live(&inner, &stop, 0));
+        {
+            let g = inner.lock().unwrap();
+            assert!(!g.running);
+            assert!(g.pin.is_empty(), "an expired session clears its PIN");
+        }
 
         // Open deadline: traffic keeps the session live until stopped.
         let inner = Arc::new(Mutex::new(Inner {
@@ -2316,10 +2840,79 @@ mod tests {
             ..Default::default()
         }));
         let stop = Arc::new(AtomicBool::new(false));
-        let gate = LiveGate::new(inner.clone(), stop.clone());
+        let gate = LiveGate::new(inner.clone(), stop.clone(), 0);
         assert!(gate.is_live());
         stop.store(true, Ordering::SeqCst);
         assert!(!gate.is_live());
+    }
+
+    #[test]
+    fn restarted_session_refuses_the_previous_generation_gate() {
+        let inner = Arc::new(Mutex::new(Inner {
+            running: true,
+            pin: "111111".to_string(),
+            generation: 3,
+            ..Default::default()
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let old_gate = LiveGate::new(inner.clone(), stop.clone(), 3);
+        assert!(old_gate.is_live());
+        assert!(reserve_upload_bytes(&old_gate, 16));
+
+        // The session ends and a new one starts: generation moves
+        // on and a fresh stop flag is installed.
+        {
+            let mut g = inner.lock().unwrap();
+            g.generation = next_generation(g.generation);
+            g.pin = "222222".to_string();
+            g.stop = Some(Arc::new(AtomicBool::new(false)));
+            g.upload_bytes = 0;
+        }
+        assert!(!old_gate.is_live(), "old gate must not validate again");
+        assert!(
+            !reserve_upload_bytes(&old_gate, 16),
+            "old gate must not reserve upload bytes"
+        );
+
+        let new_stop = inner.lock().unwrap().stop.clone().unwrap();
+        let new_gate = LiveGate::new(inner.clone(), new_stop, 4);
+        assert!(new_gate.is_live());
+        assert!(reserve_upload_bytes(&new_gate, 16));
+        assert!(!reserve_upload_bytes(
+            &new_gate,
+            SESSION_UPLOAD_CAP_BYTES + 1
+        ));
+    }
+
+    #[test]
+    fn expired_session_reports_stopped_and_stays_stopped() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-lanexpired-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = Library::new(base.join("library"));
+        {
+            let _conn = lib.connect().unwrap();
+        }
+        let shared = LanShared::default();
+        let info = start(&shared, lib.root().to_path_buf(), true).unwrap();
+        assert!(info.running);
+        {
+            let mut g = shared.inner.lock().unwrap();
+            g.deadline = Some(Instant::now());
+        }
+        let reported = status(&shared);
+        assert!(!reported.running, "an expired session is not running");
+        assert!(reported.pin.is_empty());
+        assert!(reported.urls.is_empty());
+        assert!(!reported.auto_stop);
+        let armed = set_auto_stop(&shared, true);
+        assert!(!armed.running, "arming must not resurrect the session");
+        assert!(armed.pin.is_empty());
+        assert!(armed.urls.is_empty());
+        let _ = stop(&shared);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -2360,7 +2953,7 @@ mod tests {
             ..Default::default()
         }));
         let stop = Arc::new(AtomicBool::new(false));
-        let gate = LiveGate::new(inner, stop.clone());
+        let gate = LiveGate::new(inner, stop.clone(), 0);
 
         let mut file = std::fs::File::open(&path).unwrap();
         file.seek(SeekFrom::Start(2)).unwrap();
@@ -2405,6 +2998,166 @@ mod tests {
         assert_eq!(status_of(&resp), 413, "resp: {resp}");
 
         let _ = stop(&shared);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lan_paths_on_a_missing_catalog_create_nothing() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-lanmissing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        // The library folder itself is never created.
+        let root = base.join("library");
+        let shared = LanShared::default();
+        let info = start(&shared, root.clone(), true).unwrap();
+
+        // A read on the missing catalog fails...
+        let resp = raw_http(
+            info.port,
+            &format!(
+                "GET /api/manifest?pin={} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+                info.pin
+            ),
+        );
+        assert_eq!(status_of(&resp), 500, "resp: {resp}");
+
+        // ...and so does a write; neither may create the catalog
+        // or the files folder.
+        let sha = "a".repeat(64);
+        let body = format!("{{\"sha256\":\"{sha}\",\"subject\":\"هنر\"}}");
+        let resp = raw_http(
+            info.port,
+            &format!(
+                "POST /api/sync-meta?pin={} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                info.pin,
+                body.len(),
+                body
+            ),
+        );
+        assert_eq!(status_of(&resp), 500, "resp: {resp}");
+        assert!(!root.join("catalog.db").exists());
+        assert!(!root.join("files").exists());
+
+        let _ = stop(&shared);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn active_content_uploads_are_refused() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-lanactive-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = Library::new(base.join("library"));
+        {
+            let _conn = lib.connect().unwrap();
+        }
+        let root = lib.root().to_path_buf();
+        let shared = LanShared::default();
+        let info = start(&shared, root, true).unwrap();
+
+        for name in ["page.html", "PAGE.HTML", "icon.svg", "page.xhtml", "data.xml"] {
+            let body = "<html>body</html>";
+            let resp = raw_http(
+                info.port,
+                &format!(
+                    "POST /api/upload?pin={}&name={} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    info.pin,
+                    pct_encode_segment(name),
+                    body.len(),
+                    body
+                ),
+            );
+            assert_eq!(status_of(&resp), 415, "{name} resp: {resp}");
+            assert!(
+                resp.contains("پذیرفته نمی‌شود"),
+                "{name} must carry the Persian refusal: {resp}"
+            );
+        }
+
+        // The sync upload endpoint refuses the same types.
+        use sha2::Digest as _;
+        let body = b"<svg></svg>";
+        let sha: String = sha2::Sha256::digest(body)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let resp = raw_http(
+            info.port,
+            &format!(
+                "POST /api/sync-upload?pin={}&name={}&sha256={} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                info.pin,
+                pct_encode_segment("drawing.svg"),
+                sha,
+                body.len(),
+                std::str::from_utf8(body).unwrap()
+            ),
+        );
+        assert_eq!(status_of(&resp), 415, "resp: {resp}");
+
+        let _ = stop(&shared);
+        let conn = lib.connect().unwrap();
+        assert_eq!(
+            lib.list_files(&conn).unwrap().len(),
+            0,
+            "no refused upload is imported"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_meta_overlong_fields_are_rejected() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-lanmetabounds-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = Library::new(base.join("library"));
+        {
+            let mut conn = lib.connect().unwrap();
+            lib.seed_sample(&mut conn).unwrap();
+        }
+        let root = lib.root().to_path_buf();
+        let sha: String = {
+            let conn = lib.connect().unwrap();
+            conn.query_row(
+                "SELECT sha256 FROM files WHERE subject_id IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let shared = LanShared::default();
+        let info = start(&shared, root, true).unwrap();
+
+        let long_subject = "x".repeat(121);
+        let body = format!(
+            "{{\"sha256\":\"{sha}\",\"subject\":\"{long_subject}\"}}"
+        );
+        let resp = raw_http(
+            info.port,
+            &format!(
+                "POST /api/sync-meta?pin={} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                info.pin,
+                body.len(),
+                body
+            ),
+        );
+        assert_eq!(status_of(&resp), 400, "resp: {resp}");
+
+        let _ = stop(&shared);
+        let conn = lib.connect().unwrap();
+        let subject_id: Option<i64> = conn
+            .query_row(
+                "SELECT subject_id FROM files WHERE sha256 = ?1",
+                params![sha],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(subject_id, None, "the overlong record stored nothing");
         let _ = std::fs::remove_dir_all(&base);
     }
 }
