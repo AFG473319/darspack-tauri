@@ -336,7 +336,7 @@ fn validate_catalog_columns(conn: &Connection) -> Result<(), String> {
 fn read_text_file_capped(path: &Path, cap: u64) -> Option<String> {
     let mut file = std::fs::File::open(path).ok()?;
     let mut text = String::new();
-    if file.by_ref().take(cap + 1).read_to_string(&mut text).is_err() {
+    if std::io::Read::by_ref(&mut file).take(cap + 1).read_to_string(&mut text).is_err() {
         return None;
     }
     if text.len() as u64 > cap {
