@@ -179,6 +179,8 @@ export type ImportReport = {
   imported: ImportSuggestion[];
   skipped: SkippedDuplicate[];
   failed: string[];
+  /** Input paths that produced no file (symlinked folders, missing paths). */
+  skippedPaths: string[];
 };
 
 /** Full-replace metadata edit payload for `update_file_meta`. */

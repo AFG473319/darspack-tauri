@@ -3,7 +3,7 @@
 // Fixed-position panel at the click point (clamped by the caller),
 // themed like every other surface. Closes on outside click, right-click,
 // Escape, or scroll. Items are children rendered by the owner screen.
-import { useEffect, type ReactNode } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 import { motion } from 'motion/react';
 
 export default function ContextMenu({
@@ -17,12 +17,35 @@ export default function ContextMenu({
   onClose: () => void;
   children: ReactNode;
 }) {
+  const panelRef = useRef<HTMLDivElement | null>(null);
+
   useEffect(() => {
+    const previousFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    panelRef.current?.querySelector<HTMLElement>('button')?.focus({ preventScroll: true });
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' || e.code === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+        return;
+      }
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+      const items = panelRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]');
+      if (!items || items.length === 0) return;
+      e.preventDefault();
+      const at = [...items].findIndex((el) => el === document.activeElement);
+      const next =
+        e.key === 'ArrowDown'
+          ? (at + 1) % items.length
+          : (at - 1 + items.length) % items.length;
+      items[next]?.focus();
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
+    };
   }, [onClose]);
 
   return (
@@ -36,6 +59,7 @@ export default function ContextMenu({
       onWheel={onClose}
     >
       <motion.div
+        ref={panelRef}
         className="ctx-menu"
         style={{ left: x, top: y }}
         initial={{ opacity: 0, scale: 0.95, y: 4 }}

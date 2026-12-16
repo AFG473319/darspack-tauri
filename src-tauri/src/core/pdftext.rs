@@ -14,6 +14,11 @@ use std::io::Read;
 /// sample cap at the call sites. Normal page streams fit well under
 /// it; a tiny compressed stream can no longer expand without bound.
 const MAX_INFLATED_BYTES: usize = 4 * 1024 * 1024;
+/// Ceiling for inflated bytes scanned across the whole document,
+/// so many streams cannot each expand up to the per-stream cap.
+/// Scanning and parsing stay linear in this budget, never in the
+/// inflated size of the input.
+const MAX_TOTAL_INFLATED_BYTES: usize = MAX_INFLATED_BYTES;
 
 fn find_bytes(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() || from > haystack.len() - needle.len() {
@@ -97,7 +102,14 @@ fn unescape_pdf_literal(raw: &[u8]) -> Vec<u8> {
 /// Word-exported PDF even when the body text is CID-garbled.
 pub fn pdf_title(data: &[u8]) -> String {
     // Hex form first: /Title <FEFF…hex>
+    // The scan is a single forward pass: once a hex form runs to
+    // the end without '>' (or a literal runs to the end without
+    // ')'), no later form of that kind can close either, and those
+    // branches are skipped by flag instead of rescanning the rest
+    // of the input at every occurrence.
     let mut search_from = 0;
+    let mut hex_dead = false;
+    let mut literal_dead = false;
     while let Some(pos) = find_bytes(data, b"/Title", search_from) {
         let mut i = pos + "/Title".len();
         while i < data.len() && matches!(data[i], b' ' | b'\t' | b'\r' | b'\n') {
@@ -105,10 +117,19 @@ pub fn pdf_title(data: &[u8]) -> String {
         }
         match data.get(i) {
             Some(b'<') => {
+                if hex_dead {
+                    search_from = pos + 6;
+                    continue;
+                }
                 let start = i + 1;
                 let mut j = start;
                 while j < data.len() && data[j] != b'>' {
                     j += 1;
+                }
+                if j >= data.len() {
+                    hex_dead = true;
+                    search_from = pos + 6;
+                    continue;
                 }
                 let hex_digits: Vec<u8> = data[start..j]
                     .iter()
@@ -139,13 +160,18 @@ pub fn pdf_title(data: &[u8]) -> String {
                         return cleaned;
                     }
                 }
-                search_from = pos + 6;
+                search_from = j + 1;
             }
             Some(b'(') => {
+                if literal_dead {
+                    search_from = pos + 6;
+                    continue;
+                }
                 if let Some((inner, _)) = parse_literal(data, i) {
                     let unescaped = unescape_pdf_literal(&inner);
                     return collapse_ws(&decode_pdf_string(&unescaped));
                 }
+                literal_dead = true;
                 search_from = pos + 6;
             }
             _ => {
@@ -159,12 +185,21 @@ pub fn pdf_title(data: &[u8]) -> String {
 /// Join the text drawn by Tj/TJ operators, in stream order (all Tj
 /// operators of a stream first, then its TJ arrays — like the Python
 /// scanner). Stops once `max_chars * 2` characters are collected.
+/// Both passes are single forward scans over at most
+/// MAX_TOTAL_INFLATED_BYTES of inflated content: an unterminated
+/// literal or array ends its pass instead of being retried at
+/// every following position.
 pub fn stream_text(data: &[u8], max_chars: usize) -> String {
     let mut chunks: Vec<String> = Vec::new();
     let mut total: usize = 0;
+    let limit = max_chars.saturating_mul(2);
     let mut pos = 0usize;
+    let mut inflated_left = MAX_TOTAL_INFLATED_BYTES;
 
-    while let Some(start_rel) = find_bytes(data, b"stream", pos) {
+    while inflated_left > 0 {
+        let Some(start_rel) = find_bytes(data, b"stream", pos) else {
+            break;
+        };
         let mut content_start = start_rel + "stream".len();
         // the Python pattern requires `stream` + newline run
         let after = content_start;
@@ -187,55 +222,68 @@ pub fn stream_text(data: &[u8], max_chars: usize) -> String {
         let raw = &data[content_start..content_end];
         pos = end_rel + "endstream".len();
 
+        let take_cap = inflated_left.min(MAX_INFLATED_BYTES);
         let body: Vec<u8> = {
             let decoder = flate2::read::ZlibDecoder::new(raw);
             let mut out = Vec::new();
             // Take caps the inflated prefix; the scan below then
-            // works on at most MAX_INFLATED_BYTES per stream.
-            match decoder.take(MAX_INFLATED_BYTES as u64).read_to_end(&mut out) {
+            // works within the per-stream and total budgets.
+            match decoder.take(take_cap as u64).read_to_end(&mut out) {
                 Ok(_) => out,
-                Err(_) => raw.to_vec(),
+                Err(_) => raw[..raw.len().min(take_cap)].to_vec(),
             }
         };
+        inflated_left -= body.len().min(inflated_left);
 
-        // Pass 1: `(text) Tj`
+        // Pass 1: `(text) Tj`. An unterminated literal means no
+        // unescaped ')' remains in this body, so no later '(' can
+        // close either; ending the pass keeps the scan linear.
         let mut i = 0;
-        while i < body.len() {
+        while i < body.len() && total < limit {
             if body[i] == b'(' {
-                if let Some((inner, next)) = parse_literal(&body, i) {
-                    let mut j = next;
-                    while j < body.len() && matches!(body[j], b' ' | b'\t' | b'\r' | b'\n') {
-                        j += 1;
-                    }
-                    if body[j..].starts_with(b"Tj") {
-                        let text = String::from_utf8_lossy(&inner).trim().to_string();
-                        if !text.is_empty() {
-                            total += text.chars().count();
-                            chunks.push(text);
+                match parse_literal(&body, i) {
+                    Some((inner, next)) => {
+                        let mut j = next;
+                        while j < body.len()
+                            && matches!(body[j], b' ' | b'\t' | b'\r' | b'\n')
+                        {
+                            j += 1;
                         }
+                        if body[j..].starts_with(b"Tj") {
+                            let text = String::from_utf8_lossy(&inner).trim().to_string();
+                            if !text.is_empty() {
+                                total += text.chars().count();
+                                chunks.push(text);
+                            }
+                        }
+                        i = next;
+                        continue;
                     }
-                    i = next;
-                    continue;
+                    None => break,
                 }
             }
             i += 1;
         }
 
-        // Pass 2: `[(a) 10 (b)] TJ`
+        // Pass 2: `[(a) 10 (b)] TJ`. With no ']' left in the body
+        // no later '[' can close either, so the pass ends there.
         let mut i = 0;
-        while i < body.len() {
+        while i < body.len() && total < limit {
             if body[i] == b'[' {
-                if let Some(close_rel) = find_bytes(&body, b"]", i + 1) {
-                    let mut j = close_rel + 1;
-                    while j < body.len() && matches!(body[j], b' ' | b'\t' | b'\r' | b'\n') {
-                        j += 1;
-                    }
-                    if body[j..].starts_with(b"TJ") {
-                        let array = &body[i + 1..close_rel];
-                        let mut k = 0;
-                        while k < array.len() {
-                            if array[k] == b'(' {
-                                if let Some((inner, next)) = parse_literal(array, k) {
+                let Some(close_rel) = find_bytes(&body, b"]", i + 1) else {
+                    break;
+                };
+                let mut j = close_rel + 1;
+                while j < body.len() && matches!(body[j], b' ' | b'\t' | b'\r' | b'\n') {
+                    j += 1;
+                }
+                if body[j..].starts_with(b"TJ") {
+                    let array = &body[i + 1..close_rel];
+                    let mut k = 0;
+                    while k < array.len() && total < limit {
+                        if array[k] == b'(' {
+                            match parse_literal(array, k) {
+                                Some((inner, next)) => {
                                     let text =
                                         String::from_utf8_lossy(&inner).trim().to_string();
                                     if !text.is_empty() {
@@ -245,18 +293,19 @@ pub fn stream_text(data: &[u8], max_chars: usize) -> String {
                                     k = next;
                                     continue;
                                 }
+                                None => break,
                             }
-                            k += 1;
                         }
+                        k += 1;
                     }
-                    i = close_rel + 1;
-                    continue;
                 }
+                i = close_rel + 1;
+                continue;
             }
             i += 1;
         }
 
-        if total >= max_chars * 2 {
+        if total >= limit {
             break;
         }
     }
@@ -319,5 +368,74 @@ mod tests {
         pdf.extend_from_slice("%PDF-1.4\nstream\n(متن ساده) Tj\nendstream\n".as_bytes());
         let text = stream_text(&pdf, 4000);
         assert!(text.contains("متن ساده"), "got: {text}");
+    }
+
+    fn raw_pdf(body: &[u8]) -> Vec<u8> {
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\nstream\n");
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendstream\n");
+        pdf
+    }
+
+    #[test]
+    fn many_unterminated_literals_scan_linearly() {
+        // No closing paren anywhere: the first parse reaches the
+        // end and the pass stops instead of retrying per '('.
+        let mut body = vec![b'('; 100_000];
+        body.extend_from_slice(b" no terminator");
+        let text = stream_text(&raw_pdf(&body), 4000);
+        assert_eq!(text, "");
+    }
+
+    #[test]
+    fn many_unterminated_arrays_scan_linearly() {
+        // No ']' anywhere: pass 2 stops at the first '[' scan.
+        let mut body = vec![b'['; 100_000];
+        body.extend_from_slice(b"(x) Tj");
+        let text = stream_text(&raw_pdf(&body), 4000);
+        assert!(text.contains("x"), "got: {text}");
+    }
+
+    #[test]
+    fn unterminated_hex_title_falls_back_to_literal() {
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n/Title <FEFF0041 /Title (Real Title)\n");
+        assert_eq!(pdf_title(&pdf), "Real Title");
+    }
+
+    #[test]
+    fn unterminated_literal_title_falls_back_to_hex() {
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n/Title ((((never closed /Title <FEFF00480069>\n");
+        assert_eq!(pdf_title(&pdf), "Hi");
+    }
+
+    #[test]
+    fn total_inflated_budget_spans_streams() {
+        // Each filler stream inflates to the per-stream cap; the
+        // document budget is spent on the first of them, so text
+        // in a later stream is never reached.
+        let filler = vec![b'a'; MAX_INFLATED_BYTES];
+        let contents: Vec<Vec<u8>> = vec![
+            b"(early) Tj".to_vec(),
+            filler.clone(),
+            filler.clone(),
+            b"(late) Tj".to_vec(),
+        ];
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        for content in &contents {
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(content).unwrap();
+            let compressed = encoder.finish().unwrap();
+            pdf.extend_from_slice(b"stream\n");
+            pdf.extend_from_slice(&compressed);
+            pdf.extend_from_slice(b"\nendstream\n");
+        }
+        let text = stream_text(&pdf, 4000);
+        assert!(text.contains("early"), "got: {text}");
+        assert!(!text.contains("late"), "picked up text past the budget: {text}");
     }
 }

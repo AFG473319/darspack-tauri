@@ -8,7 +8,7 @@
 //! never propagate. Pure catalog logic — the HTTP transport lives in
 //! `crate::lan`.
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, TransactionBehavior};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -39,6 +39,33 @@ pub struct SyncMeta {
 
 fn err_text(e: impl std::fmt::Display) -> String {
     format!("خطا در همگام‌سازی: {e}")
+}
+
+/// Bounds for one incoming metadata record, generous for real
+/// records: subject 120 characters, school year 32, note 5000,
+/// at most 64 tags of 100 characters each. Chapter and lesson are
+/// bounded to 1..=40 by `clean_chapter_lesson`.
+const MAX_SYNC_SUBJECT_CHARS: usize = 120;
+const MAX_SYNC_YEAR_CHARS: usize = 32;
+const MAX_SYNC_NOTE_CHARS: usize = 5000;
+const MAX_SYNC_TAGS: usize = 64;
+const MAX_SYNC_TAG_CHARS: usize = 100;
+
+/// True when `path` itself is a symbolic link. Manifest building
+/// never follows one for a stored or trashed file.
+fn path_is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn mtime_key(metadata: &std::fs::Metadata) -> (u64, u32) {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0))
 }
 
 /// `{sha256: {name, size}}` — the simple catalog manifest (browser API).
@@ -77,13 +104,26 @@ static TRASH_HASH_CACHE: std::sync::LazyLock<Mutex<HashMap<(PathBuf, u64, u32, u
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn cached_trash_hash(path: &Path, size: u64, mtime_secs: u64, mtime_ns: u32) -> Option<String> {
-    let key = (path.to_path_buf(), mtime_secs, mtime_ns, size);
-    if let Some(sha) = TRASH_HASH_CACHE
-        .lock()
-        .unwrap()
-        .get(&key)
-        .cloned()
-    {
+    if path_is_symlink(path) {
+        return None;
+    }
+    // Revalidate the caller's key against the file as it is now: a
+    // stale key (the file changed size or modification time since
+    // the caller statted it, or the entry was replaced) bypasses
+    // the cache and is hashed fresh under its current key, so a
+    // manifest never reports a hash remembered for different
+    // content behind the same path.
+    let current = std::fs::metadata(path).ok()?;
+    if !current.is_file() {
+        return None;
+    }
+    let (current_secs, current_ns) = mtime_key(&current);
+    let key = if current.len() == size && (current_secs, current_ns) == (mtime_secs, mtime_ns) {
+        (path.to_path_buf(), mtime_secs, mtime_ns, size)
+    } else {
+        (path.to_path_buf(), current_secs, current_ns, current.len())
+    };
+    if let Some(sha) = TRASH_HASH_CACHE.lock().unwrap().get(&key).cloned() {
         return Some(sha);
     }
     let sha = hash_file(path).ok()?;
@@ -171,8 +211,12 @@ pub fn sync_manifest(conn: &Connection, lib: &Library) -> Result<serde_json::Val
                 stored_name,
             )| {
                 // A row counts as available only while its file is
-                // actually on disk under a plain stored name.
+                // actually on disk under a plain stored name, with
+                // neither the files entry nor the file itself a
+                // symbolic link.
                 let present = is_plain_stored_name(&stored_name)
+                    && !path_is_symlink(&files_dir)
+                    && !path_is_symlink(&files_dir.join(&stored_name))
                     && files_dir.join(&stored_name).is_file();
                 serde_json::json!({
                     "id": id,
@@ -194,24 +238,23 @@ pub fn sync_manifest(conn: &Connection, lib: &Library) -> Result<serde_json::Val
         .collect();
 
     let trash_dir = lib.root().join("files").join(".trash");
+    let trash_reachable = !path_is_symlink(&files_dir) && !path_is_symlink(&trash_dir);
     let mut trashed = Vec::new();
     for entry in lib.list_trash() {
-        if !is_plain_stored_name(&entry.trash_name) {
+        if !trash_reachable || !is_plain_stored_name(&entry.trash_name) {
             continue;
         }
         let trash_path = trash_dir.join(&entry.trash_name);
+        if path_is_symlink(&trash_path) {
+            continue;
+        }
         let Ok(metadata) = std::fs::metadata(&trash_path) else {
             continue;
         };
         if !metadata.is_file() {
             continue;
         }
-        let (mtime_secs, mtime_ns) = metadata
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| (d.as_secs(), d.subsec_nanos()))
-            .unwrap_or((0, 0));
+        let (mtime_secs, mtime_ns) = mtime_key(&metadata);
         let Some(sha) = cached_trash_hash(&trash_path, metadata.len(), mtime_secs, mtime_ns)
         else {
             continue;
@@ -241,12 +284,27 @@ fn clean_chapter_lesson(value: Option<i64>) -> Option<i64> {
     value.filter(|n| (1..=40).contains(n))
 }
 
+/// A trimmed incoming string feature, kept only when it fits its
+/// bound; an over-long value is dropped whole rather than stored
+/// truncated, so a coded field (subject name, school year) never
+/// lands half-written.
+fn bounded_trimmed(value: Option<&str>, max_chars: usize) -> Option<String> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > max_chars {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 fn clean_tags(tags: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for tag in tags {
+        if out.len() >= MAX_SYNC_TAGS {
+            break;
+        }
         let trimmed = tag.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed.chars().count() > MAX_SYNC_TAG_CHARS {
             continue;
         }
         if seen.insert(match_key(trimmed)) {
@@ -254,6 +312,20 @@ fn clean_tags(tags: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// A stored chapter/lesson counts as set only inside 1..=40;
+/// anything else (unset, or a legacy out-of-range value) is blank
+/// for fill purposes.
+fn valid_chapter_lesson(value: Option<i64>) -> Option<i64> {
+    value.filter(|n| (1..=40).contains(n))
+}
+
+fn stored_text_is_blank(value: &Option<String>) -> bool {
+    value
+        .as_ref()
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true)
 }
 
 /// Apply one device's metadata record to every local row with this hash,
@@ -264,12 +336,27 @@ pub fn apply_meta_fill_blanks(
     sha: &str,
     meta: &SyncMeta,
 ) -> Result<(usize, Vec<String>, Vec<String>), String> {
-    let clean_subject = meta
-        .subject
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    apply_meta_fill_blanks_if_live(conn, sha, meta, &|| true)
+}
+
+/// As [`apply_meta_fill_blanks`], but `alive` is consulted before
+/// the merge starts and again immediately before the transaction
+/// commits: when it reports false (the session that carried this
+/// record has ended), nothing is written and the merge reports
+/// zero changed rows. The snapshot and the writes happen inside
+/// one IMMEDIATE transaction, so the values the fill decision is
+/// based on cannot change under it, and a non-blank stored value
+/// is never overwritten by a different incoming one.
+pub fn apply_meta_fill_blanks_if_live(
+    conn: &mut Connection,
+    sha: &str,
+    meta: &SyncMeta,
+    alive: &dyn Fn() -> bool,
+) -> Result<(usize, Vec<String>, Vec<String>), String> {
+    if !alive() {
+        return Ok((0, Vec::new(), Vec::new()));
+    }
+    let clean_subject = bounded_trimmed(meta.subject.as_deref(), MAX_SYNC_SUBJECT_CHARS);
     let clean_chapter = clean_chapter_lesson(meta.chapter);
     let clean_lesson = clean_chapter_lesson(meta.lesson);
     let clean_kind = meta
@@ -277,20 +364,24 @@ pub fn apply_meta_fill_blanks(
         .as_deref()
         .and_then(db::resolve_kind)
         .map(str::to_string);
-    let clean_year = meta
-        .school_year
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let clean_note = meta
-        .note
-        .clone()
-        .filter(|n| !n.trim().is_empty());
+    let clean_year = bounded_trimmed(meta.school_year.as_deref(), MAX_SYNC_YEAR_CHARS);
+    // A note is free text: an over-long one is cut to the bound
+    // instead of dropped whole.
+    let clean_note = meta.note.clone().filter(|n| !n.trim().is_empty()).map(|n| {
+        if n.chars().count() > MAX_SYNC_NOTE_CHARS {
+            n.chars().take(MAX_SYNC_NOTE_CHARS).collect()
+        } else {
+            n
+        }
+    });
     let clean_tags = clean_tags(&meta.tags);
 
-    // Snapshot current rows + tags before mutating anything.
-    let mut stmt = conn
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(err_text)?;
+    // Snapshot current rows + tags inside the transaction, before
+    // mutating anything.
+    let mut stmt = tx
         .prepare(
             "SELECT f.id, f.subject_id, s.name, f.chapter, f.lesson, f.kind, \
              f.school_year, f.note \
@@ -318,7 +409,7 @@ pub fn apply_meta_fill_blanks(
 
     let mut tag_map: HashMap<i64, Vec<String>> = HashMap::new();
     for (id, ..) in &rows {
-        let mut stmt = conn
+        let mut stmt = tx
             .prepare(
                 "SELECT t.name FROM tags t JOIN file_tags ft ON ft.tag_id = t.id \
                  WHERE ft.file_id = ?1 ORDER BY t.name",
@@ -332,7 +423,6 @@ pub fn apply_meta_fill_blanks(
         tag_map.insert(*id, tags);
     }
 
-    let tx = conn.transaction().map_err(err_text)?;
     let mut applied: HashSet<String> = HashSet::new();
     let mut conflicts: HashSet<String> = HashSet::new();
     let mut changed_rows = 0usize;
@@ -356,6 +446,12 @@ pub fn apply_meta_fill_blanks(
                     applied.insert("subject".to_string());
                     changed = true;
                 }
+                Some(current) if current.trim().is_empty() => {
+                    new_subject_id =
+                        db::get_or_create(&tx, "subjects", subject).map_err(err_text)?;
+                    applied.insert("subject".to_string());
+                    changed = true;
+                }
                 Some(current) => {
                     if match_key(current) != match_key(subject) {
                         conflicts.insert("subject".to_string());
@@ -364,59 +460,51 @@ pub fn apply_meta_fill_blanks(
             }
         }
         if let Some(n) = clean_chapter {
-            match chapter {
+            match valid_chapter_lesson(*chapter) {
                 None => {
                     new_chapter = Some(n);
                     applied.insert("chapter".to_string());
                     changed = true;
                 }
-                Some(cur) if cur != &n => {
+                Some(cur) if cur != n => {
                     conflicts.insert("chapter".to_string());
                 }
                 _ => {}
             }
         }
         if let Some(n) = clean_lesson {
-            match lesson {
+            match valid_chapter_lesson(*lesson) {
                 None => {
                     new_lesson = Some(n);
                     applied.insert("lesson".to_string());
                     changed = true;
                 }
-                Some(cur) if cur != &n => {
+                Some(cur) if cur != n => {
                     conflicts.insert("lesson".to_string());
                 }
                 _ => {}
             }
         }
         if let Some(k) = &clean_kind {
-            match kind {
-                None => {
-                    new_kind = Some(k.clone());
-                    applied.insert("kind".to_string());
-                    changed = true;
-                }
-                Some(cur) if cur != k => {
-                    conflicts.insert("kind".to_string());
-                }
-                _ => {}
+            if stored_text_is_blank(kind) {
+                new_kind = Some(k.clone());
+                applied.insert("kind".to_string());
+                changed = true;
+            } else if kind.as_ref() != Some(k) {
+                conflicts.insert("kind".to_string());
             }
         }
         if let Some(y) = &clean_year {
-            match school_year {
-                None => {
-                    new_year = Some(y.clone());
-                    applied.insert("school_year".to_string());
-                    changed = true;
-                }
-                Some(cur) if cur != y => {
-                    conflicts.insert("school_year".to_string());
-                }
-                _ => {}
+            if stored_text_is_blank(school_year) {
+                new_year = Some(y.clone());
+                applied.insert("school_year".to_string());
+                changed = true;
+            } else if school_year.as_ref() != Some(y) {
+                conflicts.insert("school_year".to_string());
             }
         }
         if let Some(n) = &clean_note {
-            if current_note.is_empty() {
+            if current_note.trim().is_empty() {
                 new_note = n.clone();
                 applied.insert("note".to_string());
                 changed = true;
@@ -481,6 +569,12 @@ pub fn apply_meta_fill_blanks(
             &format!("{}…", &sha[..sha.len().min(12)]),
         )
         .map_err(err_text)?;
+    }
+    // Last gate check immediately before the write lands: when the
+    // carrying session is gone, the transaction rolls back as it
+    // drops and nothing is reported as changed.
+    if !alive() {
+        return Ok((0, Vec::new(), Vec::new()));
     }
     tx.commit().map_err(err_text)?;
 
@@ -604,18 +698,166 @@ mod tests {
     }
 
     #[test]
-    fn trash_hash_cache_reuses_matching_key() {
+    fn trash_hash_cache_revalidates_its_key() {
         let (base, _lib, _conn) = setup("trashhash");
         let path = base.join("trash-entry.bin");
         std::fs::write(&path, b"aaaa").unwrap();
 
-        let first = cached_trash_hash(&path, 4, 1, 0).unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let (secs, ns) = mtime_key(&meta);
+        let first = cached_trash_hash(&path, meta.len(), secs, ns).unwrap();
         assert_eq!(first, hash_file(&path).unwrap());
+        // A matching key reuses the cached hash.
+        assert_eq!(cached_trash_hash(&path, meta.len(), secs, ns).unwrap(), first);
 
         std::fs::write(&path, b"bbbb").unwrap();
         assert_ne!(hash_file(&path).unwrap(), first);
-        // Same (path, mtime, size) key: the earlier hash comes back.
-        assert_eq!(cached_trash_hash(&path, 4, 1, 0).unwrap(), first);
+        // A stale key (here: a size the file no longer has) is
+        // revalidated against the file and hashed fresh instead of
+        // reporting the remembered hash.
+        let fresh = cached_trash_hash(&path, 999, 1, 0).unwrap();
+        assert_eq!(fresh, hash_file(&path).unwrap());
+        assert_ne!(fresh, first);
+        // And the current key now serves the new content's hash.
+        let meta2 = std::fs::metadata(&path).unwrap();
+        let (secs2, ns2) = mtime_key(&meta2);
+        assert_eq!(
+            cached_trash_hash(&path, meta2.len(), secs2, ns2).unwrap(),
+            fresh
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn meta_apply_writes_nothing_when_the_gate_closes_mid_merge() {
+        let (base, _lib, mut conn) = setup("metagate");
+        let sha: String = conn
+            .query_row(
+                "SELECT sha256 FROM files WHERE subject_id IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let meta = SyncMeta {
+            subject: Some("هنر".to_string()),
+            chapter: Some(2),
+            ..Default::default()
+        };
+        // The gate is open for the first check and closed by the
+        // pre-commit check: the merge must roll back whole.
+        let open = std::cell::Cell::new(true);
+        let (rows, applied, conflicts) = apply_meta_fill_blanks_if_live(
+            &mut conn,
+            &sha,
+            &meta,
+            &|| {
+                let was = open.get();
+                open.set(false);
+                was
+            },
+        )
+        .unwrap();
+        assert_eq!(rows, 0);
+        assert!(applied.is_empty());
+        assert!(conflicts.is_empty());
+        let subject_id: Option<i64> = conn
+            .query_row(
+                "SELECT subject_id FROM files WHERE sha256 = ?1",
+                params![sha],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(subject_id, None, "nothing was written");
+        // A later merge under a live gate still fills the blank.
+        let (rows, applied, _) = apply_meta_fill_blanks(&mut conn, &sha, &meta).unwrap();
+        assert_eq!(rows, 1);
+        assert!(applied.contains(&"subject".to_string()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn meta_bounds_drop_or_cut_overlong_fields_and_still_fill_blanks() {
+        let (base, _lib, mut conn) = setup("metabounds");
+        let (sha, id): (String, i64) = conn
+            .query_row(
+                "SELECT sha256, id FROM files WHERE subject_id IS NULL",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        // A whitespace-only stored note counts as blank.
+        conn.execute(
+            "UPDATE files SET note = '   ' WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
+
+        let mut tags: Vec<String> = (0..70).map(|i| format!("tag{i}")).collect();
+        tags.push("x".repeat(101));
+        let meta = SyncMeta {
+            subject: Some("x".repeat(121)),
+            school_year: Some("y".repeat(33)),
+            note: Some("n".repeat(6000)),
+            chapter: Some(99),
+            tags,
+            ..Default::default()
+        };
+        let (rows, applied, _conflicts) = apply_meta_fill_blanks(&mut conn, &sha, &meta).unwrap();
+        assert_eq!(rows, 1);
+        assert!(!applied.contains(&"subject".to_string()));
+        assert!(!applied.contains(&"school_year".to_string()));
+        assert!(!applied.contains(&"chapter".to_string()));
+        assert!(applied.contains(&"note".to_string()));
+        assert!(applied.contains(&"tags".to_string()));
+
+        let subject_id: Option<i64> = conn
+            .query_row(
+                "SELECT subject_id FROM files WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(subject_id, None, "over-long subject stored nothing");
+        let note_len: usize = conn
+            .query_row(
+                "SELECT LENGTH(note) FROM files WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(note_len, MAX_SYNC_NOTE_CHARS);
+        let tag_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM file_tags WHERE file_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tag_count, MAX_SYNC_TAGS as i64);
+
+        // In-bounds values still fill the blanks...
+        let meta2 = SyncMeta {
+            subject: Some("ریاضی".to_string()),
+            chapter: Some(3),
+            ..Default::default()
+        };
+        let (rows2, applied2, _) = apply_meta_fill_blanks(&mut conn, &sha, &meta2).unwrap();
+        assert_eq!(rows2, 1);
+        assert!(applied2.contains(&"subject".to_string()));
+        assert!(applied2.contains(&"chapter".to_string()));
+
+        // ...and a different non-blank value never overwrites.
+        let meta3 = SyncMeta {
+            subject: Some("هنر".to_string()),
+            chapter: Some(9),
+            ..Default::default()
+        };
+        let (rows3, applied3, conflicts3) =
+            apply_meta_fill_blanks(&mut conn, &sha, &meta3).unwrap();
+        assert_eq!(rows3, 0);
+        assert!(applied3.is_empty());
+        assert!(conflicts3.contains(&"subject".to_string()));
+        assert!(conflicts3.contains(&"chapter".to_string()));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

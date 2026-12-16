@@ -129,14 +129,41 @@ export function tokenizeSearchQuery(query: string): SearchToken[] {
 }
 
 export function fileMatchesSearch(file: LibraryFile, query: string): boolean {
-  const tokens = tokenizeSearchQuery(query);
+  return fileMatchesTokens(prepareFileSearch(file), tokenizeSearchQuery(query));
+}
+
+/** Normalized keys for one file, computed once and reused per keystroke. */
+export type PreparedFileSearch = {
+  file: LibraryFile;
+  keyedFields: string[];
+  rawFields: string[];
+};
+
+export function prepareFileSearch(file: LibraryFile): PreparedFileSearch {
+  return {
+    file,
+    keyedFields: [
+      matchKey(file.originalName),
+      matchKey(file.subjectName ?? ''),
+      ...(file.tags ?? []).map((tag) => matchKey(tag)),
+    ],
+    rawFields: [asciiFold(file.note ?? ''), asciiFold(file.kind ?? '')],
+  };
+}
+
+/** Search index for a file list; rebuild it when the list changes. */
+export function buildSearchIndex(
+  files: readonly LibraryFile[],
+): PreparedFileSearch[] {
+  return files.map(prepareFileSearch);
+}
+
+export function fileMatchesTokens(
+  prepared: PreparedFileSearch,
+  tokens: readonly SearchToken[],
+): boolean {
   if (tokens.length === 0) return true;
-  const keyedFields = [
-    matchKey(file.originalName),
-    matchKey(file.subjectName ?? ''),
-    ...(file.tags ?? []).map((tag) => matchKey(tag)),
-  ];
-  const rawFields = [asciiFold(file.note ?? ''), asciiFold(file.kind ?? '')];
+  const { file, keyedFields, rawFields } = prepared;
   return tokens.every((token) => {
     if (keyedFields.some((field) => field.includes(token.text))) return true;
     if (rawFields.some((field) => field.includes(asciiFold(token.text)))) return true;
@@ -144,4 +171,16 @@ export function fileMatchesSearch(file: LibraryFile, query: string): boolean {
     if (token.field === 'lesson' && file.lesson === token.num) return true;
     return false;
   });
+}
+
+/** Filter a prepared index; the query is tokenized once for the whole list. */
+export function filterPreparedFiles(
+  index: readonly PreparedFileSearch[],
+  query: string,
+): LibraryFile[] {
+  const tokens = tokenizeSearchQuery(query);
+  if (tokens.length === 0) return index.map((p) => p.file);
+  return index
+    .filter((prepared) => fileMatchesTokens(prepared, tokens))
+    .map((prepared) => prepared.file);
 }

@@ -4,6 +4,7 @@
 import { useState } from 'react';
 import { motion } from 'motion/react';
 import Icon from './Icon';
+import { Modal } from './ui';
 import SubjectField from './SubjectField';
 import { KINDS } from '../theme';
 import { latinDigits, persianDigits } from '../lib/normalize';
@@ -58,6 +59,18 @@ export default function BulkEditModal({
   const [saving, setSaving] = useState(false);
   const [saveErrors, setSaveErrors] = useState<SaveFailure[]>([]);
 
+  // Any enabled field is an unsaved change; a shown failure is too,
+  // because closing would discard the report with the edits.
+  const dirty =
+    useSubject || useChapter || useLesson || useKind || useYear || useTags ||
+    saveErrors.length > 0;
+
+  const requestClose = (): void => {
+    if (saving) return;
+    if (dirty && !window.confirm(t.discardChanges)) return;
+    onClose();
+  };
+
   const handleApply = async (): Promise<void> => {
     setSaving(true);
     setSaveErrors([]);
@@ -106,25 +119,14 @@ export default function BulkEditModal({
   };
 
   return (
-    <motion.div
-      className="modal-backdrop"
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      exit={{ opacity: 0 }}
-      onClick={onClose}
-      role="dialog"
-      aria-modal="true"
-      aria-label={t.bulkClassify}
+    <Modal
+      label={t.bulkClassify}
+      onClose={onClose}
+      saving={saving}
+      dirty={dirty}
+      discardConfirm={t.discardChanges}
+      style={{ width: 'min(34rem, 94vw)' }}
     >
-      <motion.div
-        className="modal-panel"
-        style={{ width: 'min(34rem, 94vw)' }}
-        initial={{ opacity: 0, y: 10, scale: 0.985 }}
-        animate={{ opacity: 1, y: 0, scale: 1 }}
-        exit={{ opacity: 0, y: 6, scale: 0.99 }}
-        transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
-        onClick={(e) => e.stopPropagation()}
-      >
         <div className="modal-head">
           <h2 className="modal-title">{t.bulkClassify}</h2>
           <p className="modal-sub">
@@ -273,7 +275,7 @@ export default function BulkEditModal({
         </div>
 
         <div className="modal-foot">
-          <button type="button" className="btn btn-ghost" onClick={onClose} disabled={saving}>
+          <button type="button" className="btn btn-ghost" onClick={requestClose} disabled={saving}>
             {t.later}
           </button>
           <motion.button
@@ -286,7 +288,6 @@ export default function BulkEditModal({
             {saving ? t.saving : t.applyToSelected}
           </motion.button>
         </div>
-      </motion.div>
-    </motion.div>
+    </Modal>
   );
 }

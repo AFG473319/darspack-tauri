@@ -22,17 +22,53 @@ pub struct FileIssue {
 
 /// Compute per-file flags from `(id, sha256, name_norm)` rows.
 /// `name_norm` must already be a match key (see `normalize::match_key`).
+///
+/// One grouping pass builds the hash groups and the name groups;
+/// per-group facts (whether a hash group spans more than one name,
+/// the conflict list for each name+hash pair) are computed once
+/// per group, not rescanned per row. The only per-row work left is
+/// emitting that row's lists, in the same order as before: group
+/// members in input order. A name group whose rows all share one
+/// hash emits no conflicts at all, however large it is.
 pub fn compute_issues(rows: &[(i64, String, String)]) -> HashMap<i64, FileIssue> {
+    use std::collections::HashSet;
     let mut by_hash: HashMap<&str, Vec<i64>> = HashMap::new();
+    let mut hash_names: HashMap<&str, HashSet<&str>> = HashMap::new();
     let mut by_name: HashMap<&str, Vec<(i64, &str)>> = HashMap::new();
     for (id, sha, name_norm) in rows {
         by_hash.entry(sha.as_str()).or_default().push(*id);
+        hash_names
+            .entry(sha.as_str())
+            .or_default()
+            .insert(name_norm.as_str());
         by_name
             .entry(name_norm.as_str())
             .or_default()
             .push((*id, sha.as_str()));
     }
-    let name_of: HashMap<i64, &str> = rows.iter().map(|(id, _, n)| (*id, n.as_str())).collect();
+    // Conflict list per (name, hash) pair, in input order: every
+    // same-name row whose hash differs. Distinct hashes per name
+    // are collected once, in first-appearance order.
+    let mut conflicts_by_pair: HashMap<(&str, &str), Vec<i64>> = HashMap::new();
+    for (name_norm, entries) in &by_name {
+        let mut seen_hashes: Vec<&str> = Vec::new();
+        for (_, sha) in entries {
+            if !seen_hashes.contains(sha) {
+                seen_hashes.push(*sha);
+            }
+        }
+        if seen_hashes.len() < 2 {
+            continue;
+        }
+        for sha in seen_hashes.iter().copied() {
+            let conflicts: Vec<i64> = entries
+                .iter()
+                .filter(|(_, other_sha)| *other_sha != sha)
+                .map(|(other, _)| *other)
+                .collect();
+            conflicts_by_pair.insert((*name_norm, sha), conflicts);
+        }
+    }
 
     let mut out = HashMap::new();
     for (id, sha, name_norm) in rows {
@@ -40,19 +76,16 @@ pub fn compute_issues(rows: &[(i64, String, String)]) -> HashMap<i64, FileIssue>
             .get(sha.as_str())
             .map(|ids| ids.iter().copied().filter(|other| other != id).collect())
             .unwrap_or_default();
-        let conflict_ids: Vec<i64> = by_name
-            .get(name_norm.as_str())
-            .map(|entries| {
-                entries
-                    .iter()
-                    .filter(|(other, other_sha)| other != id && other_sha != &sha.as_str())
-                    .map(|(other, _)| *other)
-                    .collect()
-            })
+        let conflict_ids: Vec<i64> = conflicts_by_pair
+            .get(&(name_norm.as_str(), sha.as_str()))
+            .cloned()
             .unwrap_or_default();
-        let same_content_different_name = duplicate_ids
-            .iter()
-            .any(|other| name_of.get(other).copied() != Some(name_norm.as_str()));
+        // A duplicate under a different name exists exactly when
+        // the hash group spans more than one distinct name.
+        let same_content_different_name = hash_names
+            .get(sha.as_str())
+            .map(|names| names.len() > 1)
+            .unwrap_or(false);
         out.insert(
             *id,
             FileIssue {
@@ -90,6 +123,28 @@ mod tests {
         let issues = compute_issues(&rows);
         assert!(issues[&1].same_content_different_name);
         assert!(issues[&2].same_content_different_name);
+    }
+
+    #[test]
+    fn interleaved_conflicts_keep_input_order() {
+        let rows = vec![
+            row(1, "aa", "نام"),
+            row(2, "bb", "نام"),
+            row(3, "aa", "نام"),
+            row(4, "cc", "نام"),
+            row(5, "bb", "نام"),
+            row(6, "aa", "نام دیگر"),
+        ];
+        let issues = compute_issues(&rows);
+        assert_eq!(issues[&1].conflict_ids, vec![2, 4, 5]);
+        assert_eq!(issues[&2].conflict_ids, vec![1, 3, 4]);
+        assert_eq!(issues[&3].conflict_ids, vec![2, 4, 5]);
+        assert_eq!(issues[&1].duplicate_ids, vec![3, 6]);
+        assert_eq!(issues[&6].duplicate_ids, vec![1, 3]);
+        assert!(issues[&1].same_content_different_name);
+        assert!(issues[&6].same_content_different_name);
+        assert!(!issues[&2].same_content_different_name);
+        assert!(issues[&4].duplicate_ids.is_empty());
     }
 
     #[test]

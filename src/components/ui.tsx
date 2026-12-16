@@ -1,5 +1,6 @@
-// Small shared widgets: stat figures, kind tiles/badges, flag pills.
-import type { ReactNode } from 'react';
+// Small shared widgets: stat figures, kind tiles/badges, flag pills, dialogs.
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { motion } from 'motion/react';
 import Icon from './Icon';
 import { useTheme } from '../lib/theme-context';
 import type { Strings } from '../i18n';
@@ -67,6 +68,125 @@ export function KindTile({ kind, size = 34 }: { kind: FileKind; size?: number })
     >
       <Icon name={KIND_ICONS[kind]} size={size * 0.5} />
     </span>
+  );
+}
+
+/** Missing-content marker for files whose stored bytes are gone. */
+export function MissingBadge({ t }: { t: Strings }) {
+  return (
+    <span className="flag-pill flag-conflict">
+      <Icon name="triangle-alert" size={12} />
+      {t.fileMissing}
+    </span>
+  );
+}
+
+// Open dialog ids, in mount order. Only the topmost dialog answers
+// Escape, so stacked dialogs close one layer at a time.
+const modalStack: number[] = [];
+let modalSeq = 0;
+
+/**
+ * Shared dialog shell: backdrop, panel, focus handling, and a guarded
+ * close. While `saving` is set, backdrop clicks, Escape and the close
+ * affordances built on `attemptClose` are refused. While `dirty` is
+ * set, closing first asks with `discardConfirm` when one is given.
+ * Focus moves into the panel on open and returns to the previously
+ * focused element on close.
+ */
+export function Modal({
+  label,
+  onClose,
+  saving = false,
+  dirty = false,
+  discardConfirm,
+  style,
+  children,
+}: {
+  label: string;
+  onClose: () => void;
+  saving?: boolean;
+  dirty?: boolean;
+  /** Localized confirmation text shown before a dirty close. */
+  discardConfirm?: string;
+  style?: CSSProperties;
+  children: ReactNode;
+}) {
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const [id] = useState(() => ++modalSeq);
+  const stateRef = useRef({ saving, dirty, discardConfirm });
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    stateRef.current = { saving, dirty, discardConfirm };
+    onCloseRef.current = onClose;
+  });
+
+  const attemptClose = (): void => {
+    const { saving: busyNow, dirty: dirtyNow, discardConfirm: confirmText } = stateRef.current;
+    if (busyNow) return;
+    if (dirtyNow && confirmText && !window.confirm(confirmText)) return;
+    onCloseRef.current();
+  };
+  const attemptCloseRef = useRef(attemptClose);
+  useEffect(() => {
+    attemptCloseRef.current = attemptClose;
+  });
+
+  useEffect(() => {
+    modalStack.push(id);
+    const panel = panelRef.current;
+    const previousFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const focusable = panel?.querySelector<HTMLElement>(
+      'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])',
+    );
+    (focusable ?? panel)?.focus({ preventScroll: true });
+
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape' && e.code !== 'Escape') return;
+      // Only the topmost dialog answers; a dropdown open inside it
+      // answers first and closes itself instead.
+      if (modalStack[modalStack.length - 1] !== id) return;
+      if (panelRef.current?.querySelector('.dropdown-pop')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      attemptCloseRef.current();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      const at = modalStack.indexOf(id);
+      if (at >= 0) modalStack.splice(at, 1);
+      if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
+    };
+  }, [id]);
+
+  return (
+    <motion.div
+      className="modal-backdrop"
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      onClick={attemptClose}
+      role="dialog"
+      aria-modal="true"
+      aria-label={label}
+      aria-busy={saving || undefined}
+    >
+      <motion.div
+        ref={panelRef}
+        tabIndex={-1}
+        className="modal-panel"
+        style={style}
+        initial={{ opacity: 0, y: 10, scale: 0.985 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        exit={{ opacity: 0, y: 6, scale: 0.99 }}
+        transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        {children}
+      </motion.div>
+    </motion.div>
   );
 }
 

@@ -11,7 +11,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import Icon from './Icon';
-import { KindTile, KindBadge } from './ui';
+import { KindTile, KindBadge, MissingBadge } from './ui';
 import SubjectField from './SubjectField';
 import { KINDS } from '../theme';
 import { latinDigits } from '../lib/normalize';
@@ -80,6 +80,46 @@ export default function DetailPane({
       if (confirmTimer.current) window.clearTimeout(confirmTimer.current);
       if (savedTimer.current) window.clearTimeout(savedTimer.current);
     };
+  }, []);
+
+  const savingNow = saveState === 'saving';
+  const parsedChapterNow = parsePositiveIntField(chapter);
+  const parsedLessonNow = parsePositiveIntField(lesson);
+  const chapterValue = parsedChapterNow.ok ? parsedChapterNow.value : undefined;
+  const lessonValue = parsedLessonNow.ok ? parsedLessonNow.value : undefined;
+  const dirty =
+    subjectName.trim() !== (file.subjectName ?? '') ||
+    !parsedChapterNow.ok ||
+    chapterValue !== file.chapter ||
+    !parsedLessonNow.ok ||
+    lessonValue !== file.lesson ||
+    kind !== (file.kind ?? 'سایر') ||
+    (schoolYear.trim() || null) !== file.schoolYear ||
+    note !== file.note ||
+    JSON.stringify(parseTags(tagsText)) !== JSON.stringify(file.tags ?? []);
+
+  const attemptClose = (): void => {
+    if (savingNow) return;
+    if (dirty && !window.confirm(t.discardChanges)) return;
+    onClose();
+  };
+  const attemptCloseRef = useRef(attemptClose);
+  useEffect(() => {
+    attemptCloseRef.current = attemptClose;
+  });
+
+  // Escape closes this pane only when no dialog is open above it;
+  // dialogs answer Escape themselves.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape' && e.code !== 'Escape') return;
+      if (document.querySelector('.modal-backdrop')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      attemptCloseRef.current();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, []);
 
   const issue = file.issue;
@@ -156,7 +196,7 @@ export default function DetailPane({
             <span>{formatDateJalali(file.importedAt, fa)}</span>
           </div>
         </div>
-        <button type="button" className="icon-btn" onClick={onClose} aria-label={t.close}>
+        <button type="button" className="icon-btn" onClick={attemptClose} aria-label={t.close} disabled={savingNow}>
           <Icon name="x" size={18} />
         </button>
       </div>
@@ -167,10 +207,20 @@ export default function DetailPane({
             type="button"
             className="btn btn-ghost detail-open"
             onClick={() => onOpenExternal(file)}
+            disabled={!file.available}
           >
             <Icon name="external-link" size={16} />
             {t.openFile}
           </button>
+        )}
+
+        {!file.available && (
+          <div className="flag-box flag-box-warn" role="alert">
+            <div className="flag-box-title">
+              <MissingBadge t={t} />
+            </div>
+            <p>{t.fileMissingHint}</p>
+          </div>
         )}
 
         {issue.duplicateIds.length > 0 && (

@@ -13,7 +13,7 @@ use crate::core::library::Library;
 use crate::core::settings::{platform_config_dir, AppSettings};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -52,7 +52,33 @@ pub struct FeedbackFlushResult {
     pub remaining: usize,
 }
 
+/// Size bounds for the files held here, generous for real entries:
+/// the pending queue as a whole, one draft, and the sizeable
+/// fields of a single submission. Reads past a bound are refused
+/// or set aside instead of being loaded whole.
+const MAX_PENDING_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_DRAFT_BYTES: u64 = 1024 * 1024;
+const MAX_MESSAGE_CHARS: usize = 10_000;
+const MAX_CONTACT_CHARS: usize = 1_000;
+const MAX_CATEGORY_CHARS: usize = 200;
+const MAX_FIELD_CHARS: usize = 200;
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// True when `path` itself is a symbolic link. The log append and
+/// the reads below refuse to follow one (an append through a link
+/// would write outside the library); the atomic write path
+/// unlinks a link before renaming over it, which never touches
+/// the link target.
+fn path_is_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
 fn append_json_line(path: &Path, value: &Value) -> Result<(), String> {
+    if path_is_symlink(path) {
+        return Err("feedback log path is a symbolic link".to_string());
+    }
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -114,6 +140,11 @@ fn write_text_atomic(path: &Path, text: &str) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
+    if path_is_symlink(path) {
+        // Remove the link itself (never its target) so the rename
+        // lands a regular file at this path.
+        let _ = std::fs::remove_file(path);
+    }
     std::fs::rename(&tmp_path, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp_path);
         e.to_string()
@@ -152,14 +183,51 @@ fn quarantine_pending(path: &Path) -> Result<PathBuf, String> {
     Err("quarantine name collision".to_string())
 }
 
-/// Read the pending queue. A missing or blank file is an empty
-/// queue; a file holding invalid JSON, or JSON that is not an
-/// array, is quarantined intact and reads as an empty queue.
-fn read_pending_entries(path: &Path) -> Result<Vec<Value>, String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+enum CappedText {
+    Missing,
+    Text(String),
+    Oversize,
+}
+
+/// Read a whole file only up to `cap` bytes: past the cap the
+/// result is `Oversize` and the rest of the file is never loaded.
+fn read_text_capped(path: &Path, cap: u64) -> Result<CappedText, String> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(CappedText::Missing),
         Err(e) => return Err(e.to_string()),
+    };
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut limited = file.take(cap + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > cap {
+        return Ok(CappedText::Oversize);
+    }
+    Ok(CappedText::Text(
+        String::from_utf8_lossy(&bytes).into_owned(),
+    ))
+}
+
+/// Read the pending queue. A missing or blank file is an empty
+/// queue; a file holding invalid JSON, JSON that is not an array,
+/// or more bytes than the queue bound, is quarantined intact and
+/// reads as an empty queue. A symbolic link at the queue path is
+/// set aside the same way (the link itself is moved, never the
+/// file it points at) instead of being followed.
+fn read_pending_entries(path: &Path) -> Result<Vec<Value>, String> {
+    if path_is_symlink(path) {
+        quarantine_pending(path)?;
+        return Ok(Vec::new());
+    }
+    let text = match read_text_capped(path, MAX_PENDING_BYTES)? {
+        CappedText::Missing => return Ok(Vec::new()),
+        CappedText::Oversize => {
+            quarantine_pending(path)?;
+            return Ok(Vec::new());
+        }
+        CappedText::Text(text) => text,
     };
     if text.trim().is_empty() {
         return Ok(Vec::new());
@@ -294,10 +362,15 @@ pub async fn flush_pending_feedback(
 }
 
 fn read_json(path: &Path, default: Value) -> Value {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or(default)
+    if path_is_symlink(path) {
+        return default;
+    }
+    match read_text_capped(path, MAX_DRAFT_BYTES) {
+        Ok(CappedText::Text(text)) => {
+            serde_json::from_str(&text).unwrap_or(default)
+        }
+        _ => default,
+    }
 }
 
 /// Save one entry locally, log it in the catalog, queue it, then POST
@@ -312,6 +385,18 @@ pub async fn submit_feedback(
     endpoint_override: Option<String>,
     form_url: Option<String>,
 ) -> Result<FeedbackResult, String> {
+    // Field bounds, checked before anything is written: an
+    // over-long submission is refused whole instead of growing
+    // the local log and the queue without limit.
+    let overlong = payload.message.chars().count() > MAX_MESSAGE_CHARS
+        || payload.contact.chars().count() > MAX_CONTACT_CHARS
+        || payload.category.chars().count() > MAX_CATEGORY_CHARS
+        || payload.app.chars().count() > MAX_FIELD_CHARS
+        || payload.version.chars().count() > MAX_FIELD_CHARS
+        || payload.sent_at.chars().count() > MAX_FIELD_CHARS;
+    if overlong {
+        return Err("بازخورد بیش از حد مجاز بزرگ است".to_string());
+    }
     let root = lib.root();
     let value = serde_json::to_value(payload).map_err(|e| e.to_string())?;
 
@@ -378,11 +463,20 @@ pub async fn submit_feedback(
     })
 }
 
+/// Post one payload to the configured endpoint and report whether
+/// it was accepted. Redirects are never followed: a redirect
+/// response is a refusal, and the payload is never re-sent to a
+/// redirect target. Connect and read attempts are time-bounded
+/// separately from the overall timeout, and any response body is
+/// drained only up to a small cap.
 async fn post_json(endpoint: &str, payload: &Value) -> bool {
     if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
         return false;
     }
     let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(3))
+        .read_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(8))
         .build()
     {
@@ -396,7 +490,23 @@ async fn post_json(endpoint: &str, payload: &Value) -> bool {
         .send()
         .await
     {
-        Ok(res) => res.status().is_success(),
+        Ok(mut res) => {
+            let success = res.status().is_success();
+            let mut drained: usize = 0;
+            loop {
+                match res.chunk().await {
+                    Ok(Some(chunk)) => {
+                        drained += chunk.len();
+                        if drained >= MAX_RESPONSE_BYTES {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => break,
+                }
+            }
+            success
+        }
         Err(_) => false,
     }
 }
@@ -408,6 +518,9 @@ pub fn load_draft(root: &Path) -> Value {
 
 pub fn save_draft(root: &Path, draft: &Value) -> Result<(), String> {
     let text = serde_json::to_string_pretty(draft).map_err(|e| e.to_string())?;
+    if text.len() as u64 > MAX_DRAFT_BYTES {
+        return Err("پیش‌نویس بازخورد بیش از حد مجاز بزرگ است".to_string());
+    }
     write_text_atomic(&root.join("feedback_draft.json"), &text)
 }
 
@@ -667,6 +780,94 @@ mod tests {
         let result =
             runtime().block_on(submit_feedback(&lib, &payload, Some(String::new()), None));
         assert!(result.is_err(), "expected an error, got: {result:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn redirect_response_is_not_followed() {
+        let (base, lib) = temp_library("redirect");
+        let root = lib.root().to_path_buf();
+        let value = serde_json::to_value(sample_payload("پیام")).unwrap();
+        let seeded = serde_json::json!([{"payload": value, "mirrored": true}]);
+        std::fs::write(
+            root.join("feedback_pending.json"),
+            serde_json::to_string_pretty(&seeded).unwrap(),
+        )
+        .unwrap();
+
+        // The redirect target: a listener that must never be hit.
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        target.set_nonblocking(true).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/hook\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/hook");
+        let result = runtime()
+            .block_on(flush_pending_feedback(&root, Some(url)))
+            .unwrap();
+        assert_eq!(result.attempted, 1);
+        assert_eq!(result.posted, 0, "a redirect counts as refused");
+        assert_eq!(result.remaining, 1, "the entry stays queued");
+        handle.join().unwrap();
+        match target.accept() {
+            Ok(_) => panic!("the redirect target received the payload"),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => panic!("target accept failed unexpectedly: {e}"),
+        }
+        let _ = quarantined_contents(&root);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn oversized_pending_file_is_quarantined_not_loaded() {
+        let (base, lib) = temp_library("oversize-pending");
+        let root = lib.root().to_path_buf();
+        let big = "x".repeat(MAX_PENDING_BYTES as usize + 1);
+        std::fs::write(root.join("feedback_pending.json"), &big).unwrap();
+        let result = runtime().block_on(flush_pending_feedback(&root, None)).unwrap();
+        assert_eq!(result.attempted, 0);
+        assert_eq!(result.posted, 0);
+        assert_eq!(result.remaining, 0);
+        assert_eq!(quarantined_contents(&root), vec![big]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn oversized_submission_and_draft_are_refused() {
+        let (base, lib) = temp_library("oversize-submit");
+        let root = lib.root().to_path_buf();
+        let payload = sample_payload(&"x".repeat(MAX_MESSAGE_CHARS + 1));
+        let result =
+            runtime().block_on(submit_feedback(&lib, &payload, Some(String::new()), None));
+        assert!(result.is_err(), "expected an error, got: {result:?}");
+        assert!(!root.join("feedback.jsonl").exists());
+        assert!(!root.join("feedback_pending.json").exists());
+
+        let big_draft = serde_json::json!({"message": "x".repeat(MAX_DRAFT_BYTES as usize)});
+        assert!(save_draft(&root, &big_draft).is_err());
+        assert!(!root.join("feedback_draft.json").exists());
+
+        // An over-cap draft file on disk loads as no draft.
+        std::fs::write(
+            root.join("feedback_draft.json"),
+            "x".repeat(MAX_DRAFT_BYTES as usize + 1),
+        )
+        .unwrap();
+        assert_eq!(load_draft(&root), Value::Null);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

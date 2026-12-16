@@ -1,6 +1,12 @@
 // Filtering keys mirror the phone-side search clause per token.
 import { describe, expect, it } from 'vitest';
-import { fileMatchesSearch, tokenizeSearchQuery } from './search';
+import {
+  buildSearchIndex,
+  fileMatchesSearch,
+  filterPreparedFiles,
+  prepareFileSearch,
+  tokenizeSearchQuery,
+} from './search';
 import type { LibraryFile } from './types';
 
 function makeFile(patch: Partial<LibraryFile> = {}): LibraryFile {
@@ -87,5 +93,27 @@ describe('fileMatchesSearch', () => {
   it('matches Arabic-script typing against keyed name fields', () => {
     const file = makeFile({ originalName: 'ریاضی.txt', subjectName: 'ریاضی' });
     expect(fileMatchesSearch(file, 'رياضي')).toBe(true);
+  });
+});
+
+describe('prepared search index', () => {
+  it('reuses keys computed once instead of re-normalizing per query', () => {
+    const file = makeFile();
+    const index = buildSearchIndex([file]);
+    expect(filterPreparedFiles(index, 'خلاصه')).toEqual([file]);
+    expect(filterPreparedFiles(index, 'علوم')).toEqual([file]);
+    expect(filterPreparedFiles(index, 'ریاضی')).toEqual([]);
+    expect(filterPreparedFiles(index, '')).toEqual([file]);
+  });
+
+  it('keeps the keys captured at prepare time until the index is rebuilt', () => {
+    const file = makeFile({ originalName: 'خلاصه.txt' });
+    const prepared = prepareFileSearch(file);
+    file.originalName = 'ریاضی.txt';
+    // The prepared keys still describe the old name; a rebuilt index
+    // (on list change) is what picks the new name up.
+    expect(filterPreparedFiles([prepared], 'خلاصه')).toEqual([file]);
+    expect(filterPreparedFiles(buildSearchIndex([file]), 'ریاضی')).toEqual([file]);
+    expect(filterPreparedFiles(buildSearchIndex([file]), 'خلاصه')).toEqual([]);
   });
 });

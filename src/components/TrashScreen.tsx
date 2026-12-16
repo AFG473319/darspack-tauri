@@ -11,6 +11,8 @@ import { formatSize, formatDateJalali, formatCount } from '../lib/format';
 import type { Strings } from '../i18n';
 import type { TrashEntry } from '../lib/types';
 
+const PAGE_SIZE = 100;
+
 export default function TrashScreen({
   t,
   fa,
@@ -34,6 +36,11 @@ export default function TrashScreen({
   const [confirmEmpty, setConfirmEmpty] = useState(false);
   const [confirmPurge, setConfirmPurge] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+  }, [entries]);
   const purgeTimer = useRef<number | undefined>(undefined);
   const emptyTimer = useRef<number | undefined>(undefined);
 
@@ -196,7 +203,7 @@ export default function TrashScreen({
       </div>
 
       <ul className="trash-rows">
-        {entries.map((entry) => {
+        {entries.slice(0, visibleCount).map((entry) => {
           const isChecked = checked.has(entry.trashName);
           return (
             <li key={entry.trashName} className="trash-row">
@@ -246,6 +253,18 @@ export default function TrashScreen({
           );
         })}
       </ul>
+      {visibleCount < entries.length && (
+        <div className="list-foot">
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={busy}
+            onClick={() => setVisibleCount((c) => c + PAGE_SIZE)}
+          >
+            {t.showMore}
+          </button>
+        </div>
+      )}
 
       <AnimatePresence>
         {selectedNames.length > 0 && (

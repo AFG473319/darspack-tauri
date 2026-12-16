@@ -73,18 +73,25 @@ tests (Rust)          inline #[cfg(test)] modules, mirroring Python test names
 - **Commands are stateless per call.** Each command opens the catalog at
   the configured library path (the settings override, or the default
   folder when none is set), ensures the schema (create-if-missing +
-  ordered migrations via `PRAGMA user_version`, currently v2), runs its
-  query, and closes. Commands that touch SQLite or disk run on a blocking
-  task off the UI thread; cheap settings reads stay synchronous. A
-  library is tens of thousands of rows at most; correctness and
-  simplicity beat connection pooling here.
+  ordered migrations via `PRAGMA user_version`, currently v2), checks
+  the expected columns are present, runs its query, and closes.
+  Commands that touch SQLite or disk run on a blocking task off the UI
+  thread; the LAN status commands touch only in-memory state and stay
+  synchronous. A library is tens of thousands of rows at most;
+  correctness and simplicity beat connection pooling here. Commands
+  re-resolve the configured root inside the blocking work and refuse
+  to run when a library switch completed since the call started, so
+  work never lands in the previous library by accident.
 - **Opening a file** (`open_file`) resolves the stored path, checks the
-  copy exists, and copies it into a fresh per-open folder under the
-  system temp directory, keeping the stored name (and therefore its
-  extension for file association). The OS default viewer receives that
-  copy, so an editor saving in place cannot change the library file
-  behind the catalog's hash and size. Blocked-extension confirmation
-  runs on the stored and original names before any copy is made.
+  copy exists (and is not itself a symlink), and copies it into a fresh
+  per-open folder under the system temp directory, keeping the stored
+  name (and therefore its extension for file association); per-open
+  folders older than seven days are reaped best-effort by later opens.
+  The OS default viewer receives that copy, so an editor saving in
+  place cannot change the library file behind the catalog's hash and
+  size. Confirmation runs on the stored and original names before any
+  copy is made: blocked extensions outright, active-content
+  extensions (HTML family, SVG, XML, SWF) as a confirm-required set.
 - **The catalog is the same SQLite database.** Same tables
   (`subjects`, `teachers`, `files`, `tags`, `file_tags`, `activity_log`,
   `hint_rules`, `hint_votes`, `import_skips`), same `files/000NNN.<ext>`
@@ -104,10 +111,16 @@ tests (Rust)          inline #[cfg(test)] modules, mirroring Python test names
   Rows outside those paths keep their stored flag until a refresh.
 - **Changing the library location.** The configured folder lives in
   `settings.json` in the OS config folder (`core/settings.rs`, written
-  atomically; a damaged file still yields its library path when a
-  readable one survives, and an override naming a file falls back to
-  the default). Two operations change it, and both validate before
-  writing anything: *move* copies the library into an empty or new
+  atomically under an in-process lock plus a cross-process lock file
+  with a bounded wait and stale break; a damaged file still yields its
+  library path when a readable one survives, on every surface alike,
+  and an override naming a file falls back to the default). A relative
+  stored override resolves against the config folder and is stored
+  back absolute, never against the process current folder. An explicit
+  folder that exists with other content but no `catalog.db` is refused
+  rather than silently recreated as an empty library; an explicit
+  empty folder and the default folder keep create-on-open. Two
+  operations change it, and both validate before writing anything: *move* copies the library into an empty or new
   folder — catalogued files hash-verified on arrival, the trash
   folders and root feedback files copied, the catalog delivered by a
   `VACUUM INTO` snapshot, then the copy reopened and verified row for
@@ -170,7 +183,9 @@ actually written, so a package always matches its own manifest. A
 catalogued file whose stored copy is missing from disk is left out of
 the package and reported in `missing`/`missingCount` instead of
 aborting the export. A plain export never rewrites catalog rows; hash
-syncing is reserved for the backup snapshot.
+syncing is reserved for the backup snapshot. Export, backup, and
+  restore destinations inside the current library root are refused, so
+  package output can never be ingested back as library content.
 
 ### LAN sharing and phone sync
 

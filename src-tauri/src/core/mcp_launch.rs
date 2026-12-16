@@ -125,6 +125,28 @@ impl McpLaunch {
     }
 }
 
+/// Control characters other than tab have no place in a pasted
+/// command line: a line break would split the line into a second
+/// command, and other controls can act on the terminal. They
+/// become underscores, so a path holding one simply fails to
+/// match instead of injecting a new line. The quoting below then
+/// follows the usual rules for quotes and backslashes.
+fn command_safe_part(part: &str) -> String {
+    part.chars()
+        .map(|c| if c.is_control() && c != '\t' { '_' } else { c })
+        .collect()
+}
+
+/// Plain-text form for prompt lines: every control character,
+/// tab included, becomes a space, so a path cannot start a new
+/// prompt line. JSON blocks stay exact because `serde_json`
+/// escapes controls inside strings.
+fn prompt_safe(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 /// Quote one command part for a terminal only when it needs it.
 /// The rule set follows the build platform: Windows argv parsing
 /// for Windows builds, POSIX shell quoting elsewhere.
@@ -143,6 +165,8 @@ fn quote_part(part: &str) -> String {
 /// whitespace or terminal metacharacters are wrapped in double
 /// quotes so a Windows terminal passes them as one argument.
 fn quote_part_windows(part: &str) -> String {
+    let cleaned = command_safe_part(part);
+    let part = cleaned.as_str();
     let needs_quotes = part.is_empty()
         || part.chars().any(|c| {
             c.is_whitespace()
@@ -203,6 +227,8 @@ fn quote_part_windows(part: &str) -> String {
 /// single quotes escaped as `'\''`, which keeps spaces, quotes,
 /// backslashes, and expansions literal in `sh`-family shells.
 fn quote_part_posix(part: &str) -> String {
+    let cleaned = command_safe_part(part);
+    let part = cleaned.as_str();
     let bare = !part.is_empty()
         && part.bytes().all(|b| {
             b.is_ascii_alphanumeric()
@@ -300,7 +326,7 @@ pub fn build_agent_prompt(launch: &McpLaunch) -> String {
              Do not point a client at the main executable: it has no usable \
              stdin/stdout for stdio clients, and a configuration naming it \
              would only open the desktop window.\n",
-            note = launch.note,
+            note = prompt_safe(&launch.note),
             exe = server_exe_name(),
         );
     }
@@ -410,10 +436,10 @@ pub fn build_agent_prompt(launch: &McpLaunch) -> String {
          - Persian input is normalized automatically (ي/ی, ك/ک, ZWNJ, Persian and \
          Latin digits), so search with whatever spelling the user gives.\n\
          - Answer the user in Persian, and keep numbers exactly as the tools return them.\n",
-        command = launch.command,
-        args = launch.args.join(" "),
+        command = prompt_safe(&launch.command),
+        args = prompt_safe(&launch.args.join(" ")),
         command_line = launch.command_line(),
-        library = launch.library.to_string_lossy(),
+        library = prompt_safe(&launch.library.to_string_lossy()),
         opencode_add = launch.opencode_add_line(),
         claude_add = launch.claude_add_line(),
         opencode_note = opencode_note,
@@ -431,7 +457,7 @@ pub fn build_agent_prompt(launch: &McpLaunch) -> String {
 /// Shorter variant for clients that only need the registration lines.
 pub fn build_minimal_prompt(launch: &McpLaunch) -> String {
     if !launch.available {
-        return launch.note.clone();
+        return prompt_safe(&launch.note);
     }
     format!(
         "Register this local MCP server (stdio, no window, no network) as \
@@ -545,6 +571,14 @@ mod tests {
         // Terminal metacharacters trigger quoting.
         assert_eq!(quote_part_windows("R&D"), "\"R&D\"");
         assert_eq!(quote_part_windows("O'Brien"), "\"O'Brien\"");
+        // Control characters cannot split or steer the line: a
+        // newline becomes an underscore, never a second command.
+        assert_eq!(quote_part_windows("with\nnewline"), "with_newline");
+        assert_eq!(quote_part_windows("a\u{1b}b"), "a_b");
+        assert_eq!(
+            quote_part_windows("with space\nand\ttab"),
+            "\"with space_and\ttab\""
+        );
     }
 
     #[test]
@@ -567,6 +601,41 @@ mod tests {
         assert_eq!(quote_part_posix("$HOME"), "'$HOME'");
         assert_eq!(quote_part_posix("a;b"), "'a;b'");
         assert_eq!(quote_part_posix("a&b"), "'a&b'");
+        // Control characters become underscores rather than new
+        // lines in the pasted command.
+        assert_eq!(quote_part_posix("with\nnewline"), "with_newline");
+        assert_eq!(quote_part_posix("with space\retc"), "'with space_etc'");
+        assert_eq!(quote_part_posix("a\u{7f}b"), "a_b");
+    }
+
+    #[test]
+    fn prompt_neutralizes_controls_in_paths() {
+        let launch = McpLaunch {
+            command: "bad\ncommand.exe".to_string(),
+            args: vec!["--library".to_string(), "lib\r\ninjected".to_string()],
+            library: PathBuf::from("lib\r\ninjected"),
+            available: true,
+            note: String::new(),
+        };
+        let prompt = build_agent_prompt(&launch);
+        // Plain lines carry spaces where controls were, so no
+        // path can start a fresh prompt line.
+        assert!(!prompt.contains("bad\ncommand"));
+        assert!(!prompt.contains("lib\r\ninjected"));
+        assert!(prompt.contains("lib  injected"));
+        // JSON blocks still carry the exact values, escaped by
+        // serde as backslash sequences rather than real controls.
+        let cfg = build_mcp_config(&launch);
+        assert!(config_json(&cfg).contains(r"lib\r\ninjected"));
+        assert!(config_json(&cfg).contains(r"bad\ncommand.exe"));
+
+        let mut gone = sample_launch();
+        gone.available = false;
+        gone.note = "missing\nINJECTED".to_string();
+        let prompt = build_agent_prompt(&gone);
+        assert!(!prompt.contains("\nINJECTED"));
+        assert!(prompt.contains("missing INJECTED"));
+        assert!(prompt.contains(&prompt_safe(&gone.note)));
     }
 
     #[test]

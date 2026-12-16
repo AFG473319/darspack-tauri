@@ -479,6 +479,7 @@ const PACKAGE_IMPORT: ImportReport = {
   ],
   skipped: [{ name: 'جزوه فیزیک فصل ۲.pdf', duplicateOf: 'جزوه فیزیک فصل ۲.pdf' }],
   failed: ['کاربرگ شیمی.pdf'],
+  skippedPaths: ['linked-folder'],
 };
 
 const SHARED_PATH = 'C:\\Users\\Example\\Documents\\DarsPack Library';
