@@ -8,10 +8,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Tauri bundle identifier (must match `tauri.conf.json`).
 pub const APP_IDENTIFIER: &str = "io.github.afg473319.darspack";
@@ -22,8 +22,135 @@ pub const APP_IDENTIFIER: &str = "io.github.afg473319.darspack";
 /// already hold a different lock (for example the library-switch
 /// lock in `commands.rs`) take this one second, inside a single
 /// load or save, so lock order stays consistent and no path waits
-/// on itself.
+/// on itself. A cross-process lock file (below) is taken second,
+/// after this mutex, around the same read-modify-write cycles, so
+/// two processes writing settings cannot interleave either.
 static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
+
+/// How long a settings write waits for the cross-process lock file
+/// before giving up, and how old a lock file must be before it is
+/// treated as left behind by a process that no longer runs and
+/// broken. A normal write cycle takes milliseconds, so both bounds
+/// only matter when a writer died holding the lock.
+const SETTINGS_LOCK_WAIT: Duration = Duration::from_secs(10);
+const SETTINGS_LOCK_STALE_AFTER: Duration = Duration::from_secs(10);
+
+/// The cross-process settings lock: a file created with
+/// `create_new`, so exactly one writer holds it at a time across
+/// processes. The holder writes a unique token into the file;
+/// dropping the guard removes the file only while it still carries
+/// that token, so a stale break by another process can never make
+/// this guard delete a newer holder's lock file.
+struct SettingsFileGuard {
+    path: PathBuf,
+    token: String,
+}
+
+impl Drop for SettingsFileGuard {
+    fn drop(&mut self) {
+        if std::fs::read_to_string(&self.path).ok().as_deref() == Some(self.token.as_str()) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// True when a lock file modified at `modified` is older than the
+/// stale bound at `now`. A modification time in the future (clock
+/// skew) counts as fresh, never stale.
+fn settings_lock_is_stale(modified: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(modified)
+        .map(|age| age > SETTINGS_LOCK_STALE_AFTER)
+        .unwrap_or(false)
+}
+
+/// Take the cross-process settings lock for `config_dir`, waiting a
+/// bounded time for a live holder and breaking a lock file left
+/// behind by a writer that is gone. Callers keep the in-process
+/// settings mutex first and this lock second, everywhere.
+fn acquire_settings_file_lock(config_dir: &Path) -> Result<SettingsFileGuard, String> {
+    std::fs::create_dir_all(config_dir).map_err(|e| format!("خطا در ذخیره تنظیمات: {e}"))?;
+    let path = config_dir.join(".settings.lock");
+    let deadline = Instant::now() + SETTINGS_LOCK_WAIT;
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                let token = temp_suffix();
+                let _ = write!(file, "{token}");
+                let _ = file.flush();
+                return Ok(SettingsFileGuard { path, token });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let stale = std::fs::metadata(&path)
+                    .and_then(|md| md.modified())
+                    .map(|modified| settings_lock_is_stale(modified, SystemTime::now()))
+                    .unwrap_or(false);
+                if stale {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    return Err(
+                        "خطا در ذخیره تنظیمات: تنظیمات در جای دیگری در حال تغییر است؛ دوباره تلاش کن."
+                            .to_string(),
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(format!("خطا در ذخیره تنظیمات: {e}")),
+        }
+    }
+}
+
+/// True for a drive-letter or UNC spelling, which counts as already
+/// absolute for a stored path even when this build would not parse
+/// it as one. A stored value is machine data; this only keeps such
+/// a spelling from being rewritten as a relative path.
+fn looks_like_windows_absolute(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/'))
+        || text.starts_with("\\\\")
+}
+
+/// Collapse `.` and `..` segments of an already joined path,
+/// without touching the filesystem.
+fn collapse_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// The stored library path as written back: a relative stored value
+/// is resolved against the config folder (never the process current
+/// folder, which differs between launch styles) and stored in that
+/// absolute form. Blank and already-absolute spellings pass through
+/// unchanged.
+fn normalize_stored_library_path(config_dir: &Path, stored: &str) -> String {
+    if stored.trim().is_empty() {
+        return stored.to_string();
+    }
+    let path = PathBuf::from(stored);
+    if path.is_absolute() || looks_like_windows_absolute(stored) {
+        return stored.to_string();
+    }
+    collapse_lexical(&config_dir.join(&path))
+        .to_string_lossy()
+        .into_owned()
+}
 
 /// Counter making every temp file name unique within the process,
 /// even for back-to-back saves on different threads.
@@ -98,11 +225,16 @@ pub struct AppSettings {
 
 /// Best-effort recovery of the library folder from a damaged
 /// `settings.json` (for example one truncated mid-write): if the file
-/// still holds a readable `"libraryPath"` string naming a real folder,
-/// that folder wins over the default, instead of silently opening an
-/// empty default library. Only the library path is recovered; every
-/// other value falls back to its default.
-fn recovered_library_path(text: &str) -> Option<String> {
+/// still holds a readable `"libraryPath"` string, that folder wins
+/// over the default, instead of silently opening an empty default
+/// library. The recovered value passes through the same stored-path
+/// normalization as a parsed one (relative spellings resolve against
+/// the config folder), and it is kept even when the folder is
+/// currently missing, matching the valid-file explicit handling:
+/// resolution reports a named folder that is gone instead of quietly
+/// substituting another one. Only the library path is recovered;
+/// every other value falls back to its default.
+fn recovered_library_path(text: &str, config_dir: &Path) -> Option<String> {
     let key = "\"libraryPath\"";
     let rest = &text[text.find(key)? + key.len()..];
     let after = rest[rest.find(':')? + 1..].trim_start();
@@ -122,10 +254,10 @@ fn recovered_library_path(text: &str) -> Option<String> {
         return None;
     }
     let value = serde_json::from_str::<String>(&after[..=end]).ok()?;
-    if PathBuf::from(&value).is_dir() {
-        Some(value)
-    } else {
+    if value.trim().is_empty() {
         None
+    } else {
+        Some(normalize_stored_library_path(config_dir, &value))
     }
 }
 
@@ -156,7 +288,8 @@ impl AppSettings {
         };
         match serde_json::from_str::<Value>(&text) {
             Ok(Value::Object(map)) => AppSettings {
-                library_path: string_field(&map, "libraryPath"),
+                library_path: string_field(&map, "libraryPath")
+                    .map(|s| normalize_stored_library_path(config_dir, &s)),
                 detect_from_content: map
                     .get("detectFromContent")
                     .and_then(Value::as_bool)
@@ -165,11 +298,11 @@ impl AppSettings {
                 feedback_form_url: string_field(&map, "feedbackFormUrl"),
             },
             Ok(_) => AppSettings {
-                library_path: recovered_library_path(&text),
+                library_path: recovered_library_path(&text, config_dir),
                 ..AppSettings::default()
             },
             Err(_) => AppSettings {
-                library_path: recovered_library_path(&text),
+                library_path: recovered_library_path(&text, config_dir),
                 ..AppSettings::default()
             },
         }
@@ -177,16 +310,26 @@ impl AppSettings {
 
     /// Load, mutate, and save as one locked cycle, so two callers
     /// updating different fields cannot overwrite each other with
-    /// stale copies. The closure runs while the lock is held:
-    /// keep it to plain field changes, without calling `load` or
-    /// `save` inside (those take the same lock).
+    /// stale copies. The cycle holds the in-process settings lock
+    /// and then the cross-process lock file (see
+    /// `acquire_settings_file_lock`), so the same protection covers
+    /// writers in other processes. The closure runs while the locks
+    /// are held: keep it to plain field changes, without calling
+    /// `load` or `save` inside (those take the same locks). A
+    /// relative `library_path` set by the closure is stored in its
+    /// config-folder absolute form.
     pub fn update<F>(config_dir: &Path, mutate: F) -> Result<Self, String>
     where
         F: FnOnce(&mut Self),
     {
         let _guard = lock_settings();
+        let _file_guard = acquire_settings_file_lock(config_dir)?;
         let mut settings = Self::load_unlocked(config_dir);
         mutate(&mut settings);
+        if let Some(stored) = settings.library_path.clone() {
+            settings.library_path =
+                Some(normalize_stored_library_path(config_dir, &stored));
+        }
         settings.save_unlocked(config_dir)?;
         Ok(settings)
     }
@@ -195,8 +338,11 @@ impl AppSettings {
     /// flush it to disk, then rename over `settings.json`. A crash
     /// mid-write leaves the previous file intact instead of a torn
     /// one (a torn file would lose the configured library folder).
+    /// The write takes the same cross-process lock file as
+    /// `update`, after the in-process lock.
     pub fn save(&self, config_dir: &Path) -> Result<(), String> {
         let _guard = lock_settings();
+        let _file_guard = acquire_settings_file_lock(config_dir)?;
         self.save_unlocked(config_dir)
     }
 
@@ -251,9 +397,13 @@ impl AppSettings {
     /// The folder the app should open: the user's override when set,
     /// otherwise the platform default (`DarsPackTauriLibrary`). An
     /// override pointing at a file (not a folder) falls back to the
-    /// default, so a bad value can never brick every launch. A
-    /// relative override is made absolute against the current folder,
-    /// so the same library resolves no matter how often it is read.
+    /// default, so a bad value can never brick every launch. Stored
+    /// relative overrides are already resolved against the config
+    /// folder by `load`/`update` (see
+    /// `normalize_stored_library_path`), so the same library resolves
+    /// the same way in every process; a relative value built directly
+    /// in memory is made absolute against the current folder here as
+    /// a fallback.
     pub fn effective_library_path(&self) -> PathBuf {
         match &self.library_path {
             Some(p) if !p.trim().is_empty() => {
@@ -462,12 +612,92 @@ mod tests {
         });
         let loaded = AppSettings::load(&dir);
         assert!(loaded.detect_from_content);
+        // Relative stored values load in config-folder absolute form.
         let library = loaded.library_path.unwrap_or_default();
-        assert!(library.starts_with("lib-"), "unexpected value: {library}");
+        assert!(library.contains("lib-"), "unexpected value: {library}");
         for entry in std::fs::read_dir(&dir).unwrap() {
             let name = entry.unwrap().file_name().to_string_lossy().into_owned();
             assert!(!name.contains(".tmp-"), "temp settings file left behind: {name}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_resolves_a_relative_stored_path_against_the_config_dir() {
+        let dir = temp_dir("relative-stored");
+        std::fs::write(dir.join("settings.json"), "{\"libraryPath\": \"my-library\"}")
+            .unwrap();
+        let loaded = AppSettings::load(&dir);
+        let expected = dir.join("my-library");
+        assert_eq!(
+            loaded.library_path.as_deref(),
+            Some(expected.to_string_lossy().as_ref())
+        );
+        assert_eq!(loaded.effective_library_path(), expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_recovers_a_missing_folder_from_damaged_settings() {
+        let dir = temp_dir("damaged-missing");
+        let missing = dir.join("gone-library");
+        let quoted = serde_json::to_string(&missing.to_string_lossy().into_owned()).unwrap();
+        let damaged = format!("{{\"libraryPath\": {quoted}, \"detectFromContent\": tru");
+        std::fs::write(dir.join("settings.json"), damaged).unwrap();
+        let loaded = AppSettings::load(&dir);
+        assert_eq!(
+            loaded.library_path.as_deref(),
+            Some(missing.to_string_lossy().as_ref())
+        );
+        assert!(!missing.exists(), "recovery creates nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_stores_a_relative_library_path_in_absolute_form() {
+        let dir = temp_dir("update-relative");
+        let updated = AppSettings::update(&dir, |s| {
+            s.library_path = Some("some/relative-library".to_string());
+        })
+        .unwrap();
+        let expected = dir.join("some").join("relative-library");
+        assert_eq!(updated.library_path, Some(expected.to_string_lossy().into_owned()));
+        let loaded = AppSettings::load(&dir);
+        assert_eq!(loaded.library_path, updated.library_path);
+        assert!(
+            !dir.join(".settings.lock").exists(),
+            "lock file left behind after update"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drive_letter_spelling_is_kept_as_already_absolute() {
+        let dir = PathBuf::from("config");
+        assert_eq!(
+            normalize_stored_library_path(&dir, r"C:\somewhere\library"),
+            r"C:\somewhere\library"
+        );
+        assert_eq!(
+            normalize_stored_library_path(&dir, r"\\server\share\library"),
+            r"\\server\share\library"
+        );
+    }
+
+    #[test]
+    fn stale_lock_detection_uses_the_age_bound() {
+        let now = SystemTime::now();
+        assert!(settings_lock_is_stale(
+            now - Duration::from_secs(30),
+            now
+        ));
+        assert!(!settings_lock_is_stale(
+            now - Duration::from_secs(1),
+            now
+        ));
+        assert!(!settings_lock_is_stale(
+            now + Duration::from_secs(30),
+            now
+        ));
     }
 }

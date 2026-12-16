@@ -70,7 +70,8 @@ def main() -> None:
         )
 
     if len(sys.argv) > 1:
-        tag = sys.argv[1].lstrip("v")
+        # Strip exactly one leading "v": "vv1.2.3" is not a valid tag.
+        tag = sys.argv[1][1:] if sys.argv[1].startswith("v") else sys.argv[1]
         tag_match = TAG_RE.match(tag)
         if tag_match is None or tag_match.group(1) != conf_version:
             fail(f"tag version {tag} does not match {conf_version}")

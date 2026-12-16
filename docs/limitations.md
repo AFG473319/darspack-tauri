@@ -19,7 +19,12 @@ Honest list, updated whenever a real flaw is found.
 - **Opening a file uses a temporary copy.** Each open copies the stored
   file into a fresh folder under the system temp directory and hands
   that copy to the OS viewer, so a viewer saving in place cannot change
-  the library master. The app does not remove those per-open copies.
+  the library master. Per-open folders under the app's temp root are
+  removed best-effort once they are more than seven days old (a later
+  open runs the sweep); a stored copy that is itself a symlink is
+  refused instead of opened. Files with executable, script, or
+  active-content names (HTML, SVG, XML, Flash-era SWF, and similar)
+  open only after an explicit confirmation.
 - **Availability flags refresh on demand.** Removing or restoring a
   stored file outside the app is picked up for a given row by a
   single-row lookup or metadata save, by LAN search results that
@@ -66,10 +71,39 @@ Honest list, updated whenever a real flaw is found.
   in the browser preview it can only report an import attempt.
 - **Frontend preferences** (theme family/mode, language, font size) live
   in webview `localStorage`, not in the catalog's `settings.json` yet.
-- **No lockfiles committed.** CI installs with `npm install` (floating
-  versions within the recorded ranges) until `package-lock.json` and
-  `Cargo.lock` are committed and CI switches to frozen installs.
-- **`cargo fmt` / `clippy` are not gates yet.**
+- **No lockfiles committed.** The workflows already install in frozen
+  form when the lockfiles are present (`npm ci`, `cargo --locked` for
+  the direct cargo steps); while `package-lock.json` and `Cargo.lock`
+  are absent they fall back to resolving from the recorded version
+  ranges, and the Tauri bundler steps resolve Cargo dependencies
+  themselves either way.
+- **`cargo fmt` is reported but not yet a gate** (non-blocking step in
+  the check jobs), and `clippy` runs without `-D warnings`. Neither
+  fails a build yet.
+- **Stored relative library paths resolve against the config folder.**
+  A relative `libraryPath` value in `settings.json` is read relative
+  to the folder holding `settings.json` (and stored back in that
+  absolute form on the next settings update), never relative to the
+  process current folder, so the desktop app and the sidecar binary
+  agree regardless of launch directory. A path passed directly to
+  the sidecar binary is resolved by that binary's own rules.
+- **An explicit library folder without a catalog is refused.** When
+  settings name a folder that exists, holds other content, and has
+  no `catalog.db`, opening fails with a clear error instead of
+  creating a fresh empty catalog there. An explicit empty folder
+  still becomes a library on first open, and the default folder
+  keeps its create-on-open behaviour.
+- **Settings writes are locked across processes.** Read-modify-write
+  cycles hold an in-process lock plus a lock file in the config
+  folder (bounded wait; a lock file older than ten seconds is treated
+  as left behind and broken), then replace `settings.json` through a
+  sibling temp file. A damaged settings file yields the same library
+  folder on every surface: a readable `libraryPath` string is
+  recovered the same way whether the file parses or not, and only
+  the missing-folder error is specific to opening.
+- **Export and backup destinations inside the library are refused**,
+  as is a restore destination inside the current library folder.
+  Feedback drafts are capped at 1 MiB of serialized JSON.
 - **Jalali date display** in the UI uses the webview's built-in
   `Intl` Persian calendar. The Rust core's school-year helper uses the
   arithmetic 33-year leap cycle (exact for the current era; anchors
