@@ -150,7 +150,7 @@ export default function LibraryScreen({
     } else if (subjectFilter !== 'all') {
       prepared = prepared.filter((p) => p.file.subjectId === Number(subjectFilter));
     }
-    let rows: LibraryFile[] = debouncedQuery.trim()
+    const rows: LibraryFile[] = debouncedQuery.trim()
       ? filterPreparedFiles(prepared, debouncedQuery)
       : prepared.map((p) => p.file);
     const sorted = [...rows];
