@@ -32,6 +32,24 @@ const MAX_MANIFEST_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_CATALOG_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_FEEDBACK_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RESTORED_MEMBER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Whole-archive ceilings, applied to the declared (uncompressed)
+/// sizes before any member is extracted, and again cumulatively
+/// while streaming, so a small archive cannot expand without bound.
+const MAX_PACKAGE_MEMBERS: usize = 100_000;
+const MAX_MANIFEST_ENTRIES: usize = 100_000;
+const MAX_PACKAGE_TOTAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+/// Manifest metadata ceilings (characters unless noted). Values past
+/// a ceiling are rejected per entry instead of being stored, listed,
+/// or rendered at arbitrary length.
+const MAX_ENTRY_NAME_CHARS: usize = 512;
+const MAX_ENTRY_PATH_CHARS: usize = 1024;
+const MAX_SUBJECT_CHARS: usize = 120;
+const MAX_SCHOOL_YEAR_CHARS: usize = 32;
+const MAX_KIND_CHARS: usize = 64;
+const MAX_TAGS_PER_ENTRY: usize = 64;
+const MAX_TAG_CHARS: usize = 100;
+/// Bounded retries when claiming a stored destination name.
+const MAX_CLAIM_ATTEMPTS: usize = 8;
 const FEEDBACK_MEMBER_NAMES: [&str; 3] = [
     "feedback.jsonl",
     "feedback_pending.json",
@@ -118,6 +136,128 @@ fn unique_temp_suffix() -> String {
 fn is_safe_files_member(name: &str) -> bool {
     name.strip_prefix("files/")
         .map_or(false, is_plain_stored_name)
+}
+
+/// Member names and declared sizes of an archive, checked against
+/// the whole-archive ceilings before any extraction: member count,
+/// cumulative uncompressed size, and duplicate member names. The
+/// error text is a plain problem description for callers to wrap.
+fn checked_member_names(
+    archive: &mut zip::ZipArchive<std::fs::File>,
+) -> Result<(Vec<String>, HashMap<String, u64>), String> {
+    if archive.len() > MAX_PACKAGE_MEMBERS {
+        return Err("بسته بیش از حد مجاز عضو دارد".to_string());
+    }
+    let mut names: Vec<String> = Vec::with_capacity(archive.len());
+    let mut sizes: HashMap<String, u64> = HashMap::new();
+    let mut total: u64 = 0;
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        total = total.saturating_add(entry.size());
+        if total > MAX_PACKAGE_TOTAL_BYTES {
+            return Err("اندازه‌ی مجموع اعضای بسته بیش از حد مجاز است".to_string());
+        }
+        let name = entry.name().to_string();
+        let size = entry.size();
+        drop(entry);
+        if sizes.insert(name.clone(), size).is_some() {
+            return Err(format!("عضو تکراری در بسته: {name}"));
+        }
+        names.push(name);
+    }
+    Ok((names, sizes))
+}
+
+fn manifest_entry_over_bound(entry: &ManifestEntry) -> bool {
+    entry.name.chars().count() > MAX_ENTRY_NAME_CHARS
+        || entry.path.chars().count() > MAX_ENTRY_PATH_CHARS
+        || entry
+            .subject
+            .as_deref()
+            .map_or(false, |s| s.chars().count() > MAX_SUBJECT_CHARS)
+        || entry
+            .school_year
+            .as_deref()
+            .map_or(false, |s| s.chars().count() > MAX_SCHOOL_YEAR_CHARS)
+        || entry
+            .kind
+            .as_deref()
+            .map_or(false, |s| s.chars().count() > MAX_KIND_CHARS)
+        || entry.tags.len() > MAX_TAGS_PER_ENTRY
+        || entry
+            .tags
+            .iter()
+            .any(|t| t.chars().count() > MAX_TAG_CHARS)
+}
+
+fn verify_entry_over_bound(entry: &serde_json::Value) -> bool {
+    let over = |key: &str, max: usize| {
+        entry
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map_or(false, |s| s.chars().count() > max)
+    };
+    if over("name", MAX_ENTRY_NAME_CHARS)
+        || over("path", MAX_ENTRY_PATH_CHARS)
+        || over("subject", MAX_SUBJECT_CHARS)
+        || over("school_year", MAX_SCHOOL_YEAR_CHARS)
+        || over("kind", MAX_KIND_CHARS)
+    {
+        return true;
+    }
+    match entry.get("tags").and_then(|t| t.as_array()) {
+        Some(tags) => {
+            tags.len() > MAX_TAGS_PER_ENTRY
+                || tags.iter().any(|t| {
+                    t.as_str()
+                        .map_or(false, |s| s.chars().count() > MAX_TAG_CHARS)
+                })
+        }
+        None => false,
+    }
+}
+
+/// Extract the `catalog.db` member to a private temp file and check
+/// that it parses as a catalog of the expected shape and schema
+/// version. Returns a problem description, or `None` when the
+/// member is absent or acceptable. The temp file is removed on
+/// every path.
+fn catalog_member_problem(archive: &mut zip::ZipArchive<std::fs::File>) -> Option<String> {
+    let mut member = archive.by_name("catalog.db").ok()?;
+    if member.size() > MAX_CATALOG_BYTES {
+        return Some("catalog.db در بسته بیش از اندازه‌ی مجاز است".to_string());
+    }
+    let temp_path = std::env::temp_dir().join(format!(
+        ".darspack-catcheck-{}.db",
+        unique_temp_suffix()
+    ));
+    let result = (|| -> Result<(), String> {
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .map_err(err_text)?;
+        copy_capped(&mut member, &mut out, MAX_CATALOG_BYTES)?;
+        drop(out);
+        let conn = db::open_existing(&temp_path).map_err(|e| e.to_string())?;
+        db::validate_expected_columns(&conn)
+    })();
+    drop(member);
+    let _ = std::fs::remove_file(&temp_path);
+    let _ = std::fs::remove_file(format!("{}-wal", temp_path.to_string_lossy()));
+    let _ = std::fs::remove_file(format!("{}-shm", temp_path.to_string_lossy()));
+    result
+        .err()
+        .map(|e| format!("catalog.db در بسته معتبر نیست: {e}"))
+}
+
+/// Best-effort flush of a directory entry after a claim inside it.
+fn sync_parent_dir(path: &Path) {
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
 }
 
 fn is_known_extra_member(name: &str) -> bool {
@@ -402,6 +542,7 @@ pub fn export_package(
         skip_missing,
         &[],
         false,
+        Vec::new(),
     )
 }
 
@@ -414,10 +555,14 @@ fn export_with_extras(
     skip_missing: bool,
     extras: &[(String, ExtraSource)],
     sync_catalog_hashes: bool,
+    extra_missing: Vec<String>,
 ) -> Result<ExportInfo, String> {
     let entries = fetch_entries(conn, file_ids)?;
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent).map_err(err_text)?;
+    }
+    if out_path.symlink_metadata().is_ok() {
+        return Err(err_text("فایل مقصد از قبل وجود دارد"));
     }
     let stem = out_path
         .file_stem()
@@ -455,10 +600,20 @@ fn export_with_extras(
                 )));
             }
             let src = files_dir.join(&row.stored_name);
-            if !src.is_file() {
+            let is_link = std::fs::symlink_metadata(&src)
+                .map(|md| md.file_type().is_symlink())
+                .unwrap_or(false);
+            if is_link || !src.is_file() {
                 if skip_missing {
                     missing.push(row.entry.name.clone());
                     continue;
+                }
+                if is_link {
+                    return Err(format!(
+                        "فایل پیوند است و در بسته کپی نمی‌شود: {} ({})",
+                        src.to_string_lossy(),
+                        row.entry.name
+                    ));
                 }
                 return Err(format!(
                     "فایل روی دیسک نیست: {} ({})",
@@ -534,6 +689,15 @@ fn export_with_extras(
             match source {
                 ExtraSource::Bytes(bytes) => writer.write_all(bytes).map_err(err_text)?,
                 ExtraSource::File(path) => {
+                    let is_link = std::fs::symlink_metadata(path)
+                        .map(|md| md.file_type().is_symlink())
+                        .unwrap_or(false);
+                    if is_link {
+                        return Err(err_text(format!(
+                            "فایل پیوند است و در بسته کپی نمی‌شود: {}",
+                            path.to_string_lossy()
+                        )));
+                    }
                     let mut extra_file =
                         std::fs::File::open(path).map_err(err_text)?;
                     std::io::copy(&mut extra_file, &mut writer).map_err(err_text)?;
@@ -541,7 +705,8 @@ fn export_with_extras(
             };
         }
 
-        writer.finish().map_err(err_text)?;
+        let finished = writer.finish().map_err(err_text)?;
+        finished.sync_all().map_err(err_text)?;
         Ok((manifest_bytes.into_bytes(), missing, manifest.files.len()))
     })();
 
@@ -552,10 +717,25 @@ fn export_with_extras(
             return Err(e);
         }
     };
-    if let Err(e) = std::fs::rename(&tmp_path, out_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err_text(e));
+    // Claim the destination without overwriting: the staged file
+    // is hard-linked into place, so an existing destination is
+    // never replaced, whatever appears there after the early check.
+    match std::fs::hard_link(&tmp_path, out_path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err_text("فایل مقصد از قبل وجود دارد"));
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err_text(e));
+        }
     }
+    sync_parent_dir(out_path);
+    let mut missing = missing;
+    missing.extend(extra_missing);
     Ok(ExportInfo {
         path: out_path.to_string_lossy().into_owned(),
         count,
@@ -563,16 +743,6 @@ fn export_with_extras(
         missing_count: missing.len(),
         missing,
     })
-}
-
-fn member_names(archive: &mut zip::ZipArchive<std::fs::File>) -> Vec<String> {
-    let mut names = Vec::new();
-    for i in 0..archive.len() {
-        if let Ok(entry) = archive.by_index(i) {
-            names.push(entry.name().to_string());
-        }
-    }
-    names
 }
 
 /// Check a package against its manifest: missing / size / SHA-256.
@@ -590,7 +760,15 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
         Ok(a) => a,
         Err(_) => return invalid(),
     };
-    let names = member_names(&mut archive);
+    let (names, member_sizes) = match checked_member_names(&mut archive) {
+        Ok(v) => v,
+        Err(p) => {
+            return VerifyReport {
+                ok: false,
+                problems: vec![p],
+            }
+        }
+    };
     let name_set: HashSet<String> = names.iter().cloned().collect();
 
     // Manifest payload + protective size guard, like the Python app.
@@ -648,6 +826,12 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
             problems: vec!["فهرست فایل‌ها در manifest.json معتبر نیست".to_string()],
         };
     };
+    if files.len() > MAX_MANIFEST_ENTRIES {
+        return VerifyReport {
+            ok: false,
+            problems: vec!["فهرست فایل‌ها در manifest.json بیش از حد مجاز است".to_string()],
+        };
+    }
 
     let mut problems: Vec<String> = Vec::new();
     let mut listed: HashSet<String> = HashSet::new();
@@ -670,6 +854,10 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
         listed.insert(arc.to_string());
         if !is_safe_files_member(arc) {
             problems.push(format!("نام مسیر ناامن است: {name} ({arc})"));
+            continue;
+        }
+        if verify_entry_over_bound(entry) {
+            problems.push(format!("فراداده‌ی رکورد بیش از حد مجاز است: {name}"));
             continue;
         }
         if !name_set.contains(arc) {
@@ -727,6 +915,35 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
         }
     }
 
+    // Backup members, when present, are validated in their own
+    // right: catalog shape, trash member safety, feedback sizes.
+    // A plain package simply has none of them.
+    for name in &names {
+        let declared = member_sizes.get(name).copied().unwrap_or(0);
+        if name == "catalog.db" {
+            if declared > MAX_CATALOG_BYTES {
+                problems.push("catalog.db در بسته بیش از اندازه‌ی مجاز است".to_string());
+            }
+        } else if FEEDBACK_MEMBER_NAMES.contains(&name.as_str()) {
+            if declared > MAX_FEEDBACK_BYTES {
+                problems.push(format!("{name} در بسته بیش از اندازه‌ی مجاز است"));
+            }
+        } else if let Some(rest) = name.strip_prefix("files/.trash/") {
+            if !is_plain_stored_name(rest) {
+                problems.push(format!("نام عضو ناامن است: {name}"));
+            }
+        } else if let Some(rest) = name.strip_prefix("files/.trash_meta/") {
+            if !is_plain_stored_name(rest) {
+                problems.push(format!("نام عضو ناامن است: {name}"));
+            }
+        }
+    }
+    if name_set.contains("catalog.db") {
+        if let Some(p) = catalog_member_problem(&mut archive) {
+            problems.push(p);
+        }
+    }
+
     let mut extras: Vec<String> = names
         .into_iter()
         .filter(|n| {
@@ -767,6 +984,9 @@ fn read_manifest_entries(zip_path: &Path) -> Result<Vec<ManifestEntry>, String> 
     let Some(files) = value.get("files").and_then(|f| f.as_array()) else {
         return Err("فهرست فایل‌ها در manifest.json معتبر نیست".to_string());
     };
+    if files.len() > MAX_MANIFEST_ENTRIES {
+        return Err("فهرست فایل‌ها در manifest.json بیش از حد مجاز است".to_string());
+    }
 
     let clean_number = |v: Option<&serde_json::Value>| -> Option<i64> {
         let v = v?;
@@ -855,6 +1075,17 @@ pub fn import_package(
     let entries = read_manifest_entries(zip_path)?;
     let file = std::fs::File::open(zip_path).map_err(err_text)?;
     let mut archive = zip::ZipArchive::new(file).map_err(err_text)?;
+    // Whole-archive ceilings from the declared sizes, checked
+    // before anything is extracted or stored.
+    checked_member_names(&mut archive).map_err(err_text)?;
+    let declared_total: u64 = entries
+        .iter()
+        .filter(|e| e.size >= 0)
+        .map(|e| e.size as u64)
+        .fold(0u64, |a, b| a.saturating_add(b));
+    if declared_total > MAX_PACKAGE_TOTAL_BYTES {
+        return Err(err_text("اندازه‌ی مجموع فایل‌های بسته بیش از حد مجاز است"));
+    }
 
     let active = {
         let mut stmt = conn
@@ -871,24 +1102,31 @@ pub fn import_package(
     let learned = crate::core::suggest::load_learned_hints(conn).map_err(err_text)?;
 
     std::fs::create_dir_all(files_dir).map_err(err_text)?;
-    let tx = conn.transaction().map_err(err_text)?;
     let mut report = ImportReport::default();
-    // Stored files moved in during the transaction. If a later step
-    // aborts the whole import, the transaction rolls back and these
-    // paths are removed, so no file is left without a catalog row.
-    let mut moved_files: Vec<PathBuf> = Vec::new();
+    // Each file is committed on its own (see the claim loop below),
+    // so a failure removes only that attempt's temp and claimed
+    // paths and is reported per file.
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut extracted_total: u64 = 0;
 
     for entry in entries {
         let original_name = entry.name.clone();
         if entry.path.is_empty()
             || entry.size < 0
+            || manifest_entry_over_bound(&entry)
+            || !is_safe_files_member(&entry.path)
             || has_blocked_extension(&original_name)
             || has_blocked_extension(&entry.path)
+            || !seen_paths.insert(entry.path.clone())
         {
             report.failed.push(original_name);
             continue;
         }
         let declared_size = u64::try_from(entry.size).unwrap_or(u64::MAX);
+        if declared_size > MAX_PACKAGE_TOTAL_BYTES.saturating_sub(extracted_total) {
+            report.failed.push(original_name);
+            continue;
+        }
         let tmp_path = files_dir.join(format!(".imp_pkg_tmp_{}", unique_temp_suffix()));
         let extract_result = (|| -> Result<(String, i64), String> {
             let mut member = archive
@@ -920,71 +1158,8 @@ pub fn import_package(
             continue;
         }
 
-        let existing: Option<String> = match tx
-            .query_row(
-                "SELECT original_name FROM files WHERE sha256 = ?1 LIMIT 1",
-                params![sha],
-                |r| r.get(0),
-            )
-            .optional()
-        {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp_path);
-                for p in &moved_files {
-                    let _ = std::fs::remove_file(p);
-                }
-                return Err(err_text(e));
-            }
-        };
-        if let Some(duplicate_of) = existing {
-            let _ = std::fs::remove_file(&tmp_path);
-            if let Err(e) = tx.execute(
-                "INSERT INTO import_skips(ts, sha256, size_bytes, original_name) \
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![now_iso(), sha, written, original_name],
-            ) {
-                for p in &moved_files {
-                    let _ = std::fs::remove_file(p);
-                }
-                return Err(err_text(e));
-            }
-            report.skipped.push(SkippedDuplicate {
-                name: original_name,
-                duplicate_of,
-            });
-            continue;
-        }
-
-        // Above both the catalog maximum and every numeric file
-        // prefix on disk: a plain max(id)+1 can reuse a deleted
-        // id whose orphan file still sits at the generated name.
-        let id: i64 = match next_free_file_id(&tx, files_dir) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp_path);
-                for p in &moved_files {
-                    let _ = std::fs::remove_file(p);
-                }
-                return Err(e);
-            }
-        };
-        let ext = sanitized_extension(&original_name);
-        let stored_name = format!("{id:06}{ext}");
-        let stored_path = files_dir.join(&stored_name);
-        if stored_path.exists() {
-            // Defense in depth: never overwrite a file that
-            // appeared at the target after the id was allocated.
-            let _ = std::fs::remove_file(&tmp_path);
-            report.failed.push(original_name);
-            continue;
-        }
-        if std::fs::rename(&tmp_path, &stored_path).is_err() {
-            let _ = std::fs::remove_file(&tmp_path);
-            report.failed.push(original_name);
-            continue;
-        }
-        moved_files.push(stored_path);
+        extracted_total =
+            extracted_total.saturating_add(u64::try_from(written).unwrap_or(0));
 
         let entry_kind = entry
             .kind
@@ -993,10 +1168,12 @@ pub fn import_package(
             .map(str::to_string);
         // Merge order (like the Python app): manifest values win, then
         // confident content detection, then the filename heuristic.
+        // Computed from the temp file before any transaction, so no
+        // lock is held across a sample-text read.
         let stem = super::suggest::stem_of(&original_name);
         let base = super::suggest::suggest_from_filename(stem, &active, &learned);
         let det = if detect {
-            let sample = super::detect::sample_text(&files_dir.join(&stored_name));
+            let sample = super::detect::sample_text(&tmp_path);
             super::detect::detect(&sample, stem, &active)
         } else {
             super::detect::Detection::default()
@@ -1035,54 +1212,174 @@ pub fn import_package(
             } else {
                 (base.subject.clone(), None, None)
             };
-        let inserted = tx.execute(
-            "INSERT INTO files(id, stored_name, original_name, name_norm, size_bytes, \
-             sha256, imported_at, subject_id, chapter, lesson, school_year, kind, \
-             note, available) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?11, '', 1)",
-            params![
-                id,
-                stored_name,
-                original_name,
-                match_key(&original_name),
-                written,
-                sha,
-                now_iso(),
-                final_chapter,
-                final_lesson,
-                entry.school_year,
-                final_kind,
-            ],
-        );
-        if inserted.is_err() {
-            let _ = std::fs::remove_file(files_dir.join(&stored_name));
-            report.failed.push(original_name);
-            continue;
-        }
 
-        report.imported.push(ImportSuggestion {
-            file_id: id,
-            subject: suggestion_subject,
-            chapter: final_chapter,
-            lesson: final_lesson,
-            kind: final_kind,
-            tags: entry.tags.clone(),
-            subject_confidence: suggestion_confidence,
-            source: suggestion_source,
-        });
+        // Short allocating transaction: duplicate decision plus id
+        // allocation above both the catalog maximum and every
+        // numeric file prefix on disk. No row is written here, so
+        // nothing stands in for the file across the claim below; a
+        // concurrent import that took the same id is settled by
+        // the destination claim, not by overwriting.
+        enum ClaimOutcome {
+            Claimed(i64, String, PathBuf),
+            Duplicate(String),
+            Failed,
+        }
+        let ext = sanitized_extension(&original_name);
+        let mut outcome = ClaimOutcome::Failed;
+        for _attempt in 0..MAX_CLAIM_ATTEMPTS {
+            let decision = (|| -> Result<Result<i64, String>, String> {
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(err_text)?;
+                let existing: Option<String> = tx
+                    .query_row(
+                        "SELECT original_name FROM files WHERE sha256 = ?1 LIMIT 1",
+                        params![sha],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(err_text)?;
+                if let Some(name) = existing {
+                    tx.execute(
+                        "INSERT INTO import_skips(ts, sha256, size_bytes, original_name) \
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![now_iso(), sha, written, original_name],
+                    )
+                    .map_err(err_text)?;
+                    tx.commit().map_err(err_text)?;
+                    return Ok(Err(name));
+                }
+                let id = next_free_file_id(&tx, files_dir)?;
+                tx.commit().map_err(err_text)?;
+                Ok(Ok(id))
+            })();
+            let id = match decision {
+                Err(_) => break,
+                Ok(Err(dup)) => {
+                    outcome = ClaimOutcome::Duplicate(dup);
+                    break;
+                }
+                Ok(Ok(id)) => id,
+            };
+            let stored_name = format!("{id:06}{ext}");
+            let dest_path = files_dir.join(&stored_name);
+            // Claim the destination without overwriting: only the
+            // attempt that links the name owns the path.
+            match std::fs::hard_link(&tmp_path, &dest_path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    outcome = ClaimOutcome::Claimed(id, stored_name, dest_path);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => break,
+            }
+        }
+        let (id, stored_name, dest_path) = match outcome {
+            ClaimOutcome::Claimed(id, name, path) => (id, name, path),
+            ClaimOutcome::Duplicate(duplicate_of) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                report.skipped.push(SkippedDuplicate {
+                    name: original_name,
+                    duplicate_of,
+                });
+                continue;
+            }
+            ClaimOutcome::Failed => {
+                let _ = std::fs::remove_file(&tmp_path);
+                report.failed.push(original_name);
+                continue;
+            }
+        };
+
+        // Short inserting transaction: the duplicate check runs
+        // again under the write lock, so two concurrent imports
+        // of the same bytes cannot both insert. On any failure
+        // here only this attempt's claimed path is removed.
+        let insert_outcome = (|| -> Result<Option<String>, String> {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(err_text)?;
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT original_name FROM files WHERE sha256 = ?1 LIMIT 1",
+                    params![sha],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(err_text)?;
+            if let Some(name) = existing {
+                tx.execute(
+                    "INSERT INTO import_skips(ts, sha256, size_bytes, original_name) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![now_iso(), sha, written, original_name],
+                )
+                .map_err(err_text)?;
+                tx.commit().map_err(err_text)?;
+                return Ok(Some(name));
+            }
+            tx.execute(
+                "INSERT INTO files(id, stored_name, original_name, name_norm, size_bytes, \
+                 sha256, imported_at, subject_id, chapter, lesson, school_year, kind, \
+                 note, available) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?11, '', 1)",
+                params![
+                    id,
+                    stored_name,
+                    original_name,
+                    match_key(&original_name),
+                    written,
+                    sha,
+                    now_iso(),
+                    final_chapter,
+                    final_lesson,
+                    entry.school_year,
+                    final_kind,
+                ],
+            )
+            .map_err(err_text)?;
+            tx.commit().map_err(err_text)?;
+            Ok(None)
+        })();
+        match insert_outcome {
+            Ok(None) => {
+                report.imported.push(ImportSuggestion {
+                    file_id: id,
+                    subject: suggestion_subject,
+                    chapter: final_chapter,
+                    lesson: final_lesson,
+                    kind: final_kind,
+                    tags: entry.tags.clone(),
+                    subject_confidence: suggestion_confidence,
+                    source: suggestion_source,
+                });
+            }
+            Ok(Some(duplicate_of)) => {
+                let _ = std::fs::remove_file(&dest_path);
+                report.skipped.push(SkippedDuplicate {
+                    name: original_name,
+                    duplicate_of,
+                });
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&dest_path);
+                report.failed.push(original_name);
+            }
+        }
     }
 
-    if let Err(e) = db::log(&tx, "import_package", &format!("{} files", report.imported.len())) {
-        for p in &moved_files {
-            let _ = std::fs::remove_file(p);
+    // Rows are committed per file above, so a logging failure
+    // after any change does not undo them; it is an error only
+    // when nothing was imported or skipped.
+    let log_result = db::log(
+        conn,
+        "import_package",
+        &format!("{} files", report.imported.len()),
+    );
+    if let Err(e) = log_result {
+        if report.imported.is_empty() && report.skipped.is_empty() {
+            return Err(err_text(e));
         }
-        return Err(err_text(e));
-    }
-    if let Err(e) = tx.commit() {
-        for p in &moved_files {
-            let _ = std::fs::remove_file(p);
-        }
-        return Err(err_text(e));
     }
     Ok(report)
 }
@@ -1110,41 +1407,45 @@ const RESTORE_GUIDE: &str = r#"بازگردانی پشتیبان درس‌پک �
 "#;
 
 /// Add the plain-named regular files of one flat folder as extra
-/// members. Linked folders are not entered and linked folders are
-/// skipped as entries; a link to a regular file is copied as content.
+/// members. Linked folders are not entered, linked entries are
+/// never copied as content, and anything present but not shipped
+/// is reported in `missing` instead of being dropped silently.
 fn push_flat_folder_extras(
     disk_dir: &Path,
     arc_prefix: &str,
     extras: &mut Vec<(String, ExtraSource)>,
+    missing: &mut Vec<String>,
 ) {
     let Ok(md) = std::fs::symlink_metadata(disk_dir) else {
         return;
     };
+    let arc_dir = arc_prefix.trim_end_matches('/').to_string();
     if md.file_type().is_symlink() || !md.is_dir() {
+        missing.push(arc_dir);
         return;
     }
     let Ok(read) = std::fs::read_dir(disk_dir) else {
+        missing.push(arc_dir);
         return;
     };
     let mut entries: Vec<_> = read.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in &entries {
         let name = entry.file_name().to_string_lossy().into_owned();
+        let arc = format!("{arc_prefix}{name}");
         if !is_plain_stored_name(&name) {
+            missing.push(arc);
             continue;
         }
         let Ok(file_type) = entry.file_type() else {
+            missing.push(arc);
             continue;
         };
-        let is_regular = file_type.is_file()
-            || (file_type.is_symlink() && entry.path().is_file());
-        if !is_regular {
+        if !file_type.is_file() {
+            missing.push(arc);
             continue;
         }
-        extras.push((
-            format!("{arc_prefix}{name}"),
-            ExtraSource::File(entry.path()),
-        ));
+        extras.push((arc, ExtraSource::File(entry.path())));
     }
 }
 
@@ -1160,11 +1461,27 @@ fn push_flat_folder_extras(
 /// the catalog before the snapshot.
 pub fn backup_library(lib: &Library, out_path: &Path) -> Result<ExportInfo, String> {
     let files_dir = lib.root().join("files");
-    let snapshot = std::env::temp_dir().join(format!(
-        "darspack-snapshot-{}.db",
-        unique_temp_suffix()
-    ));
-    let _ = std::fs::remove_file(&snapshot);
+    // The snapshot lives in a freshly claimed directory inside the
+    // library folder (never in a shared temp location), and the
+    // directory is removed on every path below. Claiming by
+    // creating the directory reserves the name atomically; the
+    // snapshot file itself is created inside it by VACUUM INTO.
+    std::fs::create_dir_all(lib.root()).map_err(err_text)?;
+    let mut snapshot: Option<PathBuf> = None;
+    for _attempt in 0..16 {
+        let dir = lib
+            .root()
+            .join(format!(".darspack-snapshot-{}", unique_temp_suffix()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                snapshot = Some(dir.join("snapshot.db"));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(err_text(e)),
+        }
+    }
+    let snapshot = snapshot.ok_or_else(|| err_text("نام موقت برای عکس فهرست گرفته نشد"))?;
 
     let snapshot_result = (|| -> Result<ExportInfo, String> {
         {
@@ -1192,22 +1509,27 @@ pub fn backup_library(lib: &Library, out_path: &Path) -> Result<ExportInfo, Stri
                 ExtraSource::Bytes(RESTORE_GUIDE.as_bytes().to_vec()),
             ),
         ];
+        let mut missing_extras: Vec<String> = Vec::new();
         push_flat_folder_extras(
             &files_dir.join(".trash"),
             "files/.trash/",
             &mut extras,
+            &mut missing_extras,
         );
         push_flat_folder_extras(
             &files_dir.join(".trash_meta"),
             "files/.trash_meta/",
             &mut extras,
+            &mut missing_extras,
         );
         for name in FEEDBACK_MEMBER_NAMES {
             let path = lib.root().join(name);
-            if let Ok(md) = std::fs::symlink_metadata(&path) {
-                if md.is_file() {
+            match std::fs::symlink_metadata(&path) {
+                Ok(md) if md.is_file() => {
                     extras.push((name.to_string(), ExtraSource::File(path)));
                 }
+                Ok(_) => missing_extras.push(name.to_string()),
+                Err(_) => {}
             }
         }
         export_with_extras(
@@ -1219,12 +1541,13 @@ pub fn backup_library(lib: &Library, out_path: &Path) -> Result<ExportInfo, Stri
             true,
             &extras,
             true,
+            missing_extras,
         )
     })();
 
-    let _ = std::fs::remove_file(&snapshot);
-    let _ = std::fs::remove_file(format!("{}-wal", snapshot.to_string_lossy()));
-    let _ = std::fs::remove_file(format!("{}-shm", snapshot.to_string_lossy()));
+    if let Some(dir) = snapshot.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
     snapshot_result
 }
 
@@ -1233,7 +1556,9 @@ pub fn backup_library(lib: &Library, out_path: &Path) -> Result<ExportInfo, Stri
 /// are accepted only in known shapes (`catalog.db`, plain single
 /// components under `files/`, trash members, feedback files); any
 /// other shape aborts the restore and removes what was extracted.
-/// The caller points the app's library setting at the result.
+/// A package without a `catalog.db` member is refused before the
+/// destination is touched. The caller points the app's library
+/// setting at the result.
 /// Returns how many library files were extracted.
 pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String> {
     fn cleanup_dest(dest_dir: &Path, dest_existed: bool) {
@@ -1249,6 +1574,21 @@ pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
     }
     fn unsafe_err(name: &str) -> String {
         format!("مسیر ناامن در بسته: {name}")
+    }
+
+    // Pre-flight, before the destination is touched: the archive
+    // must respect the whole-archive ceilings and must carry a
+    // catalog member. A plain package has no catalog to restore,
+    // so switching to its folder would open an empty library.
+    {
+        let file = std::fs::File::open(zip_path).map_err(err_text)?;
+        let mut archive = zip::ZipArchive::new(file).map_err(err_text)?;
+        let (names, _sizes) = checked_member_names(&mut archive).map_err(err_text)?;
+        if !names.iter().any(|n| n == "catalog.db") {
+            return Err(err_text(
+                "این فایل یک بسته‌ی معمولی است و catalog.db ندارد؛ فقط پشتیبان کامل کتابخانه بازیابی می‌شود",
+            ));
+        }
     }
 
     let report = verify_package(zip_path);
@@ -1283,6 +1623,7 @@ pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
         manifest_sizes
             .get(name)
             .and_then(|s| u64::try_from(*s).ok())
+            .map(|s| s.min(MAX_RESTORED_MEMBER_BYTES))
             .unwrap_or(MAX_RESTORED_MEMBER_BYTES)
     };
 
@@ -1301,6 +1642,7 @@ pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
         }
     };
     let mut count = 0usize;
+    let mut restored_total: u64 = 0;
     for i in 0..archive.len() {
         let mut entry = match archive.by_index(i) {
             Ok(e) => e,
@@ -1371,7 +1713,8 @@ pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
                 cleanup_dest(dest_dir, dest_existed);
                 return Err(unsafe_err(&name));
             };
-        if entry.size() > cap {
+        let effective_cap = cap.min(MAX_PACKAGE_TOTAL_BYTES.saturating_sub(restored_total));
+        if entry.size() > effective_cap {
             cleanup_dest(dest_dir, dest_existed);
             return Err(err_text("عضو پشتیبان از اندازه‌ی مجاز بزرگ‌تر است"));
         }
@@ -1392,10 +1735,15 @@ pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
                 return Err(err_text(e));
             }
         };
-        if copy_capped(&mut entry, &mut out, cap).is_err() {
-            drop(out);
-            cleanup_dest(dest_dir, dest_existed);
-            return Err("استخراج پشتیبان ناموفق بود".to_string());
+        match copy_capped(&mut entry, &mut out, effective_cap) {
+            Ok(written_now) => {
+                restored_total = restored_total.saturating_add(written_now);
+            }
+            Err(_) => {
+                drop(out);
+                cleanup_dest(dest_dir, dest_existed);
+                return Err("استخراج پشتیبان ناموفق بود".to_string());
+            }
         }
         if is_library_file {
             count += 1;
@@ -1953,6 +2301,296 @@ mod tests {
             .unwrap();
         assert_eq!(sha, sha256_hex(&drift_bytes));
         assert_eq!(size, drift_bytes.len() as i64);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn restore_refuses_plain_package_without_catalog() {
+        let (base, _lib, _conn) = setup("plainrestore");
+        let data = b"plain-bytes".to_vec();
+        let zip_path = base.join("plain.zip");
+        write_package_zip(
+            &zip_path,
+            &[("files/001 - note.txt".to_string(), data.clone())],
+            serde_json::json!([package_entry(
+                "note.txt",
+                "files/001 - note.txt",
+                &data,
+                None,
+                None
+            )]),
+        );
+        // The plain package itself verifies, but it is not a backup.
+        assert!(verify_package(&zip_path).ok);
+        let dest = base.join("restored");
+        let err = restore_backup(&zip_path, &dest).unwrap_err();
+        assert!(err.contains("catalog.db"), "err: {err}");
+        assert!(!dest.exists(), "destination must stay untouched");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn verify_flags_corrupt_catalog_member() {
+        let (base, _lib, _conn) = setup("badcatalog");
+        let zip_path = base.join("badcat.zip");
+        write_package_zip(
+            &zip_path,
+            &[("catalog.db".to_string(), b"not a database".to_vec())],
+            serde_json::json!([]),
+        );
+        let report = verify_package(&zip_path);
+        assert!(!report.ok);
+        assert!(
+            report.problems.iter().any(|p| p.contains("catalog.db")),
+            "problems: {:?}", report.problems
+        );
+        let dest = base.join("restored");
+        assert!(restore_backup(&zip_path, &dest).is_err());
+        assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn restore_refuses_newer_catalog_before_touching_dest() {
+        let (base, lib, _conn) = setup("newercat");
+        let catalog_copy = base.join("newer.db");
+        std::fs::copy(lib.root().join("catalog.db"), &catalog_copy).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&catalog_copy).unwrap();
+            conn.execute_batch(&format!(
+                "PRAGMA user_version = {};",
+                super::super::db::SCHEMA_VERSION + 97
+            ))
+            .unwrap();
+        }
+        let catalog_bytes = std::fs::read(&catalog_copy).unwrap();
+        let zip_path = base.join("newer.zip");
+        write_package_zip(
+            &zip_path,
+            &[("catalog.db".to_string(), catalog_bytes)],
+            serde_json::json!([]),
+        );
+        let dest = base.join("restored");
+        let err = restore_backup(&zip_path, &dest).unwrap_err();
+        assert!(err.contains("catalog.db"), "err: {err}");
+        assert!(!dest.exists(), "destination must stay untouched");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_total_cap_and_duplicate_path_refused() {
+        let (base, _lib, _conn) = setup("totalcap");
+        let lib2 = Library::new(base.join("library2"));
+        let mut conn2 = lib2.connect().unwrap();
+        let data = b"some-bytes".to_vec();
+
+        // Declared total past the ceiling: refused before extraction.
+        let big_zip = base.join("big.zip");
+        write_package_zip(
+            &big_zip,
+            &[("files/001 - a.txt".to_string(), data.clone())],
+            serde_json::json!([package_entry(
+                "a.txt",
+                "files/001 - a.txt",
+                &data,
+                None,
+                Some(MAX_PACKAGE_TOTAL_BYTES as i64 + 1),
+            )]),
+        );
+        assert!(
+            import_package(&mut conn2, &lib2.root().join("files"), &big_zip, false).is_err()
+        );
+        assert_eq!(lib2.summary(&conn2).unwrap().total, 0);
+
+        // Duplicate manifest path: first imports, second fails.
+        let dup_zip = base.join("dup.zip");
+        write_package_zip(
+            &dup_zip,
+            &[("files/001 - a.txt".to_string(), data.clone())],
+            serde_json::json!([
+                package_entry("a.txt", "files/001 - a.txt", &data, None, None),
+                package_entry("b.txt", "files/001 - a.txt", &data, None, None),
+            ]),
+        );
+        let report = import_package(
+            &mut conn2,
+            &lib2.root().join("files"),
+            &dup_zip,
+            false,
+        )
+        .unwrap();
+        assert_eq!(report.imported.len(), 1);
+        assert_eq!(report.failed, vec!["b.txt".to_string()]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn export_never_overwrites_existing_destination() {
+        let (base, lib, conn) = setup("nooverwrite");
+        let files = lib.list_files(&conn).unwrap();
+        let ids: Vec<i64> = files.iter().map(|f| f.id).collect();
+        let zip_path = base.join("pkg.zip");
+        std::fs::write(&zip_path, b"sentinel").unwrap();
+        let result = export_package(
+            &conn,
+            &lib.root().join("files"),
+            &ids,
+            &zip_path,
+            false,
+            false,
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&zip_path).unwrap(), b"sentinel");
+
+        let backup_path = base.join("backup.zip");
+        std::fs::write(&backup_path, b"sentinel").unwrap();
+        assert!(backup_library(&lib, &backup_path).is_err());
+        assert_eq!(std::fs::read(&backup_path).unwrap(), b"sentinel");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_traversal_entry_path_goes_to_failed() {
+        let (base, _lib, _conn) = setup("traversalentry");
+        let lib2 = Library::new(base.join("library2"));
+        let mut conn2 = lib2.connect().unwrap();
+        let data = b"evil-bytes".to_vec();
+        let zip_path = base.join("evil.zip");
+        write_package_zip(
+            &zip_path,
+            &[("files/sub/evil.txt".to_string(), data.clone())],
+            serde_json::json!([package_entry(
+                "evil.txt",
+                "files/sub/evil.txt",
+                &data,
+                None,
+                None
+            )]),
+        );
+        let report = import_package(
+            &mut conn2,
+            &lib2.root().join("files"),
+            &zip_path,
+            false,
+        )
+        .unwrap();
+        assert_eq!(report.failed, vec!["evil.txt".to_string()]);
+        assert!(report.imported.is_empty());
+        assert!(!lib2.root().join("files").join("sub").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn oversized_manifest_metadata_is_rejected() {
+        let (base, _lib, _conn) = setup("bigmeta");
+        let lib2 = Library::new(base.join("library2"));
+        let mut conn2 = lib2.connect().unwrap();
+        let data = b"meta-bytes".to_vec();
+
+        let mut entry = package_entry("note.txt", "files/001 - note.txt", &data, None, None);
+        entry["subject"] = serde_json::json!("س".repeat(MAX_SUBJECT_CHARS + 1));
+        let zip_path = base.join("meta.zip");
+        write_package_zip(
+            &zip_path,
+            &[("files/001 - note.txt".to_string(), data.clone())],
+            serde_json::json!([entry]),
+        );
+        let report = import_package(
+            &mut conn2,
+            &lib2.root().join("files"),
+            &zip_path,
+            false,
+        )
+        .unwrap();
+        assert_eq!(report.failed, vec!["note.txt".to_string()]);
+        assert!(report.imported.is_empty());
+        assert!(!verify_package(&zip_path).ok);
+
+        let long_name = format!("{}.txt", "a".repeat(MAX_ENTRY_NAME_CHARS));
+        let zip_path2 = base.join("meta2.zip");
+        write_package_zip(
+            &zip_path2,
+            &[("files/001 - note.txt".to_string(), data.clone())],
+            serde_json::json!([package_entry(
+                &long_name, "files/001 - note.txt", &data, None, None
+            )]),
+        );
+        let report2 = import_package(
+            &mut conn2,
+            &lib2.root().join("files"),
+            &zip_path2,
+            false,
+        )
+        .unwrap();
+        assert_eq!(report2.failed, vec![long_name]);
+        assert!(report2.imported.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_claim_failure_leaves_existing_destination_intact() {
+        let (base, _lib, _conn) = setup("claimfail");
+        let lib2 = Library::new(base.join("library2"));
+        let mut conn2 = lib2.connect().unwrap();
+        // A directory at the first generated stored name: claiming
+        // it must fail (with bounded retries) without removing or
+        // overwriting what is already there.
+        std::fs::create_dir_all(lib2.root().join("files").join("000001.txt")).unwrap();
+        let data = b"note-body".to_vec();
+        let zip_path = base.join("note.zip");
+        write_package_zip(
+            &zip_path,
+            &[("files/001 - note.txt".to_string(), data.clone())],
+            serde_json::json!([package_entry(
+                "note.txt",
+                "files/001 - note.txt",
+                &data,
+                None,
+                None
+            )]),
+        );
+        let report = import_package(
+            &mut conn2,
+            &lib2.root().join("files"),
+            &zip_path,
+            false,
+        )
+        .unwrap();
+        assert_eq!(report.failed, vec!["note.txt".to_string()]);
+        assert!(report.imported.is_empty());
+        assert!(lib2.root().join("files").join("000001.txt").is_dir());
+        for entry in std::fs::read_dir(lib2.root().join("files")).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(!name.starts_with(".imp_pkg_tmp_"), "leftover temp: {name}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn backup_reports_missing_extras() {
+        let (base, lib, _conn) = setup("missingextras");
+        // A directory where a trash file would be, and a directory
+        // where a feedback file would be: neither can ship, and
+        // both must be reported instead of dropped silently.
+        std::fs::create_dir_all(
+            lib.root()
+                .join("files")
+                .join(".trash")
+                .join("000009.pdf"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(lib.root().join("feedback.jsonl")).unwrap();
+        let backup_path = base.join("backup.zip");
+        let info = backup_library(&lib, &backup_path).unwrap();
+        assert!(
+            info.missing.iter().any(|m| m == "files/.trash/000009.pdf"),
+            "missing: {:?}", info.missing
+        );
+        assert!(
+            info.missing.iter().any(|m| m == "feedback.jsonl"),
+            "missing: {:?}", info.missing
+        );
+        assert_eq!(info.missing_count, info.missing.len());
         let _ = std::fs::remove_dir_all(&base);
     }
 }
