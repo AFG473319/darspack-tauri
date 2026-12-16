@@ -2109,13 +2109,15 @@ mod tests {
     }
 
     #[test]
-    fn import_rename_failure_cleans_up() {
+    fn import_skips_directory_at_first_generated_name() {
         let (base, _lib, _conn) = setup("renamefail");
         let lib2 = Library::new(base.join("library2"));
         let mut conn2 = lib2.connect().unwrap();
-        // The generated stored name for the first row, as a folder,
-        // makes the final rename fail.
-        std::fs::create_dir_all(lib2.root().join("files").join("000001.txt")).unwrap();
+        // A directory at the first generated stored name must not
+        // wedge the import: allocation moves past it, the folder
+        // itself stays untouched, and no temp file is left behind.
+        let blocking = lib2.root().join("files").join("000001.txt");
+        std::fs::create_dir_all(&blocking).unwrap();
         let data = b"note-body".to_vec();
         let zip_path = base.join("note.zip");
         write_package_zip(
@@ -2136,9 +2138,11 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(report.failed, vec!["note.txt".to_string()]);
-        assert!(report.imported.is_empty());
-        assert_eq!(lib2.summary(&conn2).unwrap().total, 0);
+        assert!(report.failed.is_empty(), "failed: {:?}", report.failed);
+        assert_eq!(report.imported.len(), 1);
+        assert_eq!(report.imported[0].file_id, 2);
+        assert_eq!(lib2.summary(&conn2).unwrap().total, 1);
+        assert!(blocking.is_dir(), "the blocking directory must stay");
         for entry in std::fs::read_dir(lib2.root().join("files")).unwrap().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             assert!(!name.starts_with(".imp_pkg_tmp_"), "leftover temp: {name}");
@@ -2528,14 +2532,15 @@ mod tests {
     }
 
     #[test]
-    fn import_claim_failure_leaves_existing_destination_intact() {
+    fn import_leaves_blocking_directory_intact() {
         let (base, _lib, _conn) = setup("claimfail");
         let lib2 = Library::new(base.join("library2"));
         let mut conn2 = lib2.connect().unwrap();
-        // A directory at the first generated stored name: claiming
-        // it must fail (with bounded retries) without removing or
-        // overwriting what is already there.
-        std::fs::create_dir_all(lib2.root().join("files").join("000001.txt")).unwrap();
+        // A directory at the first generated stored name: the
+        // import claims a later name instead, and what is already
+        // there is neither removed nor overwritten.
+        let blocking = lib2.root().join("files").join("000001.txt");
+        std::fs::create_dir_all(&blocking).unwrap();
         let data = b"note-body".to_vec();
         let zip_path = base.join("note.zip");
         write_package_zip(
@@ -2556,9 +2561,15 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(report.failed, vec!["note.txt".to_string()]);
-        assert!(report.imported.is_empty());
-        assert!(lib2.root().join("files").join("000001.txt").is_dir());
+        assert!(report.failed.is_empty(), "failed: {:?}", report.failed);
+        assert_eq!(report.imported.len(), 1);
+        assert_eq!(report.imported[0].file_id, 2);
+        assert!(blocking.is_dir());
+        assert_eq!(
+            std::fs::read_dir(&blocking).unwrap().count(),
+            0,
+            "the blocking directory must stay empty and untouched"
+        );
         for entry in std::fs::read_dir(lib2.root().join("files")).unwrap().flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             assert!(!name.starts_with(".imp_pkg_tmp_"), "leftover temp: {name}");

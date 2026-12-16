@@ -240,7 +240,16 @@ pub fn open_existing_readwrite(db_path: &Path) -> Result<Connection, String> {
 /// created or altered.
 pub fn init_schema(conn: &mut Connection) -> Result<(), String> {
     check_schema_version(conn)?;
-    conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+    if let Err(batch_err) = conn.execute_batch(SCHEMA) {
+        // A catalog missing a column the schema batch references
+        // (an index on files(sha256), say) stops the batch with a
+        // raw SQL message. When missing columns are the cause,
+        // name them instead; otherwise surface the batch error.
+        if let Err(validation_err) = validate_expected_columns(conn) {
+            return Err(validation_err);
+        }
+        return Err(batch_err.to_string());
+    }
     migrate(conn)?;
     // After creation and migration, the catalog must carry every
     // expected column before any caller trusts it.
