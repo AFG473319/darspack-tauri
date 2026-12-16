@@ -15,6 +15,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { currentSchoolYear } from './format';
 import { latinDigits, matchKey } from './normalize';
+import { normalizeImportReport } from './import-report';
 import { SAMPLE_FILES, type SampleFile } from './sample';
 import type { PreviewScene, ScriptedCommand, ScriptedSuggestion } from './preview-scenes';
 import type {
@@ -516,16 +517,18 @@ export async function importPickedFiles(
     if (!picked) return null;
     const paths = Array.isArray(picked) ? picked : [picked];
     if (!paths.length) return null;
-    return invoke<ImportReport>('import_files', {
-      paths,
-      schoolYear: schoolYear || null,
-    });
+    return normalizeImportReport(
+      await invoke<Partial<ImportReport>>('import_files', {
+        paths,
+        schoolYear: schoolYear || null,
+      }),
+    );
   }
 
   const scene = await scripted('importPickedFiles');
   const picked = await pickFiles(mode, scene);
   if (!picked.length) return null;
-  const report: ImportReport = { imported: [], skipped: [], failed: [] };
+  const report: ImportReport = { imported: [], skipped: [], failed: [], skippedPaths: [] };
   for (const file of picked) {
     try {
       const sha = file.digest ?? (await sha256Hex(await file.read()));
@@ -649,11 +652,13 @@ export async function importPackagePicked(): Promise<ImportReport | null> {
     const scene = await scripted('importPackagePicked');
     const picked = await pickFiles('files', scene);
     if (!picked.length) return null;
-    return scene?.packageImport ?? { imported: [], skipped: [], failed: [picked[0].name] };
+    return normalizeImportReport(
+      scene?.packageImport ?? { imported: [], skipped: [], failed: [picked[0].name] },
+    );
   }
   const zipPath = firstPicked(await openDialog({ multiple: false, filters: ZIP_FILTER }));
   if (!zipPath) return null;
-  return invoke<ImportReport>('import_package', { zipPath });
+  return normalizeImportReport(await invoke<Partial<ImportReport>>('import_package', { zipPath }));
 }
 
 /** Export a full-library backup ZIP (catalog snapshot included). */
@@ -688,9 +693,11 @@ export async function setDetectFromContent(value: boolean): Promise<boolean> {
 
 /** Import an explicit list of paths (used by drag-drop in the webview). */
 export async function importPaths(paths: string[]): Promise<ImportReport> {
-  if (!IS_TAURI) return { imported: [], skipped: [], failed: paths.map((p) => p.split(/[\\/]/).pop() ?? p) };
+  if (!IS_TAURI) return { imported: [], skipped: [], failed: paths.map((p) => p.split(/[\\/]/).pop() ?? p), skippedPaths: [] };
   const yearLabel = currentSchoolYear();
-  return invoke<ImportReport>('import_files', { paths, schoolYear: yearLabel || null });
+  return normalizeImportReport(
+    await invoke<Partial<ImportReport>>('import_files', { paths, schoolYear: yearLabel || null }),
+  );
 }
 
 /** Listen for files dropped on the webview; resolves to an unlisten fn. */

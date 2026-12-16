@@ -1,8 +1,8 @@
 // Package verify report (بررسی بسته): the exact missing/corrupt/extra
 // list from the core verifier. Verification never repairs anything —
 // the recipient decides what to do.
-import { motion } from 'motion/react';
 import Icon from './Icon';
+import { Modal } from './ui';
 import type { Strings } from '../i18n';
 import type { VerifyReport } from '../lib/types';
 
@@ -16,25 +16,7 @@ export default function VerifyModal({
   onClose: () => void;
 }) {
   return (
-    <motion.div
-      className="modal-backdrop"
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      exit={{ opacity: 0 }}
-      onClick={onClose}
-      role="dialog"
-      aria-modal="true"
-      aria-label={t.verifyPackage}
-    >
-      <motion.div
-        className="modal-panel"
-        style={{ width: 'min(30rem, 94vw)' }}
-        initial={{ opacity: 0, y: 10, scale: 0.985 }}
-        animate={{ opacity: 1, y: 0, scale: 1 }}
-        exit={{ opacity: 0, y: 6, scale: 0.99 }}
-        transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
-        onClick={(e) => e.stopPropagation()}
-      >
+    <Modal label={t.verifyPackage} onClose={onClose} style={{ width: 'min(30rem, 94vw)' }}>
         <div className="modal-head">
           <h2 className="modal-title">{t.verifyPackage}</h2>
         </div>
@@ -76,7 +58,6 @@ export default function VerifyModal({
             {t.close}
           </button>
         </div>
-      </motion.div>
-    </motion.div>
+    </Modal>
   );
 }

@@ -8,7 +8,7 @@
 import { useMemo, useState } from 'react';
 import { motion } from 'motion/react';
 import Icon from './Icon';
-import { KindTile } from './ui';
+import { KindTile, Modal } from './ui';
 import SubjectField from './SubjectField';
 import { KINDS } from '../theme';
 import { errorMessage, type SaveFailure } from '../lib/sequential-save';
@@ -32,10 +32,13 @@ type RowState = {
 
 export type ImportReviewItem = { file: LibraryFile; suggestion: ImportSuggestion };
 
+const SKIPPED_PATHS_SHOWN = 20;
+
 export default function ImportReviewModal({
   t,
   items,
   skipped,
+  skippedPaths,
   failed,
   subjects,
   onClose,
@@ -44,6 +47,7 @@ export default function ImportReviewModal({
   t: Strings;
   items: ImportReviewItem[];
   skipped: SkippedDuplicate[];
+  skippedPaths: string[];
   failed: string[];
   subjects: SubjectCount[];
   onClose: () => void;
@@ -83,6 +87,34 @@ export default function ImportReviewModal({
     }
     return names;
   }, [subjects, items]);
+
+  // A row is dirty when it differs from the pre-fill it opened with.
+  const dirty = items.some(({ file, suggestion }) => {
+    const row = rows[file.id];
+    if (!row) return false;
+    return (
+      row.subject !== (suggestion.subject ?? '') ||
+      row.chapter !==
+        (suggestion.chapter != null
+          ? String(suggestion.chapter)
+          : file.chapter != null
+            ? String(file.chapter)
+            : '') ||
+      row.lesson !==
+        (suggestion.lesson != null
+          ? String(suggestion.lesson)
+          : file.lesson != null
+            ? String(file.lesson)
+            : '') ||
+      row.kind !== (suggestion.kind ?? file.kind ?? 'سایر')
+    );
+  });
+
+  const requestClose = (): void => {
+    if (saving) return;
+    if (dirty && !window.confirm(t.discardChanges)) return;
+    onClose();
+  };
 
   const patchRow = (id: number, patch: Partial<RowState>): void => {
     setRows((prev) => ({ ...prev, [id]: { ...prev[id], ...patch } }));
@@ -139,24 +171,13 @@ export default function ImportReviewModal({
   };
 
   return (
-    <motion.div
-      className="modal-backdrop"
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      exit={{ opacity: 0 }}
-      onClick={onClose}
-      role="dialog"
-      aria-modal="true"
-      aria-label={t.importReviewTitle}
+    <Modal
+      label={t.importReviewTitle}
+      onClose={onClose}
+      saving={saving}
+      dirty={dirty}
+      discardConfirm={t.discardChanges}
     >
-      <motion.div
-        className="modal-panel"
-        initial={{ opacity: 0, y: 10, scale: 0.985 }}
-        animate={{ opacity: 1, y: 0, scale: 1 }}
-        exit={{ opacity: 0, y: 6, scale: 0.99 }}
-        transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
-        onClick={(e) => e.stopPropagation()}
-      >
         <div className="modal-head">
           <h2 className="modal-title">{t.importReviewTitle}</h2>
           <p className="modal-sub">{t.importReviewHint}</p>
@@ -176,8 +197,24 @@ export default function ImportReviewModal({
               ))}
             </div>
           )}
+          {skippedPaths.length > 0 && (
+            <div className="flag-box" style={{ marginTop: skipped.length ? '0.8rem' : 0 }}>
+              <div className="flag-box-title">
+                <Icon name="triangle-alert" size={15} />
+                {t.skippedPathsTitle}
+              </div>
+              {skippedPaths.slice(0, SKIPPED_PATHS_SHOWN).map((path, i) => (
+                <p key={`${path}-${i}`} dir="auto">
+                  <bdi>{path}</bdi>
+                </p>
+              ))}
+              {skippedPaths.length > SKIPPED_PATHS_SHOWN && (
+                <p>+{skippedPaths.length - SKIPPED_PATHS_SHOWN} {t.skippedPathsMore}</p>
+              )}
+            </div>
+          )}
           {failed.length > 0 && (
-            <div className="flag-box flag-box-conflict" style={{ marginTop: skipped.length ? '0.8rem' : 0 }}>
+            <div className="flag-box flag-box-conflict" style={{ marginTop: skipped.length || skippedPaths.length ? '0.8rem' : 0 }}>
               <div className="flag-box-title">
                 <Icon name="triangle-alert" size={15} />
                 {t.failedTitle}
@@ -281,7 +318,7 @@ export default function ImportReviewModal({
         </div>
 
         <div className="modal-foot">
-          <button type="button" className="btn btn-ghost" onClick={onClose} disabled={saving}>
+          <button type="button" className="btn btn-ghost" onClick={requestClose} disabled={saving}>
             {t.later}
           </button>
           <motion.button
@@ -293,7 +330,6 @@ export default function ImportReviewModal({
             {saving ? t.saving : t.saveAll}
           </motion.button>
         </div>
-      </motion.div>
-    </motion.div>
+    </Modal>
   );
 }

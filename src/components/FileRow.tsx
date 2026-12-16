@@ -8,7 +8,7 @@
 // right order.
 import { Fragment, useEffect, useRef, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import Icon from './Icon';
-import { KindTile, FlagBadges } from './ui';
+import { KindTile, FlagBadges, MissingBadge } from './ui';
 import { persianDigits } from '../lib/normalize';
 import { formatSize, formatDateJalali } from '../lib/format';
 import type { LibraryFile } from '../lib/types';
@@ -126,6 +126,7 @@ export default function FileRow({
         </span>
         <span className="row-side">
           <FlagBadges file={file} t={t} />
+          {!file.available && <MissingBadge t={t} />}
         </span>
       </button>
     </li>

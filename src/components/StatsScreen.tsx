@@ -25,12 +25,39 @@ export default function StatsScreen({
   t,
   fa,
   stats,
+  loadError = '',
+  onRetry,
 }: {
   t: Strings;
   fa: boolean;
   stats: LibraryStats | null;
+  loadError?: string;
+  onRetry?: () => void;
 }) {
   const { kindColors } = useTheme();
+
+  if (!stats && loadError) {
+    return (
+      <div className="screen-pad">
+        <h1 className="screen-title">{t.statsTitle}</h1>
+        <div className="error-card">
+          <span className="error-icon">
+            <Icon name="triangle-alert" size={26} />
+          </span>
+          <h2>{t.loadErrorTitle}</h2>
+          <p className="mono" dir="auto">
+            {loadError}
+          </p>
+          {onRetry && (
+            <button type="button" className="btn btn-primary" onClick={onRetry}>
+              <Icon name="refresh-cw" size={16} />
+              {t.retry}
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   if (!stats) {
     return (
@@ -49,6 +76,22 @@ export default function StatsScreen({
   return (
     <div className="screen-pad">
       <h1 className="screen-title">{t.statsTitle}</h1>
+
+      {loadError && (
+        <div className="flag-box flag-box-warn" role="alert" style={{ marginTop: 0 }}>
+          <div className="flag-box-title">
+            <Icon name="triangle-alert" size={15} />
+            {t.staleDataNotice}
+          </div>
+          <p className="mono" dir="auto">{loadError}</p>
+          {onRetry && (
+            <button type="button" className="btn btn-ghost btn-sm" onClick={onRetry}>
+              <Icon name="refresh-cw" size={14} />
+              {t.retry}
+            </button>
+          )}
+        </div>
+      )}
 
       <div className="stat-row">
         <StatCard label={t.filesCount}>{formatCount(stats.fileCount, fa)}</StatCard>

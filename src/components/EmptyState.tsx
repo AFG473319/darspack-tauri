@@ -11,11 +11,13 @@ export default function EmptyState({
   onSeed,
   seeding,
   onAddFiles,
+  busy = false,
 }: {
   t: Strings;
   onSeed: () => void;
   seeding: boolean;
   onAddFiles: () => void;
+  busy?: boolean;
 }) {
   return (
     <div className="empty-state">
@@ -31,7 +33,7 @@ export default function EmptyState({
       <p className="empty-body">{t.emptyBody}</p>
 
       <div className="empty-actions">
-        <button type="button" className="btn btn-primary btn-hero" onClick={onAddFiles}>
+        <button type="button" className="btn btn-primary btn-hero" onClick={onAddFiles} disabled={busy} aria-busy={busy || undefined}>
           <Icon name="upload" size={18} />
           {t.addFiles}
         </button>

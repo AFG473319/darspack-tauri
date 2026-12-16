@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import Icon from './Icon';
+import { Modal } from './ui';
 import * as api from '../lib/api';
 import { formatRemaining } from '../lib/format';
 import type { Strings } from '../i18n';
@@ -49,6 +50,9 @@ export default function ShareModal({
   const busyRef = useRef(false);
   const mountedRef = useRef(false);
   const inFlightRef = useRef(false);
+  // Bumped by every explicit start/stop; a poll that began before the
+  // bump carries an older snapshot and must not overwrite the result.
+  const actionSeqRef = useRef(0);
   const copyTimerRef = useRef<number | null>(null);
   const onLanChangeRef = useRef(onLanChange);
 
@@ -74,11 +78,13 @@ export default function ShareModal({
   const refreshStatus = useCallback(async (): Promise<void> => {
     if (inFlightRef.current) return;
     inFlightRef.current = true;
+    const startedAtAction = actionSeqRef.current;
     try {
       const next = await api.lanStatus();
       // An explicit start/stop already in flight owns the status; a
       // poll resolving during it may carry an outdated snapshot.
       if (!mountedRef.current || busyRef.current) return;
+      if (actionSeqRef.current !== startedAtAction) return;
       const prev = infoRef.current;
       if (prev !== null && isSameLanInfo(prev, next)) return;
       infoRef.current = next;
@@ -98,10 +104,11 @@ export default function ShareModal({
 
   useEffect(() => {
     let cancelled = false;
+    const startedAtAction = actionSeqRef.current;
     api
       .lanStatus()
       .then((v) => {
-        if (!cancelled) setInfo(v);
+        if (!cancelled && actionSeqRef.current === startedAtAction) setInfo(v);
       })
       .catch((e: unknown) => {
         if (!cancelled) setError(e instanceof Error ? e.message : String(e));
@@ -131,6 +138,7 @@ export default function ShareModal({
   }, [expiredNow, refreshStatus]);
 
   const run = async (fn: () => Promise<LanInfo>): Promise<void> => {
+    actionSeqRef.current += 1;
     busyRef.current = true;
     setBusy(true);
     setError('');
@@ -188,25 +196,12 @@ export default function ShareModal({
   );
 
   return (
-    <motion.div
-      className="modal-backdrop"
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      exit={{ opacity: 0 }}
-      onClick={onClose}
-      role="dialog"
-      aria-modal="true"
-      aria-label={t.shareTitle}
+    <Modal
+      label={t.shareTitle}
+      onClose={onClose}
+      saving={busy}
+      style={{ width: 'min(34rem, 94vw)' }}
     >
-      <motion.div
-        className="modal-panel"
-        style={{ width: 'min(34rem, 94vw)' }}
-        initial={{ opacity: 0, y: 10, scale: 0.985 }}
-        animate={{ opacity: 1, y: 0, scale: 1 }}
-        exit={{ opacity: 0, y: 6, scale: 0.99 }}
-        transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
-        onClick={(e) => e.stopPropagation()}
-      >
         <div className="modal-head">
           <h2 className="modal-title">{t.shareTitle}</h2>
           <p className="modal-sub">{t.shareHint}</p>
@@ -302,11 +297,10 @@ export default function ShareModal({
               {t.shareStop}
             </button>
           )}
-          <button type="button" className="btn btn-ghost" onClick={onClose}>
+          <button type="button" className="btn btn-ghost" onClick={onClose} disabled={busy}>
             {t.close}
           </button>
         </div>
-      </motion.div>
-    </motion.div>
+    </Modal>
   );
 }

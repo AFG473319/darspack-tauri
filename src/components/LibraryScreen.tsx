@@ -12,7 +12,7 @@ import { useTheme } from '../lib/theme-context';
 import { KINDS } from '../theme';
 import { persianDigits } from '../lib/normalize';
 import { formatCount, formatSize } from '../lib/format';
-import { fileMatchesSearch } from '../lib/search';
+import { buildSearchIndex, filterPreparedFiles } from '../lib/search';
 import { duplicateSelectionIds } from '../lib/selection';
 import type { Strings } from '../i18n';
 import type {
@@ -54,6 +54,7 @@ export default function LibraryScreen({
   setSortKey,
   onDropFiles,
   nativeDragOver = false,
+  busy = false,
 }: {
   t: Strings;
   fa: boolean;
@@ -82,6 +83,8 @@ export default function LibraryScreen({
   setSortKey: (s: SortKey) => void;
   onDropFiles: (files: File[]) => Promise<void>;
   nativeDragOver?: boolean;
+  /** A package/import operation is running; its triggers stay disabled. */
+  busy?: boolean;
 }) {
   const { kindColors } = useTheme();
   const [kindFilter, setKindFilter] = useState<string>('all');
@@ -116,18 +119,40 @@ export default function LibraryScreen({
     setVisibleCount(PAGE_SIZE);
   }, [query, kindFilter, subjectFilter, view, sortKey]);
 
+  // The applied subject filter must stay selectable: when its subject
+  // leaves the summary, reset to "all" instead of filtering invisibly.
+  useEffect(() => {
+    if (!summary) return;
+    if (subjectFilter === 'all' || subjectFilter === 'unclassified') return;
+    if (!summary.subjects.some((s) => String(s.id) === subjectFilter)) {
+      setSubjectFilter('all');
+    }
+  }, [summary, subjectFilter]);
+
+  // Normalized search keys are built once per file list and reused for
+  // every keystroke; the query used for filtering lags the input
+  // slightly so a burst of keystrokes filters once.
+  const searchIndex = useMemo(() => buildSearchIndex(files), [files]);
+  const [debouncedQuery, setDebouncedQuery] = useState(query);
+  useEffect(() => {
+    const id = window.setTimeout(() => setDebouncedQuery(query), 150);
+    return () => window.clearTimeout(id);
+  }, [query]);
+
   const filtered = useMemo<LibraryFile[]>(() => {
-    let rows: LibraryFile[] =
-      view === 'unclassified' ? files.filter((f) => f.subjectId == null) : files;
-    if (kindFilter !== 'all') rows = rows.filter((f) => f.kind === kindFilter);
+    let prepared =
+      view === 'unclassified'
+        ? searchIndex.filter((p) => p.file.subjectId == null)
+        : searchIndex;
+    if (kindFilter !== 'all') prepared = prepared.filter((p) => p.file.kind === kindFilter);
     if (subjectFilter === 'unclassified') {
-      rows = rows.filter((f) => f.subjectId == null);
+      prepared = prepared.filter((p) => p.file.subjectId == null);
     } else if (subjectFilter !== 'all') {
-      rows = rows.filter((f) => f.subjectId === Number(subjectFilter));
+      prepared = prepared.filter((p) => p.file.subjectId === Number(subjectFilter));
     }
-    if (query.trim()) {
-      rows = rows.filter((f) => fileMatchesSearch(f, query));
-    }
+    let rows: LibraryFile[] = debouncedQuery.trim()
+      ? filterPreparedFiles(prepared, debouncedQuery)
+      : prepared.map((p) => p.file);
     const sorted = [...rows];
     switch (sortKey) {
       case 'name':
@@ -145,7 +170,7 @@ export default function LibraryScreen({
         break; // recent: already newest-first from the core
     }
     return sorted;
-  }, [files, view, kindFilter, subjectFilter, query, sortKey, fa]);
+  }, [searchIndex, view, kindFilter, subjectFilter, debouncedQuery, sortKey, fa]);
 
   // Selection is scoped to the rows the current filters show, so dock
   // actions can never act on hidden files after a filter change.
@@ -366,20 +391,20 @@ export default function LibraryScreen({
             ))}
           </div>
 
-          <div className="package-actions">
-            <button type="button" className="btn btn-ghost btn-sm" onClick={onOpenPackageModal}>
+          <div className="package-actions" aria-busy={busy || undefined}>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={onOpenPackageModal} disabled={busy}>
               <Icon name="package" size={15} />
               {t.makePackage}
             </button>
-            <button type="button" className="btn btn-ghost btn-sm" onClick={onVerifyPackage}>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={onVerifyPackage} disabled={busy}>
               <Icon name="circle-check" size={15} />
               {t.verifyPackage}
             </button>
-            <button type="button" className="btn btn-ghost btn-sm" onClick={onImportPackage}>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={onImportPackage} disabled={busy}>
               <Icon name="download" size={15} />
               {t.importPackage}
             </button>
-            <button type="button" className="btn btn-ghost btn-sm" onClick={onExportBackup}>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={onExportBackup} disabled={busy}>
               <Icon name="archive" size={15} />
               {t.backupLibrary}
             </button>
@@ -451,6 +476,7 @@ export default function LibraryScreen({
             <button
               type="button"
               className="dock-btn"
+              disabled={busy}
               onClick={() => void onExportPackage([...checked])}
             >
               <Icon name="package" size={15} />
@@ -515,7 +541,7 @@ export default function LibraryScreen({
           >
             <button
               type="button"
-              className="ctx-item"
+              role="menuitem" className="ctx-item"
               onClick={() => {
                 onOpenFileExternal(menuFile);
                 setMenu(null);
@@ -526,7 +552,7 @@ export default function LibraryScreen({
             </button>
             <button
               type="button"
-              className="ctx-item"
+              role="menuitem" className="ctx-item"
               onClick={() => {
                 onOpenFile(menuFile);
                 setMenu(null);
@@ -537,7 +563,7 @@ export default function LibraryScreen({
             </button>
             <button
               type="button"
-              className="ctx-item"
+              role="menuitem" className="ctx-item"
               onClick={() => {
                 toggleCheck(menuFile.id);
                 setMenu(null);
@@ -548,7 +574,7 @@ export default function LibraryScreen({
             </button>
             <button
               type="button"
-              className="ctx-item"
+              role="menuitem" className="ctx-item"
               onClick={() => {
                 const visibleIds = new Set(filtered.map((f) => f.id));
                 setChecked(
@@ -562,7 +588,7 @@ export default function LibraryScreen({
             </button>
             <button
               type="button"
-              className="ctx-item"
+              role="menuitem" className="ctx-item"
               onClick={() => {
                 copyStoredPath(menuFile);
                 setMenu(null);
@@ -574,7 +600,7 @@ export default function LibraryScreen({
             <div className="ctx-sep" />
             <button
               type="button"
-              className={`ctx-item danger${confirmMenuDelete ? ' armed' : ''}`}
+              role="menuitem" className={`ctx-item danger${confirmMenuDelete ? ' armed' : ''}`}
               onClick={() => void handleMenuDeleteClick()}
             >
               <Icon name="trash-2" size={15} />

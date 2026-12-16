@@ -1,8 +1,8 @@
 // Help center (راهنما) — the in-app setup prompt for AI agents, plus
 // the keyboard shortcuts, in the user's own words.
 import { useEffect, useRef, useState } from 'react';
-import { motion } from 'motion/react';
 import Icon from './Icon';
+import { Modal } from './ui';
 import { getMcpSetupInfo } from '../lib/api';
 import type { McpSetupInfo } from '../lib/types';
 import type { Strings } from '../i18n';
@@ -86,25 +86,7 @@ export default function HelpModal({ t, onClose }: { t: Strings; onClose: () => v
   );
 
   return (
-    <motion.div
-      className="modal-backdrop"
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      exit={{ opacity: 0 }}
-      onClick={onClose}
-      role="dialog"
-      aria-modal="true"
-      aria-label={t.helpTitle}
-    >
-      <motion.div
-        className="modal-panel"
-        style={{ width: 'min(44rem, 94vw)' }}
-        initial={{ opacity: 0, y: 10, scale: 0.985 }}
-        animate={{ opacity: 1, y: 0, scale: 1 }}
-        exit={{ opacity: 0, y: 6, scale: 0.99 }}
-        transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
-        onClick={(e) => e.stopPropagation()}
-      >
+    <Modal label={t.helpTitle} onClose={onClose} style={{ width: 'min(44rem, 94vw)' }}>
         <div className="modal-head">
           <h2 className="modal-title">{t.helpTitle}</h2>
         </div>
@@ -168,7 +150,6 @@ export default function HelpModal({ t, onClose }: { t: Strings; onClose: () => v
         <div className="modal-foot">
           <button type="button" className="btn btn-primary" onClick={onClose}>{t.close}</button>
         </div>
-      </motion.div>
-    </motion.div>
+    </Modal>
   );
 }

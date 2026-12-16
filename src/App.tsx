@@ -4,7 +4,7 @@
 // (persisted locally), navigation, the detail inspector and toasts.
 // Theme tokens are written onto CSS custom properties so family/mode
 // switches crossfade through ordinary CSS transitions.
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import Sidebar from './components/Sidebar';
 import TitleBar from './components/TitleBar';
@@ -28,8 +28,15 @@ import { KIND_COLORS, tokensFor, type FamilyId, type PaletteMode } from './theme
 import { stringsFor, type Lang, type Strings } from './i18n';
 import * as api from './lib/api';
 import { currentSchoolYear, formatCount } from './lib/format';
-import { summarizeBatchFailures } from './lib/batch';
-import { runSequentially, type SaveFailure } from './lib/sequential-save';
+import { summarizeBatchFailures, summarizeExportMissing } from './lib/batch';
+import {
+  bulkMetaPayload,
+  runSequentially,
+  unappliedIds,
+  type SaveFailure,
+} from './lib/sequential-save';
+import { importReportIsEmpty, normalizeImportReport } from './lib/import-report';
+import { shortcutForEvent } from './lib/shortcuts';
 import type {
   BatchOutcome,
   ImportReport,
@@ -139,8 +146,17 @@ export default function App() {
   const [importState, setImportState] = useState<{
     items: ImportReviewItem[];
     skipped: SkippedDuplicate[];
+    skippedPaths: string[];
     failed: string[];
   } | null>(null);
+  const importStateRef = useRef(importState);
+  useEffect(() => {
+    importStateRef.current = importState;
+  }, [importState]);
+  // One package/import operation at a time; the ref mirrors the state
+  // so guards see the current value inside long-running handlers.
+  const [operationBusy, setOperationBusy] = useState(false);
+  const operationBusyRef = useRef(false);
   const [bulkIds, setBulkIds] = useState<number[] | null>(null);
   const [packageOpen, setPackageOpen] = useState(false);
   const [verifyReport, setVerifyReport] = useState<VerifyReport | null>(null);
@@ -148,7 +164,10 @@ export default function App() {
   const [detect, setDetect] = useState(false);
   const [sortKey, setSortKey] = useState<SortKey>('recent');
   const [stats, setStats] = useState<LibraryStats | null>(null);
+  const [statsError, setStatsError] = useState('');
   const [history, setHistory] = useState<ActivityEntry[] | null>(null);
+  const [historyError, setHistoryError] = useState('');
+  const [extrasTick, setExtrasTick] = useState(0);
   const [helpOpen, setHelpOpen] = useState(false);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
@@ -211,9 +230,16 @@ export default function App() {
     };
   }, []);
 
+  // Bumped by every user start/stop action. A poll that began before
+  // the bump carries an older snapshot and is dropped on arrival, so
+  // a slow poll cannot resurrect sharing after the user stopped it.
+  const lanActionSeqRef = useRef(0);
+
   const refreshLan = useCallback(async (): Promise<void> => {
+    const startedAtAction = lanActionSeqRef.current;
     try {
       const next = await api.lanStatus();
+      if (lanActionSeqRef.current !== startedAtAction) return;
       // Keep the previous object when nothing changed so an unchanged
       // poll does not re-render the whole shell.
       setLanInfo((prev) => (prev && sameLanInfo(prev, next) ? prev : next));
@@ -233,16 +259,24 @@ export default function App() {
   const lanAutoStop = lanInfo?.autoStop ?? true;
 
   const handleLanStop = async (): Promise<void> => {
+    lanActionSeqRef.current += 1;
     setLanBusy(true);
     try {
       setLanInfo(await api.lanStop());
       pushToast(t.lanStopped);
+      // Refresh now instead of waiting for the next poll tick.
+      void refreshLan();
     } catch (e) {
       pushToast(errMsg(e), 'error');
     } finally {
       setLanBusy(false);
     }
   };
+
+  const handleLanInfoChange = useCallback((info: LanInfo): void => {
+    lanActionSeqRef.current += 1;
+    setLanInfo(info);
+  }, []);
 
   const handleDetectChange = async (value: boolean): Promise<void> => {
     setDetect(value);
@@ -348,19 +382,49 @@ export default function App() {
     return updated;
   };
 
+  const beginOperation = useCallback((): boolean => {
+    if (operationBusyRef.current) {
+      pushToast(t.busyNotice, 'error');
+      return false;
+    }
+    operationBusyRef.current = true;
+    setOperationBusy(true);
+    return true;
+  }, [pushToast, t]);
+
+  const endOperation = useCallback((): void => {
+    operationBusyRef.current = false;
+    setOperationBusy(false);
+  }, []);
+
+  /** True (with a localized notice) when a review dialog is already open. */
+  const reviewIsOpen = useCallback((): boolean => {
+    if (!importStateRef.current) return false;
+    pushToast(t.reviewOpenNotice, 'error');
+    return true;
+  }, [pushToast, t]);
+
   const openReviewForReport = useCallback(
-    async (report: ImportReport): Promise<boolean> => {
+    async (rawReport: ImportReport): Promise<boolean> => {
+      const report = normalizeImportReport(rawReport);
       const list = await refreshData();
-      if (report.imported.length === 0 && report.skipped.length === 0 && report.failed.length === 0) {
+      if (importReportIsEmpty(report)) {
         return false;
       }
+      // A review that is already open is never replaced by a new import.
+      if (importStateRef.current) return false;
       const byId = new Map(list.map((f) => [f.id, f] as const));
       const items = report.imported.flatMap((suggestion) => {
         const file = byId.get(suggestion.fileId);
         return file ? [{ file, suggestion }] : [];
       });
       setView('library');
-      setImportState({ items, skipped: report.skipped, failed: report.failed });
+      setImportState({
+        items,
+        skipped: report.skipped,
+        skippedPaths: report.skippedPaths,
+        failed: report.failed,
+      });
       return true;
     },
     [refreshData],
@@ -369,15 +433,19 @@ export default function App() {
   const handleDropPaths = useCallback(
     async (paths: string[]): Promise<void> => {
       if (paths.length === 0) return;
+      if (reviewIsOpen()) return;
+      if (!beginOperation()) return;
       try {
         const report = await api.importPaths(paths);
         const opened = await openReviewForReport(report);
-        if (!opened) pushToast(t.noResults, 'error');
+        if (!opened && !importStateRef.current) pushToast(t.noResults, 'error');
       } catch (e) {
         pushToast(errMsg(e), 'error');
+      } finally {
+        endOperation();
       }
     },
-    [openReviewForReport, pushToast, t],
+    [beginOperation, endOperation, openReviewForReport, pushToast, reviewIsOpen, t],
   );
 
   // File drops arrive as paths from the webview event, not as File
@@ -411,16 +479,20 @@ export default function App() {
 
   const handleImport = useCallback(
     async (mode: 'files' | 'folder'): Promise<void> => {
+      if (reviewIsOpen()) return;
+      if (!beginOperation()) return;
       try {
         const report = await api.importPickedFiles(mode, currentSchoolYear());
         if (!report) return;
         const opened = await openReviewForReport(report);
-        if (!opened) pushToast(t.noResults, 'error');
+        if (!opened && !importStateRef.current) pushToast(t.noResults, 'error');
       } catch (e) {
         pushToast(errMsg(e), 'error');
+      } finally {
+        endOperation();
       }
     },
-    [openReviewForReport, pushToast, t],
+    [beginOperation, endOperation, openReviewForReport, pushToast, reviewIsOpen, t],
   );
 
   const handleSaveAllImport = async (
@@ -511,35 +583,24 @@ export default function App() {
 
   const handleBulkApply = async (fields: BulkFields): Promise<SaveFailure[]> => {
     if (!bulkIds) return [];
-    // Read the fresh list once, before any write, so untouched fields
-    // (note and tags in particular) merge with current values, not
-    // with the snapshot from when the dialog opened. Each successful
-    // write updates the local map, so a repeated id merges against
-    // the value saved by the previous item.
-    const fresh = await api.listFiles();
-    const byId = new Map(fresh.map((f) => [f.id, f] as const));
+    const ids = [...bulkIds];
+    // Re-read the list before each write and merge only the patched
+    // fields into that freshest record, so untouched fields (note and
+    // tags in particular) keep their current values instead of the
+    // snapshot from when the dialog opened. After a partial failure
+    // the dialog keeps only the unapplied ids, so a retry resends
+    // just those.
     const failures = await runSequentially(
-      bulkIds.map((id) => {
-        const known = byId.get(id);
+      ids.map((id) => {
+        const known = files.find((f) => f.id === id);
         return {
           id,
           name: known?.originalName ?? `#${id}`,
           run: async () => {
-            const cur = byId.get(id);
+            const fresh = await api.listFiles();
+            const cur = fresh.find((f) => f.id === id);
             if (!cur) throw new Error(`#${id}`);
-            const updated = await api.updateFileMeta({
-              fileId: id,
-              subjectName:
-                fields.subjectName !== undefined ? fields.subjectName : (cur.subjectName ?? ''),
-              chapter: fields.chapter !== undefined ? fields.chapter : cur.chapter,
-              lesson: fields.lesson !== undefined ? fields.lesson : cur.lesson,
-              kind: fields.kind !== undefined ? fields.kind : cur.kind,
-              schoolYear:
-                fields.schoolYear !== undefined ? fields.schoolYear : cur.schoolYear,
-              note: cur.note,
-              tags: [...(fields.tags !== undefined ? fields.tags : cur.tags)],
-            });
-            byId.set(id, updated);
+            await api.updateFileMeta(bulkMetaPayload(cur, fields));
           },
         };
       }),
@@ -548,6 +609,8 @@ export default function App() {
     if (failures.length === 0) {
       setBulkIds(null);
       pushToast(t.saved);
+    } else {
+      setBulkIds(unappliedIds(ids, failures));
     }
     return failures;
   };
@@ -611,54 +674,79 @@ export default function App() {
   };
 
   const handleExportPackage = async (ids: number[]): Promise<boolean> => {
+    if (!beginOperation()) return false;
     try {
       const info = await api.exportPackage(ids);
-      if (info) {
-        const missing =
-          info.missingCount > 0
-            ? ` · ${t.failedTitle}: ${formatCount(info.missingCount, fa)}`
-            : '';
-        pushToast(
-          `${t.saved} · ${formatCount(info.count, fa)} · ${info.manifestSha256.slice(0, 12)}…${missing}`,
-        );
-      }
+      // A cancelled save dialog leaves the caller's dialog open and
+      // its checklist intact; only a written package closes it.
+      if (!info) return false;
+      const partial = info.missingCount > 0;
+      const missing = partial
+        ? ` · ${summarizeExportMissing(info.missing, info.missingCount, t.exportMissingTitle, t.exportMissingMore, fa)}`
+        : '';
+      pushToast(
+        `${t.saved} · ${formatCount(info.count, fa)} · ${info.manifestSha256.slice(0, 12)}…${missing}`,
+        partial ? 'error' : 'ok',
+      );
       return true;
     } catch (e) {
       pushToast(errMsg(e), 'error');
       return false;
+    } finally {
+      endOperation();
     }
   };
 
   const handleVerifyPackage = async (): Promise<void> => {
+    if (!beginOperation()) return;
     try {
       const report = await api.verifyPackagePicked();
       if (report) setVerifyReport(report);
     } catch (e) {
       pushToast(errMsg(e), 'error');
+    } finally {
+      endOperation();
     }
   };
 
   const handleImportPackage = async (): Promise<void> => {
+    if (reviewIsOpen()) return;
+    if (!beginOperation()) return;
     try {
       const report = await api.importPackagePicked();
       if (!report) return;
       const opened = await openReviewForReport(report);
-      if (!opened) pushToast(t.noResults, 'error');
+      if (!opened && !importStateRef.current) pushToast(t.noResults, 'error');
     } catch (e) {
       pushToast(errMsg(e), 'error');
+    } finally {
+      endOperation();
     }
   };
 
   const handleExportBackup = async (): Promise<void> => {
+    if (!beginOperation()) return;
     try {
       const info = await api.exportBackup();
-      if (info) pushToast(`${t.saved} · ${formatCount(info.count, fa)}`);
+      if (info) {
+        const partial = info.missingCount > 0;
+        const missing = partial
+          ? ` · ${summarizeExportMissing(info.missing, info.missingCount, t.exportMissingTitle, t.exportMissingMore, fa)}`
+          : '';
+        pushToast(
+          `${t.saved} · ${formatCount(info.count, fa)}${missing}`,
+          partial ? 'error' : 'ok',
+        );
+      }
     } catch (e) {
       pushToast(errMsg(e), 'error');
+    } finally {
+      endOperation();
     }
   };
 
   const handleRestoreBackup = async (): Promise<void> => {
+    if (!beginOperation()) return;
     try {
       const summary = await api.restoreBackup();
       if (summary) {
@@ -669,6 +757,8 @@ export default function App() {
       }
     } catch (e) {
       pushToast(errMsg(e), 'error');
+    } finally {
+      endOperation();
     }
   };
 
@@ -679,28 +769,10 @@ export default function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if (e.defaultPrevented) return;
-      if (e.key === 'Escape') {
-        setDetailId(null);
-        setBulkIds(null);
-        setPackageOpen(false);
-        setVerifyReport(null);
-        setShareOpen(false);
-        setImportState(null);
-        setHelpOpen(false);
-        setFeedbackOpen(false);
-        return;
-      }
-      // Action shortcuts stay off while typing or while a modal is open;
-      // Escape above still closes overlays from inside an input or modal.
-      const target = e.target instanceof HTMLElement ? e.target : null;
-      const active =
-        document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      const isEditable = (el: HTMLElement | null): boolean =>
-        el != null &&
-        (el.tagName === 'INPUT' ||
-          el.tagName === 'TEXTAREA' ||
-          el.tagName === 'SELECT' ||
-          el.isContentEditable);
+      // Matched by physical key (`code`) so the shortcuts work under
+      // any keyboard layout, not only the Latin one.
+      const action = shortcutForEvent(e);
+      if (!action) return;
       const modalOpen =
         bulkIds != null ||
         packageOpen ||
@@ -709,25 +781,52 @@ export default function App() {
         importState != null ||
         helpOpen ||
         feedbackOpen;
+      if (action === 'escape') {
+        // Dialogs and dropdowns answer Escape themselves (capture
+        // phase, topmost layer only) and stop it here. What reaches
+        // this bubble listener is the detail pane layer at most.
+        if (modalOpen) return;
+        setDetailId(null);
+        return;
+      }
+      // Action shortcuts stay off while typing or while a modal is open.
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const isEditable = (el: HTMLElement | null): boolean =>
+        el != null &&
+        (el.tagName === 'INPUT' ||
+          el.tagName === 'TEXTAREA' ||
+          el.tagName === 'SELECT' ||
+          el.isContentEditable);
       if (isEditable(target) || isEditable(active) || modalOpen) return;
-      if (e.key === 'F1') { e.preventDefault(); setHelpOpen(true); return; }
-      if (e.key === 'F5') { e.preventDefault(); void boot(); return; }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
-        e.preventDefault();
-        setView('library');
-        window.setTimeout(() => {
-          document.querySelector<HTMLInputElement>('.search-box input')?.focus();
-        }, 50);
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') {
-        e.preventDefault();
-        void handleImport('files');
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'e' && detailFile) {
-        e.preventDefault();
-        setBulkIds([detailFile.id]);
+      switch (action) {
+        case 'help':
+          e.preventDefault();
+          setHelpOpen(true);
+          return;
+        case 'refresh':
+          e.preventDefault();
+          void boot();
+          return;
+        case 'search':
+          e.preventDefault();
+          setView('library');
+          window.setTimeout(() => {
+            document.querySelector<HTMLInputElement>('.search-box input')?.focus();
+          }, 50);
+          return;
+        case 'addFiles':
+          e.preventDefault();
+          void handleImport('files');
+          return;
+        case 'editDetails':
+          if (detailFile) {
+            e.preventDefault();
+            setBulkIds([detailFile.id]);
+          }
+          return;
+        default:
+          return;
       }
     };
     window.addEventListener('keydown', onKey);
@@ -751,33 +850,43 @@ export default function App() {
     try {
       if (view === 'stats') {
         setStats(await api.getStats());
+        setStatsError('');
       } else if (view === 'history') {
         setHistory(await api.getHistory());
+        setHistoryError('');
       }
-    } catch {
-      // stats are informational; never block the library on them
+    } catch (e) {
+      // Surfaced inline by the screens (with retry); any older data
+      // stays visible only with the stale-data notice beside it.
+      if (view === 'stats') setStatsError(errMsg(e));
+      else if (view === 'history') setHistoryError(errMsg(e));
     }
   }, [view]);
 
   useEffect(() => {
     void loadExtras();
-  }, [loadExtras, view]);
+  }, [loadExtras, view, extrasTick]);
 
   // Browser-preview drop path. In the installed app the webview
   // listener above receives dropped paths directly, so an HTML drop
   // here would handle the same files a second time.
   const handleDropFiles = async (dropped: File[]): Promise<void> => {
     if (api.IS_TAURI) return;
+    if (reviewIsOpen()) return;
+    if (!beginOperation()) return;
     try {
       const report: ImportReport = {
         imported: [],
         skipped: [],
         failed: dropped.map((f) => f.name),
+        skippedPaths: [],
       };
       const opened = await openReviewForReport(report);
-      if (!opened) pushToast(t.noResults, 'error');
+      if (!opened && !importStateRef.current) pushToast(t.noResults, 'error');
     } catch (e) {
       pushToast(errMsg(e), 'error');
+    } finally {
+      endOperation();
     }
   };
   const libraryEmpty = !loading && summary != null && summary.total === 0;
@@ -828,6 +937,8 @@ export default function App() {
                   <button
                     type="button"
                     className="btn btn-ghost topbar-add"
+                    disabled={operationBusy}
+                    aria-busy={operationBusy || undefined}
                     onClick={() => void handleImport('folder')}
                   >
                     <Icon name="folder-open" size={15} />
@@ -836,6 +947,8 @@ export default function App() {
                   <button
                     type="button"
                     className="btn btn-primary topbar-add"
+                    disabled={operationBusy}
+                    aria-busy={operationBusy || undefined}
                     onClick={() => void handleImport('files')}
                   >
                     <Icon name="plus" size={15} />
@@ -918,12 +1031,25 @@ export default function App() {
                       t={t}
                       onSeed={() => void handleSeed()}
                       seeding={seeding}
+                      busy={operationBusy}
                       onAddFiles={() => void handleImport('files')}
                     />
                   ) : view === 'stats' ? (
-                    <StatsScreen t={t} fa={fa} stats={stats} />
+                    <StatsScreen
+                      t={t}
+                      fa={fa}
+                      stats={stats}
+                      loadError={statsError}
+                      onRetry={() => setExtrasTick((n) => n + 1)}
+                    />
                   ) : view === 'history' ? (
-                    <HistoryScreen t={t} fa={fa} entries={history} />
+                    <HistoryScreen
+                      t={t}
+                      fa={fa}
+                      entries={history}
+                      loadError={historyError}
+                      onRetry={() => setExtrasTick((n) => n + 1)}
+                    />
                   ) : view === 'trash' ? (
                     <TrashScreen
                       t={t}
@@ -1015,6 +1141,7 @@ export default function App() {
                       setSortKey={setSortKey}
                       onDropFiles={handleDropFiles}
                       nativeDragOver={nativeDragging}
+                      busy={operationBusy}
                     />
                   )}
                 </motion.div>
@@ -1029,6 +1156,7 @@ export default function App() {
                 t={t}
                 items={importState.items}
                 skipped={importState.skipped}
+                skippedPaths={importState.skippedPaths}
                 failed={importState.failed}
                 subjects={summary?.subjects ?? []}
                 onClose={() => setImportState(null)}
@@ -1079,7 +1207,7 @@ export default function App() {
                 t={t}
                 fa={fa}
                 onClose={() => setShareOpen(false)}
-                onLanChange={(info) => setLanInfo(info)}
+                onLanChange={handleLanInfoChange}
               />
             )}
           </AnimatePresence>

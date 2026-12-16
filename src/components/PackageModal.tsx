@@ -1,10 +1,10 @@
 // Export a درس‌پک package (خروجی بسته): the whole library, or an exam
 // revision pack (بسته‌ی شب امتحان) filtered by subject and kind with a
 // per-file checklist. The save dialog opens after confirming here.
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import Icon from './Icon';
-import { KindTile } from './ui';
+import { KindTile, Modal } from './ui';
 import SubjectSelect from './SubjectSelect';
 import { KINDS } from '../theme';
 import { formatCount } from '../lib/format';
@@ -42,6 +42,24 @@ export default function PackageModal({
     );
   });
   const [saving, setSaving] = useState(false);
+  const initialCheckedRef = useRef<Set<number>>(new Set(examChecked));
+
+  const sameIds = (a: Set<number>, b: Set<number>): boolean =>
+    a.size === b.size && [...a].every((id) => b.has(id));
+  const sameKinds = (a: Set<FileKind>, b: Set<FileKind>): boolean =>
+    a.size === b.size && [...a].every((k) => b.has(k));
+
+  const dirty =
+    mode !== 'all' ||
+    examSubject !== 'all' ||
+    !sameKinds(examKinds, new Set(DEFAULT_EXAM_KINDS)) ||
+    !sameIds(examChecked, initialCheckedRef.current);
+
+  const requestClose = (): void => {
+    if (saving) return;
+    if (dirty && !window.confirm(t.discardChanges)) return;
+    onClose();
+  };
 
   const filtered = useMemo<LibraryFile[]>(
     () =>
@@ -53,21 +71,10 @@ export default function PackageModal({
     [files, examSubject, examKinds],
   );
 
-  // The checklist only ever covers the filtered rows, so ids hidden by
-  // the subject/kind filters are dropped from the checked set as soon
-  // as the filters change and can never be exported.
-  useEffect(() => {
-    const visibleIds = new Set(filtered.map((f) => f.id));
-    setExamChecked((prev) => {
-      let changed = false;
-      const next = new Set<number>();
-      for (const id of prev) {
-        if (visibleIds.has(id)) next.add(id);
-        else changed = true;
-      }
-      return changed ? next : prev;
-    });
-  }, [filtered]);
+  // Kind/subject filters only change which rows are visible. Checked
+  // ids hidden by a filter stay checked (so toggling a kind back on
+  // restores its rows as they were) but `exportIds` intersects with
+  // the filtered rows, so a hidden id is never exported.
 
   const exportIds = useMemo<number[]>(() => {
     if (mode === 'all') return files.map((f) => f.id);
@@ -107,25 +114,14 @@ export default function PackageModal({
   };
 
   return (
-    <motion.div
-      className="modal-backdrop"
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      exit={{ opacity: 0 }}
-      onClick={onClose}
-      role="dialog"
-      aria-modal="true"
-      aria-label={t.makePackage}
+    <Modal
+      label={t.makePackage}
+      onClose={onClose}
+      saving={saving}
+      dirty={dirty}
+      discardConfirm={t.discardChanges}
+      style={{ width: 'min(40rem, 94vw)' }}
     >
-      <motion.div
-        className="modal-panel"
-        style={{ width: 'min(40rem, 94vw)' }}
-        initial={{ opacity: 0, y: 10, scale: 0.985 }}
-        animate={{ opacity: 1, y: 0, scale: 1 }}
-        exit={{ opacity: 0, y: 6, scale: 0.99 }}
-        transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
-        onClick={(e) => e.stopPropagation()}
-      >
         <div className="modal-head">
           <h2 className="modal-title">{t.makePackage}</h2>
           <p className="modal-sub">
@@ -226,7 +222,7 @@ export default function PackageModal({
         </div>
 
         <div className="modal-foot">
-          <button type="button" className="btn btn-ghost" onClick={onClose} disabled={saving}>
+          <button type="button" className="btn btn-ghost" onClick={requestClose} disabled={saving}>
             {t.later}
           </button>
           <motion.button
@@ -239,7 +235,6 @@ export default function PackageModal({
             {saving ? t.saving : t.makePackage}
           </motion.button>
         </div>
-      </motion.div>
-    </motion.div>
+    </Modal>
   );
 }
