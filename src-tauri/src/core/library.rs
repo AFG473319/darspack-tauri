@@ -5217,4 +5217,21 @@ mod tests {
         std::fs::write(deepdir.join("deep.txt"), "deep\n").unwrap();
         std::fs::write(top.join("top.txt"), "top\n").unwrap();
 
-        let (files, skipped) = collect_import_files(&[top.to_st
+        let (files, skipped) = collect_import_files(&[top.to_string_lossy().into_owned()]);
+        // The shallow file is collected; the file below the depth
+        // bound is not, and the cut-off folders are reported.
+        assert!(
+            files.iter().any(|p| p.ends_with("top.txt")),
+            "collected files: {files:?}"
+        );
+        assert!(
+            !files.iter().any(|p| p.ends_with("deep.txt")),
+            "deep file past the bound must not be collected: {files:?}"
+        );
+        assert!(
+            !skipped.is_empty(),
+            "the depth cut-off must be reported, not dropped silently"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
