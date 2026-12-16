@@ -3112,7 +3112,7 @@ pub fn relocate_to(src: &Library, dest: &Path) -> Result<PathBuf, String> {
         let _ = sync_file_and_parent(&tmp_path);
         let src_len_now = std::fs::metadata(&src_path).map(|m| m.len()).ok();
         let tmp_len_now = std::fs::metadata(&tmp_path).map(|m| m.len()).ok();
-        let verified = hash_file(&tmp_path).ok().as_deref() == Some(*expected_sha)
+        let verified = hash_file(&tmp_path).ok().as_deref() == Some(expected_sha.as_str())
             && hash_file(&src_path).ok().as_deref() == Some(src_before.as_str())
             && src_len_now.is_some()
             && src_len_now == tmp_len_now;

@@ -111,7 +111,7 @@ pub fn sample_text_named(path: &Path, original_name: &str) -> String {
 }
 
 fn sample_text_inner(path: &Path, suffix: &str) -> String {
-    let result = if TEXT_SUFFIXES.contains(&suffix.as_str()) {
+    let result = if TEXT_SUFFIXES.contains(&suffix) {
         read_text_file(path)
     } else if suffix == ".pdf" {
         read_pdf_sample(path)

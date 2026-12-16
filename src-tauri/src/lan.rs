@@ -151,7 +151,7 @@ impl Default for Inner {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct LanShared {
     inner: Arc<Mutex<Inner>>,
 }

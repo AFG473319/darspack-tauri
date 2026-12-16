@@ -850,16 +850,17 @@ pub async fn restore_backup(
     zip_path: String,
     dest: String,
 ) -> Result<LibrarySummary, String> {
-    // The switch guard is taken first and held in this frame across
-    // the blocking closure, so the LAN-stopped check, the
-    // destination check, and the settings write are atomic against
-    // a LAN start (which takes the same guard). No state value
-    // crosses into the closure.
-    let _guard = library_switch_guard()?;
-    ensure_lan_stopped(&state)?;
+    // The switch guard is taken first inside the blocking closure,
+    // so the LAN-stopped check, the destination check, and the
+    // settings write are atomic against a LAN start (which takes
+    // the same guard). A cloned sharing handle crosses into the
+    // closure; the guard itself never leaves the blocking thread.
+    let shared = state.inner().clone();
     let dir = config_dir(&app)?;
     let dest_root = absolute_against(&dir, Path::new(dest.trim()));
     run_blocking(move || {
+        let _guard = library_switch_guard()?;
+        ensure_lan_stopped(&shared)?;
         let current = resolve_library_to_open(&dir)?;
         ensure_destination_outside_library(current.root(), &dest_root)?;
         package::restore_backup(Path::new(&zip_path), &dest_root)?;
@@ -1072,20 +1073,21 @@ pub async fn relocate_library(
     state: tauri::State<'_, LanShared>,
     dest: String,
 ) -> Result<String, String> {
-    // The switch guard is held in this frame across the whole
-    // async operation: the LAN-stopped check, the resolve, the
-    // copy, and the settings write are atomic against a LAN start
-    // and against another location change.
-    let _guard = library_switch_guard()?;
-    ensure_lan_stopped(&state)?;
+    // The switch guard is taken first inside the blocking closure,
+    // so the LAN-stopped check, the resolve, the copy, and the
+    // settings write are atomic against a LAN start and against
+    // another location change.
     let dest = dest.trim().to_string();
     if dest.is_empty() {
         return Err("پوشه‌ی مقصد خالی است".to_string());
     }
+    let shared = state.inner().clone();
     let dir = config_dir(&app)?;
-    let lib = resolve_library_to_open(&dir)?;
     let dest_abs = absolute_against(&dir, Path::new(&dest));
     run_blocking(move || {
+        let _guard = library_switch_guard()?;
+        ensure_lan_stopped(&shared)?;
+        let lib = resolve_library_to_open(&dir)?;
         let new_root = crate::core::library::relocate_to(&lib, &dest_abs)?;
         let new_root_text = new_root.to_string_lossy().into_owned();
         AppSettings::update(&dir, |settings| {
@@ -1107,14 +1109,15 @@ pub async fn set_library_path(
     state: tauri::State<'_, LanShared>,
     path: Option<String>,
 ) -> Result<String, String> {
-    // The switch guard is held in this frame across the whole
-    // async operation: the LAN-stopped check, the target
-    // validation, and the settings write are atomic against a LAN
-    // start and against another location change.
-    let _guard = library_switch_guard()?;
-    ensure_lan_stopped(&state)?;
+    // The switch guard is taken first inside the blocking closure,
+    // so the LAN-stopped check, the target validation, and the
+    // settings write are atomic against a LAN start and against
+    // another location change.
+    let shared = state.inner().clone();
     let dir = config_dir(&app)?;
     run_blocking(move || {
+        let _guard = library_switch_guard()?;
+        ensure_lan_stopped(&shared)?;
         // The target is fully validated before the update below;
         // the closure itself only assigns the validated value. The
         // current folder comes from the informational resolution,
