@@ -323,89 +323,12 @@ fn missing_library_error(root: &Path) -> String {
     )
 }
 
-/// Expected catalog tables and columns, kept in sync with the
-/// catalog module. That list is crate-private to the library
-/// crate and is not visible to this separate binary crate, so
-/// the same list is repeated here.
-const EXPECTED_CATALOG_COLUMNS: &[(&str, &[&str])] = &[
-    ("subjects", &["id", "name", "normalized"]),
-    ("teachers", &["id", "name", "normalized"]),
-    (
-        "files",
-        &[
-            "id",
-            "stored_name",
-            "original_name",
-            "name_norm",
-            "size_bytes",
-            "sha256",
-            "imported_at",
-            "subject_id",
-            "teacher_id",
-            "chapter",
-            "lesson",
-            "school_year",
-            "kind",
-            "note",
-            "available",
-        ],
-    ),
-    ("tags", &["id", "name", "normalized"]),
-    ("file_tags", &["file_id", "tag_id"]),
-    ("activity_log", &["id", "ts", "action", "detail"]),
-    ("hint_rules", &["token", "subject_id", "hits", "last_used"]),
-    ("hint_votes", &["token", "subject_id", "hits", "last_used"]),
-    (
-        "import_skips",
-        &["id", "ts", "sha256", "size_bytes", "original_name"],
-    ),
-];
-
 /// Refuse a catalog this build cannot safely read: a schema
 /// version newer than supported, or a missing expected column.
-/// The one gap a migration fills (`files.lesson`, added at
-/// version 1) is tolerated on a pre-version-1 catalog, because
-/// opening it adds that column.
+/// The shared catalog check owns the column list and the one
+/// migration gap (`files.lesson` on a pre-version-1 catalog).
 fn validate_catalog_columns(conn: &Connection) -> Result<(), String> {
-    let version: i64 = conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .map_err(|e| e.to_string())?;
-    if version > db::SCHEMA_VERSION {
-        return Err(format!(
-            "Catalog schema version {version} is newer than the supported version ({})",
-            db::SCHEMA_VERSION
-        ));
-    }
-    let mut missing: Vec<String> = Vec::new();
-    for (table, columns) in EXPECTED_CATALOG_COLUMNS {
-        let present: Vec<String> = {
-            let mut stmt = conn
-                .prepare(&format!("PRAGMA table_info({table})"))
-                .map_err(|e| e.to_string())?;
-            let collected = stmt
-                .query_map([], |r| r.get::<_, String>(1))
-                .map_err(|e| e.to_string())?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?;
-            collected
-        };
-        for &column in *columns {
-            if *table == "files" && column == "lesson" && version < 1 {
-                continue;
-            }
-            if !present.iter().any(|c| c == column) {
-                missing.push(format!("{table}.{column}"));
-            }
-        }
-    }
-    if missing.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "Catalog is missing expected columns: {}",
-            missing.join(", ")
-        ))
-    }
+    db::validate_expected_columns(conn)
 }
 
 /// Read a small text file with a hard byte cap. A file over the

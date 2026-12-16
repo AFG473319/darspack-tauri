@@ -146,7 +146,7 @@ const EXPECTED_COLUMNS: &[(&str, &[&str])] = &[
 
 /// Read `PRAGMA user_version` and refuse a catalog written by a newer
 /// schema than this build understands. Returns the version found.
-pub(crate) fn check_schema_version(conn: &Connection) -> Result<i64, String> {
+pub fn check_schema_version(conn: &Connection) -> Result<i64, String> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
@@ -161,7 +161,7 @@ pub(crate) fn check_schema_version(conn: &Connection) -> Result<i64, String> {
 /// Refuse a catalog missing any expected table column. The one gap a
 /// migration fills (`files.lesson`, added at version 1) is tolerated
 /// on a pre-version-1 catalog, since `init_schema` adds it on open.
-pub(crate) fn validate_expected_columns(conn: &Connection) -> Result<(), String> {
+pub fn validate_expected_columns(conn: &Connection) -> Result<(), String> {
     let version = check_schema_version(conn)?;
     let mut missing: Vec<String> = Vec::new();
     for (table, columns) in EXPECTED_COLUMNS {
