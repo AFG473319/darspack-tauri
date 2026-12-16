@@ -71,6 +71,25 @@ const LIMIT_MAX: i64 = 200;
 const MAX_CHARS_MIN: i64 = 100;
 const MAX_CHARS_MAX: i64 = 10_000;
 
+// Hard caps on input sizes. The stdin cap bounds one JSON-RPC
+// message; the argument caps bound single values before any path
+// or catalog work happens; the list caps bound result sizes,
+// with a `truncated` flag when a cap cuts a list short.
+const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PATH_ARG_BYTES: usize = 4096;
+const MAX_NAME_ARG_BYTES: usize = 1024;
+const MAX_TEXT_ARG_BYTES: usize = 8192;
+const MAX_SCHOOL_YEAR_BYTES: usize = 64;
+const MAX_LIST_ITEMS: usize = 1000;
+const MAX_DUPLICATE_GROUPS: usize = 200;
+const MAX_GROUP_FILES: usize = 1000;
+const MAX_BATCH_ITEMS: usize = 10_000;
+const MAX_BATCH_MESSAGES: usize = 1024;
+const MAX_EXPORT_FILE_IDS: usize = 100_000;
+const MAX_TAGS_PER_FILE: usize = 128;
+const MAX_IMPORT_SOURCE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_META_FILE_BYTES: u64 = 1024 * 1024;
+
 // --- small helpers -------------------------------------------------------------
 
 fn err_obj(message: &str) -> Value {
@@ -132,14 +151,18 @@ fn normalize_sha256_arg(value: Option<&Value>) -> Result<Option<String>, String>
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => {
-            let trimmed = s.trim().to_lowercase();
+            let trimmed = s.trim();
             if trimmed.is_empty() {
                 return Ok(None);
             }
-            if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if trimmed.len() != 64 {
                 return Err("sha256 must be 64 hexadecimal characters".to_string());
             }
-            Ok(Some(trimmed))
+            let lowered = trimmed.to_lowercase();
+            if !lowered.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("sha256 must be 64 hexadecimal characters".to_string());
+            }
+            Ok(Some(lowered))
         }
         Some(_) => Err("sha256 must be a string".to_string()),
     }
@@ -173,6 +196,8 @@ fn file_ref_from_args(args: &Value) -> Result<Option<FileRef>, String> {
             let trimmed = s.trim();
             if trimmed.is_empty() {
                 Err("original_name must be a non-empty string".to_string())
+            } else if trimmed.len() > MAX_NAME_ARG_BYTES {
+                Err("original_name is too long".to_string())
             } else {
                 Ok(Some(FileRef::OriginalName(trimmed.to_string())))
             }
@@ -298,6 +323,105 @@ fn missing_library_error(root: &Path) -> String {
     )
 }
 
+/// Expected catalog tables and columns, kept in sync with the
+/// catalog module. That list is crate-private to the library
+/// crate and is not visible to this separate binary crate, so
+/// the same list is repeated here.
+const EXPECTED_CATALOG_COLUMNS: &[(&str, &[&str])] = &[
+    ("subjects", &["id", "name", "normalized"]),
+    ("teachers", &["id", "name", "normalized"]),
+    (
+        "files",
+        &[
+            "id",
+            "stored_name",
+            "original_name",
+            "name_norm",
+            "size_bytes",
+            "sha256",
+            "imported_at",
+            "subject_id",
+            "teacher_id",
+            "chapter",
+            "lesson",
+            "school_year",
+            "kind",
+            "note",
+            "available",
+        ],
+    ),
+    ("tags", &["id", "name", "normalized"]),
+    ("file_tags", &["file_id", "tag_id"]),
+    ("activity_log", &["id", "ts", "action", "detail"]),
+    ("hint_rules", &["token", "subject_id", "hits", "last_used"]),
+    ("hint_votes", &["token", "subject_id", "hits", "last_used"]),
+    (
+        "import_skips",
+        &["id", "ts", "sha256", "size_bytes", "original_name"],
+    ),
+];
+
+/// Refuse a catalog this build cannot safely read: a schema
+/// version newer than supported, or a missing expected column.
+/// The one gap a migration fills (`files.lesson`, added at
+/// version 1) is tolerated on a pre-version-1 catalog, because
+/// opening it adds that column.
+fn validate_catalog_columns(conn: &Connection) -> Result<(), String> {
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if version > db::SCHEMA_VERSION {
+        return Err(format!(
+            "Catalog schema version {version} is newer than the supported version ({})",
+            db::SCHEMA_VERSION
+        ));
+    }
+    let mut missing: Vec<String> = Vec::new();
+    for (table, columns) in EXPECTED_CATALOG_COLUMNS {
+        let present: Vec<String> = {
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .map_err(|e| e.to_string())?;
+            let collected = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            collected
+        };
+        for &column in *columns {
+            if *table == "files" && column == "lesson" && version < 1 {
+                continue;
+            }
+            if !present.iter().any(|c| c == column) {
+                missing.push(format!("{table}.{column}"));
+            }
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Catalog is missing expected columns: {}",
+            missing.join(", ")
+        ))
+    }
+}
+
+/// Read a small text file with a hard byte cap. A file over the
+/// cap, or one that is not valid UTF-8 text, reads as absent.
+fn read_text_file_capped(path: &Path, cap: u64) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut text = String::new();
+    if file.by_ref().take(cap + 1).read_to_string(&mut text).is_err() {
+        return None;
+    }
+    if text.len() as u64 > cap {
+        return None;
+    }
+    Some(text)
+}
+
 fn trash_entry_sha256(library_root: &Path, trash_name: &str) -> Option<String> {
     if !is_plain_stored_name(trash_name) {
         return None;
@@ -313,7 +437,7 @@ fn trash_entry_sha256(library_root: &Path, trash_name: &str) -> Option<String> {
         .join("files")
         .join(".trash_meta")
         .join(format!("{trash_name}.json"));
-    let text = std::fs::read_to_string(meta_path).ok()?;
+    let text = read_text_file_capped(&meta_path, MAX_META_FILE_BYTES)?;
     let value: Value = serde_json::from_str(&text).ok()?;
     value
         .get("sha256")
@@ -321,25 +445,29 @@ fn trash_entry_sha256(library_root: &Path, trash_name: &str) -> Option<String> {
         .map(|s| s.trim().to_lowercase())
 }
 
-fn lexical_absolute(path: &Path) -> PathBuf {
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(path)
-    };
-    let mut out = PathBuf::new();
-    for component in joined.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
+/// One owned path component, so a symbolic-link target can be
+/// spliced into the component walk in `normalized_for_compare`.
+#[derive(Clone)]
+enum PathPiece {
+    Prefix(std::ffi::OsString),
+    Root(std::ffi::OsString),
+    CurDir,
+    ParentDir,
+    Normal(std::ffi::OsString),
+}
+
+fn path_pieces(path: &Path) -> std::collections::VecDeque<PathPiece> {
+    path.components()
+        .map(|component| match component {
+            Component::Prefix(prefix) => {
+                PathPiece::Prefix(prefix.as_os_str().to_os_string())
             }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
+            Component::RootDir => PathPiece::Root(component.as_os_str().to_os_string()),
+            Component::CurDir => PathPiece::CurDir,
+            Component::ParentDir => PathPiece::ParentDir,
+            Component::Normal(name) => PathPiece::Normal(name.to_os_string()),
+        })
+        .collect()
 }
 
 fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
@@ -353,31 +481,66 @@ fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     path
 }
 
-/// Absolute form for comparisons only: the longest existing
-/// ancestor is canonicalized and the missing tail appended, so a
-/// destination that does not exist yet still compares by the
-/// folder it would land in.
+/// Absolute form for comparisons only. Components are walked
+/// in order: `.` is dropped, `..` pops the form built so far,
+/// and a component that is a symbolic link or junction is
+/// replaced by its target before the walk continues, so a `..`
+/// after a link pops the target folder -- the same resolution
+/// the filesystem applies. Existing components are
+/// canonicalized as they are added (true case on Windows);
+/// missing tail components stay lexical. A destination that
+/// does not exist yet therefore still compares by the folder it
+/// would land in, and a sibling whose name merely starts with
+/// the library folder name never compares equal, because the
+/// comparison is per component.
 fn normalized_for_compare(path: &Path) -> PathBuf {
-    let absolute = lexical_absolute(path);
-    let mut ancestor = absolute.clone();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while !ancestor.as_os_str().is_empty() && !ancestor.exists() {
-        match ancestor.file_name() {
-            Some(name) => tail.push(name.to_os_string()),
-            None => break,
-        }
-        if !ancestor.pop() {
-            break;
-        }
-    }
-    let mut base = match std::fs::canonicalize(&ancestor) {
-        Ok(p) => strip_verbatim_prefix(p),
-        Err(_) => ancestor,
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
     };
-    for name in tail.iter().rev() {
-        base.push(name);
+    let mut pending = path_pieces(&absolute);
+    let mut out = PathBuf::new();
+    let mut expansions = 0usize;
+    while let Some(piece) = pending.pop_front() {
+        match piece {
+            PathPiece::Prefix(part) | PathPiece::Root(part) => out.push(part),
+            PathPiece::CurDir => {}
+            PathPiece::ParentDir => {
+                out.pop();
+            }
+            PathPiece::Normal(name) => {
+                out.push(&name);
+                let is_link = std::fs::symlink_metadata(&out)
+                    .map(|meta| meta.file_type().is_symlink())
+                    .unwrap_or(false);
+                if is_link && expansions < 40 {
+                    if let Ok(target) = std::fs::read_link(&out) {
+                        expansions += 1;
+                        let parent = out.parent().map(Path::to_path_buf).unwrap_or_default();
+                        let joined = if target.is_absolute() {
+                            target
+                        } else {
+                            parent.join(&target)
+                        };
+                        out = parent;
+                        let mut pieces = path_pieces(&strip_verbatim_prefix(joined));
+                        pieces.append(&mut pending);
+                        pending = pieces;
+                        continue;
+                    }
+                }
+                if out.exists() {
+                    if let Ok(canonical) = std::fs::canonicalize(&out) {
+                        out = strip_verbatim_prefix(canonical);
+                    }
+                }
+            }
+        }
     }
-    base
+    out
 }
 
 fn path_component_key(path: &Path) -> Vec<String> {
@@ -442,6 +605,37 @@ fn check_destination_outside_library(
         }
     }
     Ok(())
+}
+
+/// Refuse a write destination that already exists in any form,
+/// including a broken symbolic link: writing there would replace
+/// whatever sits at that path. The metadata check does not
+/// follow the final component, so a dangling link counts too.
+fn check_destination_absent(destination: &Path) -> Result<(), String> {
+    if std::fs::symlink_metadata(destination).is_ok() {
+        return Err(format!(
+            "Destination {} already exists; choose a different destination",
+            destination.display()
+        ));
+    }
+    Ok(())
+}
+
+/// True when the path names a regular file, following a final
+/// symbolic link to its target. Directories, devices, and other
+/// special files are not regular files.
+fn is_regular_file(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::metadata(path)
+            .map(|target| target.is_file())
+            .unwrap_or(false),
+        Ok(meta) => meta.is_file(),
+        Err(_) => false,
+    }
+}
+
+fn import_source_too_large(len: u64) -> bool {
+    len > MAX_IMPORT_SOURCE_BYTES
 }
 
 /// Selftest catalog check: (present, error). An absent catalog in
@@ -863,12 +1057,30 @@ impl McpServer {
         }
     }
 
-    /// Write connection: opens the catalog creating and migrating
-    /// it when needed. Mutating tools use this one.
+    /// Write connection: opens the existing catalog and migrates
+    /// it, but never creates one. The catalog file must already
+    /// exist -- opening a missing path would create an empty
+    /// file -- and it must carry the expected columns before any
+    /// schema step runs. Mutating tools use this one.
     fn conn(&mut self) -> Result<&mut Connection, String> {
         if self.conn.is_none() {
-            let lib = Library::new(self.root.clone());
-            self.conn = Some(lib.connect()?);
+            let catalog = self.root.join("catalog.db");
+            if !self.root.is_dir() || !catalog.is_file() {
+                return Err(missing_library_error(&self.root));
+            }
+            let mut conn = db::connect(&catalog).map_err(|e| {
+                format!("Could not open catalog {}: {e}", catalog.display())
+            })?;
+            validate_catalog_columns(&conn).map_err(|e| {
+                format!(
+                    "Catalog {} is not a DarsPack catalog: {e}",
+                    catalog.display()
+                )
+            })?;
+            std::fs::create_dir_all(self.root.join("files"))
+                .map_err(|e| e.to_string())?;
+            db::init_schema(&mut conn).map_err(|e| e.to_string())?;
+            self.conn = Some(conn);
         }
         Ok(self.conn.as_mut().unwrap())
     }
@@ -886,6 +1098,12 @@ impl McpServer {
             }
             let conn = db::open_existing(&catalog).map_err(|e| {
                 format!("Could not open catalog {}: {e}", catalog.display())
+            })?;
+            validate_catalog_columns(&conn).map_err(|e| {
+                format!(
+                    "Catalog {} is not a DarsPack catalog: {e}",
+                    catalog.display()
+                )
             })?;
             self.read_conn = Some(conn);
         }
@@ -905,16 +1123,27 @@ impl McpServer {
     fn tool_list_subjects(&mut self) -> Result<Value, String> {
         let conn = self.read_conn()?;
         let mut stmt = conn
-            .prepare("SELECT id, name FROM subjects ORDER BY name")
+            .prepare(&format!(
+                "SELECT id, name FROM subjects ORDER BY name LIMIT {}",
+                MAX_LIST_ITEMS + 1
+            ))
             .map_err(|e| e.to_string())?;
-        let rows = stmt
+        let mut rows = stmt
             .query_map([], |r| {
                 Ok(json!({"id": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?}))
             })
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
-        Ok(json!({ "subjects": rows }))
+        let truncated = rows.len() > MAX_LIST_ITEMS;
+        if truncated {
+            rows.truncate(MAX_LIST_ITEMS);
+        }
+        let mut out = json!({ "subjects": rows });
+        if truncated {
+            out["truncated"] = json!(true);
+        }
+        Ok(out)
     }
 
     fn tool_add_subject(&mut self, args: &Value) -> Result<Value, String> {
@@ -927,6 +1156,9 @@ impl McpServer {
         if name.is_empty() {
             return Ok(err_obj("Subject name cannot be empty"));
         }
+        if name.len() > MAX_NAME_ARG_BYTES {
+            return Ok(err_obj("Subject name is too long"));
+        }
         let conn = self.conn()?;
         let id = db::get_or_create(conn, "subjects", &name)
             .map_err(|e| e.to_string())?
@@ -938,7 +1170,8 @@ impl McpServer {
         let limit = clamp_int(args.get("limit"), 50, LIMIT_MIN, LIMIT_MAX);
         let (rows, vocab, hints) = {
             let conn = self.read_conn()?;
-            let rows = search::search(conn, "", None, None, true, limit)?;
+            // One extra row past the limit says whether more remain.
+            let rows = search::search(conn, "", None, None, true, limit + 1)?;
             let mut stmt = conn
                 .prepare("SELECT name FROM subjects ORDER BY name")
                 .map_err(|e| e.to_string())?;
@@ -953,8 +1186,10 @@ impl McpServer {
                 suggest::load_learned_hints(conn).map_err(|e| e.to_string())?;
             (rows, vocab, hints)
         };
+        let truncated = rows.len() as i64 > limit;
         let items: Vec<Value> = rows
             .iter()
+            .take(limit as usize)
             .map(|r| {
                 let sug = suggest::suggest_from_filename(
                     suggest::stem_of(&r.name),
@@ -973,7 +1208,11 @@ impl McpServer {
                 })
             })
             .collect();
-        Ok(json!({"count": items.len(), "files": items}))
+        let mut out = json!({"count": items.len(), "files": items});
+        if truncated {
+            out["truncated"] = json!(true);
+        }
+        Ok(out)
     }
 
     fn tool_search_files(&mut self, args: &Value) -> Result<Value, String> {
@@ -1000,10 +1239,16 @@ impl McpServer {
         }
 
         let query = value_to_loose_string(args.get("query"));
+        if query.len() > MAX_TEXT_ARG_BYTES {
+            return Ok(err_obj("query is too long"));
+        }
         let limit = clamp_int(args.get("limit"), 20, LIMIT_MIN, LIMIT_MAX);
 
         let subject_id: Option<i64> = match args.get("subject") {
             None | Some(Value::Null) => None,
+            Some(Value::String(subject_name)) if subject_name.len() > MAX_NAME_ARG_BYTES => {
+                return Ok(err_obj("subject is too long"));
+            }
             Some(Value::String(subject_name)) => {
                 let conn = self.read_conn()?;
                 let found = conn
@@ -1026,14 +1271,20 @@ impl McpServer {
 
         let kind: Option<String> = match args.get("kind") {
             None | Some(Value::Null) => None,
+            Some(Value::String(k)) if k.len() > MAX_NAME_ARG_BYTES => {
+                return Ok(err_obj("kind is too long"));
+            }
             Some(Value::String(k)) => Some(k.clone()),
             Some(_) => return Ok(json!({"results": []})),
         };
 
         let conn = self.read_conn()?;
-        let rows = search::search(conn, &query, subject_id, kind.as_deref(), false, limit)?;
+        // One extra row past the limit says whether more remain.
+        let rows = search::search(conn, &query, subject_id, kind.as_deref(), false, limit + 1)?;
+        let truncated = rows.len() as i64 > limit;
         let items: Vec<Value> = rows
             .iter()
+            .take(limit as usize)
             .map(|r| {
                 json!({
                     "id": r.id,
@@ -1047,7 +1298,11 @@ impl McpServer {
                 })
             })
             .collect();
-        Ok(json!({ "results": items }))
+        let mut out = json!({ "results": items });
+        if truncated {
+            out["truncated"] = json!(true);
+        }
+        Ok(out)
     }
 
     fn tool_preview_file(&mut self, args: &Value) -> Result<Value, String> {
@@ -1120,6 +1375,9 @@ impl McpServer {
         if subject.is_empty() {
             return Ok(err_obj("Subject name cannot be empty"));
         }
+        if subject.len() > MAX_NAME_ARG_BYTES {
+            return Ok(err_obj("Subject name is too long"));
+        }
         let chapter_arg = args.get("chapter");
         if !is_valid_chapter_lesson(chapter_arg) {
             return Ok(err_obj("Chapter must be an integer between 1 and 40"));
@@ -1161,10 +1419,19 @@ impl McpServer {
         let school_year: Option<String> = school_year_arg
             .filter(|v| !v.is_null())
             .map(|v| v.as_str().unwrap_or("").to_string());
+        if school_year
+            .as_deref()
+            .map_or(false, |y| y.len() > MAX_SCHOOL_YEAR_BYTES)
+        {
+            return Ok(err_obj("school_year is too long"));
+        }
         let tags_arg = args.get("tags");
         if let Some(v) = tags_arg {
             if !v.is_null() && !v.is_array() {
                 return Ok(err_obj("tags must be a list of strings"));
+            }
+            if v.as_array().map_or(false, |arr| arr.len() > MAX_TAGS_PER_FILE) {
+                return Ok(err_obj("Too many tags"));
             }
         }
         let tags: Vec<String> = tags_arg
@@ -1175,6 +1442,9 @@ impl McpServer {
                     .collect()
             })
             .unwrap_or_default();
+        if tags.iter().any(|t| t.trim().len() > MAX_NAME_ARG_BYTES) {
+            return Ok(err_obj("A tag is too long"));
+        }
         let note_arg = args.get("note");
         if let Some(v) = note_arg {
             if !v.is_null() && !v.is_string() {
@@ -1184,6 +1454,9 @@ impl McpServer {
         let note: Option<String> = note_arg
             .filter(|v| !v.is_null())
             .map(|v| v.as_str().unwrap_or("").to_string());
+        if note.as_deref().map_or(false, |n| n.len() > MAX_TEXT_ARG_BYTES) {
+            return Ok(err_obj("note is too long"));
+        }
 
         // Fetch first: never create the subject for a missing file.
         let conn = self.conn()?;
@@ -1277,6 +1550,9 @@ impl McpServer {
             Some(Value::Array(arr)) => arr.clone(),
             Some(_) => return Ok(err_obj("items must be a list")),
         };
+        if items.len() > MAX_BATCH_ITEMS {
+            return Ok(err_obj("Too many items"));
+        }
         let mut results: Vec<Value> = Vec::new();
         for item in &items {
             if !item.is_object() {
@@ -1308,8 +1584,16 @@ impl McpServer {
                 "existing_id": null,
             }));
         }
+        if path_str.len() > MAX_PATH_ARG_BYTES {
+            return Ok(json!({
+                "status": "error",
+                "message": "path is too long",
+                "file_id": null,
+                "existing_id": null,
+            }));
+        }
         let path = Path::new(path_str);
-        if !path.is_file() {
+        if !is_regular_file(path) {
             return Ok(json!({
                 "status": "error",
                 "message": format!("فایل پیدا نشد: {}", path.display()),
@@ -1325,6 +1609,16 @@ impl McpServer {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path_str.to_string());
+        if let Ok(meta) = std::fs::metadata(path) {
+            if import_source_too_large(meta.len()) {
+                return Ok(json!({
+                    "status": "error",
+                    "message": format!("{display}: file is too large"),
+                    "file_id": null,
+                    "existing_id": null,
+                }));
+            }
+        }
         let lib = self.lib();
         let report = {
             let conn = self.conn()?;
@@ -1355,6 +1649,20 @@ impl McpServer {
                 "message": format!("«{display}» تکرارِ «{}» است", skipped.duplicate_of),
                 "file_id": null,
                 "existing_id": existing_id,
+            }));
+        }
+        // A refused import (a blocked extension, or a
+        // copy/hash failure) is reported by name instead of a
+        // bare failure, so the refusal stays visible.
+        if !report.failed.is_empty() {
+            return Ok(json!({
+                "status": "error",
+                "message": format!(
+                    "{display}: import failed: {}",
+                    report.failed.join(", ")
+                ),
+                "file_id": null,
+                "existing_id": null,
             }));
         }
         Ok(json!({
@@ -1428,13 +1736,17 @@ impl McpServer {
         let meta_dir = self.files_dir().join(".trash_meta");
         let trash_dir = self.files_dir().join(".trash");
         let mut items: Vec<Value> = Vec::new();
+        let mut truncated = false;
         for entry in &entries {
+            if items.len() >= MAX_LIST_ITEMS {
+                truncated = true;
+                break;
+            }
             if !is_plain_stored_name(&entry.trash_name) {
                 continue;
             }
             let meta_path = meta_dir.join(format!("{}.json", entry.trash_name));
-            let meta: Value = std::fs::read_to_string(&meta_path)
-                .ok()
+            let meta: Value = read_text_file_capped(&meta_path, MAX_META_FILE_BYTES)
                 .and_then(|t| serde_json::from_str(&t).ok())
                 .unwrap_or_else(|| json!({}));
             let sha: Option<String> = trash_entry_sha256(&self.root, &entry.trash_name)
@@ -1467,7 +1779,11 @@ impl McpServer {
                 "meta": meta,
             }));
         }
-        Ok(json!({"count": items.len(), "items": items}))
+        let mut out = json!({"count": items.len(), "items": items});
+        if truncated {
+            out["truncated"] = json!(true);
+        }
+        Ok(out)
     }
 
     fn tool_restore_trash_file(&mut self, args: &Value) -> Result<Value, String> {
@@ -1477,6 +1793,9 @@ impl McpServer {
         let lib = self.lib();
         let entries = lib.list_trash();
         let raw_name = args.get("trash_name").and_then(|v| v.as_str()).unwrap_or("");
+        if raw_name.len() > MAX_NAME_ARG_BYTES {
+            return Ok(err_obj("trash_name is too long"));
+        }
         let matched = if !raw_name.trim().is_empty() {
             let wanted = raw_name.trim().to_string();
             entries.iter().find(|e| e.trash_name == wanted).cloned()
@@ -1494,6 +1813,9 @@ impl McpServer {
                 Ok(None) => match args.get("original_name") {
                     None | Some(Value::Null) => None,
                     Some(Value::String(s)) if !s.trim().is_empty() => {
+                        if s.len() > MAX_NAME_ARG_BYTES {
+                            return Ok(err_obj("original_name is too long"));
+                        }
                         let wanted = s.trim().to_string();
                         entries
                             .iter()
@@ -1591,7 +1913,8 @@ impl McpServer {
         let fetch = |conn: &Connection, where_clause: &str, key: &str| -> Result<Vec<(i64, String, i64, String, String)>, String> {
             let sql = format!(
                 "SELECT id, original_name, size_bytes, sha256, imported_at FROM files \
-                 WHERE {where_clause} ORDER BY imported_at"
+                 WHERE {where_clause} ORDER BY imported_at LIMIT {}",
+                MAX_GROUP_FILES + 1
             );
             let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
             let rows = stmt
@@ -1610,9 +1933,13 @@ impl McpServer {
             Ok(rows)
         };
 
-        let dup_shas: Vec<String> = {
+        let mut any_truncated = false;
+        let mut dup_shas: Vec<String> = {
             let mut stmt = conn
-                .prepare("SELECT sha256 FROM files GROUP BY sha256 HAVING COUNT(*) > 1")
+                .prepare(&format!(
+                    "SELECT sha256 FROM files GROUP BY sha256 HAVING COUNT(*) > 1 LIMIT {}",
+                    MAX_DUPLICATE_GROUPS + 1
+                ))
                 .map_err(|e| e.to_string())?;
             let collected = stmt
                 .query_map([], |r| r.get::<_, String>(0))
@@ -1621,26 +1948,42 @@ impl McpServer {
                 .map_err(|e| e.to_string())?;
             collected
         };
+        if dup_shas.len() > MAX_DUPLICATE_GROUPS {
+            dup_shas.truncate(MAX_DUPLICATE_GROUPS);
+            any_truncated = true;
+        }
         let mut exact = Vec::new();
         for sha in &dup_shas {
             let rows = fetch(conn, "sha256 = ?1", sha)?;
             if rows.is_empty() {
                 continue;
             }
-            let wasted = ((rows.len() - 1) as i64) * rows[0].2;
-            exact.push(json!({
+            let group_truncated = rows.len() > MAX_GROUP_FILES;
+            let shown: &[(i64, String, i64, String, String)] = if group_truncated {
+                &rows[..MAX_GROUP_FILES]
+            } else {
+                &rows
+            };
+            let wasted = ((shown.len() - 1) as i64) * rows[0].2;
+            let mut group = json!({
                 "label": "تکراری کامل",
-                "detail": format!("{} نسخه‌ی یکسان — فضای اشغال‌شده‌ی تکراری: {} بایت", rows.len(), wasted),
-                "files": serialize(&rows),
-            }));
+                "detail": format!("{} نسخه‌ی یکسان — فضای اشغال‌شده‌ی تکراری: {} بایت", shown.len(), wasted),
+                "files": serialize(shown),
+            });
+            if group_truncated {
+                group["truncated"] = json!(true);
+                any_truncated = true;
+            }
+            exact.push(group);
         }
 
-        let conflict_names: Vec<String> = {
+        let mut conflict_names: Vec<String> = {
             let mut stmt = conn
-                .prepare(
+                .prepare(&format!(
                     "SELECT name_norm FROM files GROUP BY name_norm \
-                     HAVING COUNT(DISTINCT sha256) > 1",
-                )
+                     HAVING COUNT(DISTINCT sha256) > 1 LIMIT {}",
+                    MAX_DUPLICATE_GROUPS + 1
+                ))
                 .map_err(|e| e.to_string())?;
             let collected = stmt
                 .query_map([], |r| r.get::<_, String>(0))
@@ -1649,26 +1992,48 @@ impl McpServer {
                 .map_err(|e| e.to_string())?;
             collected
         };
+        if conflict_names.len() > MAX_DUPLICATE_GROUPS {
+            conflict_names.truncate(MAX_DUPLICATE_GROUPS);
+            any_truncated = true;
+        }
         let mut conflicts = Vec::new();
         for name in &conflict_names {
             let rows = fetch(conn, "name_norm = ?1", name)?;
-            conflicts.push(json!({
+            let group_truncated = rows.len() > MAX_GROUP_FILES;
+            let shown: &[(i64, String, i64, String, String)] = if group_truncated {
+                &rows[..MAX_GROUP_FILES]
+            } else {
+                &rows
+            };
+            let mut group = json!({
                 "label": "نسخه‌های متفاوت با نام یکسان",
                 "detail": "احتمالاً نسخه‌های مختلف یک فایل‌اند — قبل از استفاده مقایسه کن",
-                "files": serialize(&rows),
-            }));
+                "files": serialize(shown),
+            });
+            if group_truncated {
+                group["truncated"] = json!(true);
+                any_truncated = true;
+            }
+            conflicts.push(group);
         }
 
-        Ok(json!({
+        let mut out = json!({
             "exact_duplicates": exact,
             "version_conflicts": conflicts,
-        }))
+        });
+        if any_truncated {
+            out["truncated"] = json!(true);
+        }
+        Ok(out)
     }
 
     fn tool_export_package(&mut self, args: &Value) -> Result<Value, String> {
         let Some(raw_ids) = args.get("file_ids").and_then(|v| v.as_array()) else {
             return Ok(err_obj("file_ids must be a list of integers"));
         };
+        if raw_ids.len() > MAX_EXPORT_FILE_IDS {
+            return Ok(err_obj("file_ids list is too long"));
+        }
         let mut file_ids: Vec<i64> = Vec::new();
         for fid in raw_ids {
             let parsed = match fid {
@@ -1690,6 +2055,9 @@ impl McpServer {
         if output_path.trim().is_empty() {
             return Ok(err_obj("output_path is required"));
         }
+        if output_path.len() > MAX_PATH_ARG_BYTES {
+            return Ok(err_obj("output_path is too long"));
+        }
         if file_ids.is_empty() {
             return Ok(err_obj("file_ids cannot be empty"));
         }
@@ -1699,6 +2067,10 @@ impl McpServer {
             &out_path,
             &settings_file_path(),
         ) {
+            return Ok(err_obj(&e));
+        }
+        // Never replace a file that is already there.
+        if let Err(e) = check_destination_absent(&out_path) {
             return Ok(err_obj(&e));
         }
         if let Some(parent) = out_path.parent() {
@@ -1740,8 +2112,11 @@ impl McpServer {
         if raw.trim().is_empty() {
             return Ok(err_obj("package_path is required"));
         }
+        if raw.len() > MAX_PATH_ARG_BYTES {
+            return Ok(err_obj("package_path is too long"));
+        }
         let path = Path::new(raw);
-        if !path.is_file() {
+        if !is_regular_file(path) {
             return Ok(err_obj(&format!("Package file not found: {}", path.display())));
         }
         let report = package::verify_package(path);
@@ -1749,6 +2124,16 @@ impl McpServer {
     }
 
     fn tool_backup_library(&mut self, args: &Value) -> Result<Value, String> {
+        // The backup snapshot opens the catalog itself, so the
+        // existing-catalog guard runs here, before any of that.
+        if !self.root.is_dir() || !self.root.join("catalog.db").is_file() {
+            return Err(missing_library_error(&self.root));
+        }
+        if let Some(raw_dir) = args.get("output_dir").and_then(|v| v.as_str()) {
+            if raw_dir.len() > MAX_PATH_ARG_BYTES {
+                return Ok(err_obj("output_dir is too long"));
+            }
+        }
         let out_dir = args
             .get("output_dir")
             .and_then(|v| v.as_str())
@@ -1767,6 +2152,11 @@ impl McpServer {
             &out_file,
             &settings_file_path(),
         ) {
+            return Ok(err_obj(&e));
+        }
+        // The generated name is unused today; check again so a
+        // name taken since it was picked is never replaced.
+        if let Err(e) = check_destination_absent(&out_file) {
             return Ok(err_obj(&e));
         }
         std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
@@ -1794,12 +2184,14 @@ impl McpServer {
 
     fn tool_get_stats(&mut self) -> Result<Value, String> {
         let conn = self.read_conn()?;
-        let per_subject: Vec<Value> = {
+        let mut truncated = false;
+        let mut per_subject: Vec<Value> = {
             let mut stmt = conn
-                .prepare(
+                .prepare(&format!(
                     "SELECT s.name, COUNT(*) FROM files f JOIN subjects s ON s.id = f.subject_id \
-                     GROUP BY s.name ORDER BY COUNT(*) DESC",
-                )
+                     GROUP BY s.name ORDER BY COUNT(*) DESC LIMIT {}",
+                    MAX_LIST_ITEMS + 1
+                ))
                 .map_err(|e| e.to_string())?;
             let collected = stmt
                 .query_map([], |r| {
@@ -1810,12 +2202,17 @@ impl McpServer {
                 .map_err(|e| e.to_string())?;
             collected
         };
-        let per_kind: Vec<Value> = {
+        if per_subject.len() > MAX_LIST_ITEMS {
+            per_subject.truncate(MAX_LIST_ITEMS);
+            truncated = true;
+        }
+        let mut per_kind: Vec<Value> = {
             let mut stmt = conn
-                .prepare(
+                .prepare(&format!(
                     "SELECT kind, COUNT(*) FROM files WHERE kind IS NOT NULL \
-                     GROUP BY kind ORDER BY COUNT(*) DESC",
-                )
+                     GROUP BY kind ORDER BY COUNT(*) DESC LIMIT {}",
+                    MAX_LIST_ITEMS + 1
+                ))
                 .map_err(|e| e.to_string())?;
             let collected = stmt
                 .query_map([], |r| {
@@ -1847,14 +2244,22 @@ impl McpServer {
                 |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
-        Ok(json!({
+        if per_kind.len() > MAX_LIST_ITEMS {
+            per_kind.truncate(MAX_LIST_ITEMS);
+            truncated = true;
+        }
+        let mut out = json!({
             "file_count": file_count,
             "total_bytes": total_bytes,
             "dedup_bytes_saved": dedup_bytes,
             "unclassified_count": unclassified,
             "per_subject": per_subject,
             "per_kind": per_kind,
-        }))
+        });
+        if truncated {
+            out["truncated"] = json!(true);
+        }
+        Ok(out)
     }
 
     fn call_tool(&mut self, name: &str, args: &Value) -> Result<Value, String> {
@@ -2043,10 +2448,20 @@ impl McpServer {
     }
 
     pub fn handle_message(&mut self, req: &Value) -> Option<Value> {
+        self.handle_message_at_depth(req, 0)
+    }
+
+    fn handle_message_at_depth(&mut self, req: &Value, depth: usize) -> Option<Value> {
+        if depth > 32 {
+            return Some(Self::error_reply(Value::Null, -32600, "Invalid Request"));
+        }
         if let Some(arr) = req.as_array() {
+            if arr.len() > MAX_BATCH_MESSAGES {
+                return Some(Self::error_reply(Value::Null, -32600, "Batch too large"));
+            }
             let replies: Vec<Value> = arr
                 .iter()
-                .filter_map(|item| self.handle_message(item))
+                .filter_map(|item| self.handle_message_at_depth(item, depth + 1))
                 .collect();
             if replies.is_empty() {
                 None
@@ -2185,6 +2600,74 @@ fn print_config(library_arg: Option<String>, opencode: bool) -> Value {
     }
 }
 
+enum CappedLine {
+    Line,
+    Eof,
+    TooLarge,
+}
+
+/// Discard the rest of the current line, through its newline.
+fn drain_rest_of_line(reader: &mut impl BufRead) -> std::io::Result<()> {
+    loop {
+        let mut scratch: Vec<u8> = Vec::new();
+        let count = reader
+            .by_ref()
+            .take(64 * 1024)
+            .read_until(b'\n', &mut scratch)?;
+        if count == 0 || scratch.ends_with(b"\n") {
+            return Ok(());
+        }
+    }
+}
+
+/// Read one newline-terminated line with a hard cap on its byte
+/// length, excluding the newline. An over-cap line is drained
+/// to its newline and reported as `TooLarge`, so the next read
+/// starts at the following line. A final line without a newline
+/// still counts as a line.
+fn read_capped_line(
+    reader: &mut impl BufRead,
+    line: &mut String,
+    limit: usize,
+) -> std::io::Result<CappedLine> {
+    line.clear();
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        let room = (limit + 1).saturating_sub(bytes.len());
+        if room == 0 {
+            drain_rest_of_line(reader)?;
+            return Ok(CappedLine::TooLarge);
+        }
+        let count = reader
+            .by_ref()
+            .take(room as u64)
+            .read_until(b'\n', &mut bytes)?;
+        if count == 0 {
+            if bytes.is_empty() {
+                return Ok(CappedLine::Eof);
+            }
+            break;
+        }
+        if bytes.ends_with(b"\n") {
+            bytes.pop();
+            if bytes.len() > limit {
+                return Ok(CappedLine::TooLarge);
+            }
+            break;
+        }
+    }
+    *line = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "line is not valid UTF-8",
+            ))
+        }
+    };
+    Ok(CappedLine::Line)
+}
+
 fn run_stdio_server(root: PathBuf) -> i32 {
     let mut server = McpServer::new(root);
     let stdin = std::io::stdin();
@@ -2193,10 +2676,24 @@ fn run_stdio_server(root: PathBuf) -> i32 {
     let mut out = stdout.lock();
     let mut line = String::new();
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
+        match read_capped_line(&mut reader, &mut line, MAX_MESSAGE_BYTES) {
+            Ok(CappedLine::Line) => {}
+            Ok(CappedLine::Eof) => break,
+            Ok(CappedLine::TooLarge) => {
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {"code": -32600, "message": "Message too large"},
+                });
+                let data = match serde_json::to_string(&response) {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                };
+                if writeln!(out, "{data}").is_err() || out.flush().is_err() {
+                    break;
+                }
+                continue;
+            }
             Err(_) => break,
         }
         let trimmed = line
@@ -2914,6 +3411,309 @@ mod tests {
         assert_eq!(code, 0);
         assert_eq!(report["ok"], true);
         let _ = std::fs::remove_dir_all(&seeded_base);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn destination_confinement_case_dotdot_and_sibling() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-mcp-confine-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let library = base.join("library");
+        let outside = base.join("outside");
+        let config = base.join("config");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        let settings = config.join("settings.json");
+
+        // A `..` segment that lands back inside the library is
+        // still inside, even though the path starts outside it.
+        let escape = outside.join("..").join("library").join("pkg.zip");
+        let hit = check_destination_outside_library(&library, &escape, &settings);
+        assert!(hit.unwrap_err().contains("inside the library"));
+
+        // A sibling folder sharing the library name prefix is
+        // outside: the comparison is per component.
+        let sibling = base.join("library2");
+        assert!(
+            check_destination_outside_library(
+                &library,
+                &sibling.join("pkg.zip"),
+                &settings,
+            )
+            .is_ok()
+        );
+
+        // Windows names ignore case.
+        if cfg!(windows) {
+            let upper = base.join("LIBRARY").join("PKG.ZIP");
+            assert!(
+                check_destination_outside_library(&library, &upper, &settings).is_err()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn destination_confinement_symlink_alias() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-mcp-symlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let library = base.join("library");
+        let outside = base.join("outside");
+        let config = base.join("config");
+        std::fs::create_dir_all(library.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        let settings = config.join("settings.json");
+        let link = base.join("outlink");
+
+        // Link creation may need a privilege this host does not
+        // grant; where it is refused, the alias checks are
+        // skipped rather than failed.
+        #[cfg(unix)]
+        let link_ok = std::os::unix::fs::symlink(library.join("sub"), &link).is_ok();
+        #[cfg(windows)]
+        let link_ok = std::os::windows::fs::symlink_dir(library.join("sub"), &link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let link_ok = false;
+        if !link_ok {
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+
+        // A destination reached through the link lands in the
+        // library, whatever its lexical prefix says.
+        let through = link.join("pkg.zip");
+        let hit = check_destination_outside_library(&library, &through, &settings);
+        assert!(hit.unwrap_err().contains("inside the library"));
+
+        // A `..` right after the link pops the target folder,
+        // not the folder holding the link.
+        let dotdot = link.join("..").join("evil.zip");
+        let hit = check_destination_outside_library(&library, &dotdot, &settings);
+        assert!(hit.unwrap_err().contains("inside the library"));
+
+        // A broken link still counts as an existing destination.
+        let broken = outside.join("broken.zip");
+        #[cfg(unix)]
+        let broken_ok = std::os::unix::fs::symlink("missing-target.zip", &broken).is_ok();
+        #[cfg(windows)]
+        let broken_ok =
+            std::os::windows::fs::symlink_file("missing-target.zip", &broken).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let broken_ok = false;
+        if broken_ok {
+            assert!(check_destination_absent(&broken).is_err());
+            let _ = std::fs::remove_file(&broken);
+        }
+
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn export_refuses_to_overwrite_an_existing_file() {
+        let (mut server, base) = test_server("overwrite");
+        let unclassified = call_tool(
+            &mut server,
+            "darspack_get_unclassified_files",
+            json!({}),
+        );
+        let target = unclassified["files"][0]["id"].as_i64().unwrap();
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let existing = outside.join("pkg.zip");
+        std::fs::write(&existing, b"keep me").unwrap();
+
+        let exported = call_tool(
+            &mut server,
+            "darspack_export_package",
+            json!({
+                "file_ids": [target],
+                "output_path": existing.to_string_lossy(),
+            }),
+        );
+        assert!(
+            exported["error"]
+                .as_str()
+                .unwrap()
+                .contains("already exists"),
+            "{exported}"
+        );
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep me".to_vec());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_refuses_directories_and_blocked_extensions() {
+        let (mut server, base) = test_server("import-refuse");
+        let before = call_tool(&mut server, "darspack_get_stats", json!({}));
+        let count_before = before["file_count"].as_i64().unwrap();
+
+        let src_dir = base.join("source-dir");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let dir_import = call_tool(
+            &mut server,
+            "darspack_import_file",
+            json!({"path": src_dir.to_string_lossy()}),
+        );
+        assert_eq!(dir_import["status"], "error", "{dir_import}");
+
+        let evil = base.join("payload.exe");
+        std::fs::write(&evil, b"nope").unwrap();
+        let blocked = call_tool(
+            &mut server,
+            "darspack_import_file",
+            json!({"path": evil.to_string_lossy()}),
+        );
+        assert_eq!(blocked["status"], "error", "{blocked}");
+
+        let after = call_tool(&mut server, "darspack_get_stats", json!({}));
+        assert_eq!(after["file_count"].as_i64().unwrap(), count_before);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn writable_tools_do_not_create_a_missing_catalog() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-mcptest-nocreate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("library");
+        let mut server = McpServer::new(root.clone());
+
+        let added = call_tool(
+            &mut server,
+            "darspack_add_subject",
+            json!({"name": "ریاضی"}),
+        );
+        assert!(
+            added["error"]
+                .as_str()
+                .unwrap()
+                .contains("Library not found"),
+            "{added}"
+        );
+
+        let out_dir = base.join("out");
+        let backed = call_tool(
+            &mut server,
+            "darspack_backup_library",
+            json!({"output_dir": out_dir.to_string_lossy()}),
+        );
+        assert!(
+            backed["error"]
+                .as_str()
+                .unwrap()
+                .contains("Library not found"),
+            "{backed}"
+        );
+        assert!(!root.exists());
+        assert!(!out_dir.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn oversized_stdin_line_is_refused_and_drained() {
+        let mut reader = std::io::Cursor::new(b"123456789\nnext\n".to_vec());
+        let mut line = String::new();
+        assert!(matches!(
+            read_capped_line(&mut reader, &mut line, 8).unwrap(),
+            CappedLine::TooLarge
+        ));
+        assert!(matches!(
+            read_capped_line(&mut reader, &mut line, 8).unwrap(),
+            CappedLine::Line
+        ));
+        assert_eq!(line, "next");
+        assert!(matches!(
+            read_capped_line(&mut reader, &mut line, 8).unwrap(),
+            CappedLine::Eof
+        ));
+
+        // Exactly at the cap still reads.
+        let mut exact = std::io::Cursor::new(b"12345678\n".to_vec());
+        assert!(matches!(
+            read_capped_line(&mut exact, &mut line, 8).unwrap(),
+            CappedLine::Line
+        ));
+        assert_eq!(line, "12345678");
+    }
+
+    #[test]
+    fn oversized_arguments_are_refused() {
+        let mut server = McpServer::new(PathBuf::from("does-not-matter"));
+        let long_path = "x".repeat(MAX_PATH_ARG_BYTES + 1);
+        let imported = call_tool(
+            &mut server,
+            "darspack_import_file",
+            json!({"path": long_path}),
+        );
+        assert_eq!(imported["status"], "error", "{imported}");
+        assert!(imported["message"]
+            .as_str()
+            .unwrap()
+            .contains("too long"), "{imported}");
+
+        let items: Vec<Value> = (0..=MAX_BATCH_ITEMS)
+            .map(|i| json!({"file_id": i, "subject": "x"}))
+            .collect();
+        let batched = call_tool(
+            &mut server,
+            "darspack_batch_classify",
+            json!({"items": items}),
+        );
+        assert!(batched["error"]
+            .as_str()
+            .unwrap()
+            .contains("Too many"), "{batched}");
+
+        assert!(import_source_too_large(MAX_IMPORT_SOURCE_BYTES + 1));
+        assert!(!import_source_too_large(MAX_IMPORT_SOURCE_BYTES));
+    }
+
+    #[test]
+    fn oversized_message_batch_is_refused() {
+        let mut server = McpServer::new(PathBuf::from("does-not-matter"));
+        let mut batch: Vec<Value> = Vec::new();
+        for _ in 0..=MAX_BATCH_MESSAGES {
+            batch.push(json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}));
+        }
+        let resp = server.handle_message(&Value::Array(batch)).unwrap();
+        assert_eq!(resp["error"]["code"], -32600);
+    }
+
+    #[test]
+    fn list_subjects_truncates_with_a_flag() {
+        let (mut server, base) = test_server("listcap");
+        let root = base.join("library");
+        {
+            let conn = Connection::open(root.join("catalog.db")).unwrap();
+            conn.execute_batch("BEGIN").unwrap();
+            for i in 0..(MAX_LIST_ITEMS + 5) {
+                let name = format!("subject-{i}");
+                conn.execute(
+                    "INSERT OR IGNORE INTO subjects(name, normalized) VALUES (?1, ?2)",
+                    params![name, name],
+                )
+                .unwrap();
+            }
+            conn.execute_batch("COMMIT").unwrap();
+        }
+        let listed = call_tool(&mut server, "darspack_list_subjects", json!({}));
+        assert_eq!(
+            listed["subjects"].as_array().unwrap().len(),
+            MAX_LIST_ITEMS
+        );
+        assert_eq!(listed["truncated"], true);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
