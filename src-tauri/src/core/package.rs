@@ -586,6 +586,11 @@ fn claim_move_package(src: &Path, dest: &Path) -> Result<(), ClaimFailure> {
     }
 }
 
+/// Whether a failed row insert reports its primary key as taken.
+fn insert_conflict_is_pk(message: &str) -> bool {
+    message.contains("UNIQUE constraint failed: files.id")
+}
+
 /// Read a whole stream up to `cap` bytes. A longer stream is an
 /// error even when a header declared a smaller size, because the
 /// cap is enforced on the bytes actually read.
@@ -1517,6 +1522,7 @@ pub fn import_package(
         }
         let ext = sanitized_extension(&original_name);
         let mut outcome = ClaimOutcome::Failed;
+        let mut source_path = tmp_path.clone();
         for _attempt in 0..MAX_CLAIM_ATTEMPTS {
             let decision = (|| -> Result<Result<i64, String>, String> {
                 let tx = conn
@@ -1555,37 +1561,25 @@ pub fn import_package(
             let stored_name = format!("{id:06}{ext}");
             let dest_path = files_dir.join(&stored_name);
             // Claim the destination without overwriting: only the
-            // attempt that claims the name owns the path.
-            match claim_move_package(&tmp_path, &dest_path) {
-                Ok(()) => {
-                    outcome = ClaimOutcome::Claimed(id, stored_name, dest_path);
-                    break;
+            // attempt that claims the name owns the path. The claimed
+            // path becomes the source for a later retry, so the bytes
+            // survive a lost insert; a retry that lands on the same
+            // name is already at its destination.
+            if source_path != dest_path {
+                match claim_move_package(&source_path, &dest_path) {
+                    Ok(()) => {
+                        source_path = dest_path.clone();
+                    }
+                    Err(ClaimFailure::AlreadyExists) => continue,
+                    Err(ClaimFailure::Other(_)) => break,
                 }
-                Err(ClaimFailure::AlreadyExists) => continue,
-                Err(ClaimFailure::Other(_)) => break,
             }
-        }
-        let (id, stored_name, dest_path) = match outcome {
-            ClaimOutcome::Claimed(id, name, path) => (id, name, path),
-            ClaimOutcome::Duplicate(duplicate_of) => {
-                let _ = std::fs::remove_file(&tmp_path);
-                report.skipped.push(SkippedDuplicate {
-                    name: original_name,
-                    duplicate_of,
-                });
-                continue;
-            }
-            ClaimOutcome::Failed => {
-                let _ = std::fs::remove_file(&tmp_path);
-                report.failed.push(original_name);
-                continue;
-            }
-        };
 
         // Short inserting transaction: the duplicate check runs
-        // again under the write lock, so two concurrent imports
-        // of the same bytes cannot both insert. On any failure
-        // here only this attempt's claimed path is removed.
+        // again under the write lock, so two imports of the same
+        // bytes cannot both insert. When the allocated id was taken
+        // by another writer in between, the claimed path stays as
+        // the source and allocation runs again for a fresh id.
         let insert_outcome = (|| -> Result<Option<String>, String> {
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -1623,16 +1617,34 @@ pub fn import_package(
                     now_iso(),
                     final_chapter,
                     final_lesson,
-                    entry.school_year,
-                    final_kind,
+                    entry.school_year.clone(),
+                    final_kind.clone(),
                 ],
             )
             .map_err(err_text)?;
             tx.commit().map_err(err_text)?;
             Ok(None)
         })();
-        match insert_outcome {
-            Ok(None) => {
+            match insert_outcome {
+                Ok(None) => {
+                    outcome = ClaimOutcome::Claimed(id, stored_name, dest_path);
+                    break;
+                }
+                Ok(Some(duplicate_of)) => {
+                    outcome = ClaimOutcome::Duplicate(duplicate_of);
+                    break;
+                }
+                Err(e) if insert_conflict_is_pk(&e) => {
+                    continue;
+                }
+                Err(_) => {
+                    outcome = ClaimOutcome::Failed;
+                    break;
+                }
+            }
+        }
+        match outcome {
+            ClaimOutcome::Claimed(id, _stored_name, _dest_path) => {
                 report.imported.push(ImportSuggestion {
                     file_id: id,
                     subject: suggestion_subject,
@@ -1644,15 +1656,15 @@ pub fn import_package(
                     source: suggestion_source,
                 });
             }
-            Ok(Some(duplicate_of)) => {
-                let _ = std::fs::remove_file(&dest_path);
+            ClaimOutcome::Duplicate(duplicate_of) => {
+                let _ = std::fs::remove_file(&source_path);
                 report.skipped.push(SkippedDuplicate {
                     name: original_name,
                     duplicate_of,
                 });
             }
-            Err(_) => {
-                let _ = std::fs::remove_file(&dest_path);
+            ClaimOutcome::Failed => {
+                let _ = std::fs::remove_file(&source_path);
                 report.failed.push(original_name);
             }
         }
@@ -3349,5 +3361,16 @@ mod tests {
         );
         assert_eq!(report.imported[0].chapter, Some(3));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn insert_conflict_classification() {
+        assert!(insert_conflict_is_pk(
+            "خطا در بسته: UNIQUE constraint failed: files.id"
+        ));
+        assert!(!insert_conflict_is_pk(
+            "UNIQUE constraint failed: subjects.name"
+        ));
+        assert!(!insert_conflict_is_pk("database is locked"));
     }
 }
