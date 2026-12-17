@@ -16,17 +16,18 @@ jobs:
         with:
           persist-credentials: false
 
-      # Frozen installs are used whenever the lockfiles are present
-      # (`npm ci`, `cargo --locked`); until `package-lock.json` and
-      # `Cargo.lock` are committed, npm caching stays off (its cache
-      # key needs the lockfile) and the fallback install resolves
-      # from the recorded version ranges.
+      # Installs are frozen: `npm ci` and `cargo --locked` resolve
+      # dependencies only from the committed lockfiles.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
 
       - name: Install frontend dependencies
-        run: if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+        run: npm ci --no-fund
+
+      - name: Audit frontend dependencies (report only)
+        continue-on-error: true
+        run: npm audit --audit-level=high
 
       - name: Test (frontend)
         run: npm test
@@ -58,21 +59,17 @@ jobs:
       - name: Test (Rust core)
         working-directory: src-tauri
         run: |
-          if [ -f Cargo.lock ]; then cargo test --locked; else cargo test; fi
+          cargo test --locked
 
-      # Format drift is reported without failing the job, until the
-      # tree is formatted throughout; clippy runs without
-      # `-D warnings` for the same reason.
-      - name: Format check (non-blocking)
-        continue-on-error: true
+      - name: Format check
         run: cargo fmt --all --manifest-path src-tauri/Cargo.toml -- --check
 
       - name: Clippy
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml
+        run: cargo clippy --all-targets --locked --manifest-path src-tauri/Cargo.toml -- -D warnings
 
       - name: Smoke test MCP sidecar over stdio
         run: |
-          if [ -f src-tauri/Cargo.lock ]; then cargo build --locked --bin darspack-mcp --manifest-path src-tauri/Cargo.toml; else cargo build --bin darspack-mcp --manifest-path src-tauri/Cargo.toml; fi
+          cargo build --locked --bin darspack-mcp --manifest-path src-tauri/Cargo.toml
           python3 scripts/mcp_smoke.py src-tauri/target/debug/darspack-mcp
 
       - name: Check version consistency
@@ -99,7 +96,7 @@ jobs:
           node-version: '22'
 
       - name: Install frontend dependencies
-        run: if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+        run: npm ci --no-fund
 
       - name: Build frontend
         run: npm run build
@@ -150,7 +147,7 @@ jobs:
       - name: Install frontend dependencies
         shell: pwsh
         run: |
-          if (Test-Path package-lock.json) { npm ci --no-audit --no-fund } else { npm install --no-audit --no-fund }
+          npm ci --no-fund
 
       # The bundler includes every bin target of the package, so the
       # sidecar ships beside the main app; this pre-build feeds the
@@ -158,14 +155,14 @@ jobs:
       - name: Build MCP sidecar
         shell: pwsh
         run: |
-          if (Test-Path src-tauri/Cargo.lock) { cargo build --locked --release --bin darspack-mcp --manifest-path src-tauri/Cargo.toml } else { cargo build --release --bin darspack-mcp --manifest-path src-tauri/Cargo.toml }
+          cargo build --locked --release --bin darspack-mcp --manifest-path src-tauri/Cargo.toml
 
       - name: Smoke test MCP sidecar over stdio
         shell: pwsh
         run: python scripts/mcp_smoke.py src-tauri/target/release/darspack-mcp.exe
 
       - name: Build installers (NSIS + MSI)
-        run: npm run tauri -- build --bundles nsis,msi
+        run: npm run tauri -- build --bundles nsis,msi -- --locked
 
       - name: Stage release assets (installer + portable zip + checksums)
         shell: pwsh
@@ -221,19 +218,19 @@ jobs:
             libgtk-3-dev patchelf
 
       - name: Install frontend dependencies
-        run: if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+        run: npm ci --no-fund
 
       # The bundler includes every bin target of the package, so the
       # sidecar ships beside the main app; this pre-build feeds the
       # smoke test below.
       - name: Build MCP sidecar
-        run: if [ -f src-tauri/Cargo.lock ]; then cargo build --locked --release --bin darspack-mcp --manifest-path src-tauri/Cargo.toml; else cargo build --release --bin darspack-mcp --manifest-path src-tauri/Cargo.toml; fi
+        run: cargo build --locked --release --bin darspack-mcp --manifest-path src-tauri/Cargo.toml
 
       - name: Smoke test MCP sidecar over stdio
         run: python3 scripts/mcp_smoke.py src-tauri/target/release/darspack-mcp
 
       - name: Build packages (deb + AppImage)
-        run: npm run tauri -- build --bundles deb,appimage
+        run: npm run tauri -- build --bundles deb,appimage -- --locked
 
       - name: Stage release assets (packages + portable tarball + checksums)
         run: |
