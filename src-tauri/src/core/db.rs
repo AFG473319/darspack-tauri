@@ -239,7 +239,14 @@ pub fn open_existing_readwrite(db_path: &Path) -> Result<Connection, String> {
 /// A catalog from a newer schema is refused before anything is
 /// created or altered.
 pub fn init_schema(conn: &mut Connection) -> Result<(), String> {
-    check_schema_version(conn)?;
+    // A catalog already at the current version needs no DDL and
+    // no migration: running the creation batch again would only
+    // rewrite catalog pages on every open. The expected columns
+    // are still validated, so a current-version file missing
+    // part of the schema refuses instead of being rebuilt.
+    if check_schema_version(conn)? == SCHEMA_VERSION {
+        return validate_expected_columns(conn);
+    }
     if let Err(batch_err) = conn.execute_batch(SCHEMA) {
         // A catalog missing a column the schema batch references
         // (an index on files(sha256), say) stops the batch with a
@@ -433,6 +440,26 @@ mod tests {
         // idempotent: a second open changes nothing
         init_schema(&mut conn).unwrap();
         assert_eq!(user_version(&conn), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn init_schema_skips_ddl_when_version_is_current() {
+        let (_path, mut conn) = temp_db("skipddl");
+        init_schema(&mut conn).unwrap();
+        assert_eq!(user_version(&conn), SCHEMA_VERSION);
+        // With the version already current, a missing index is
+        // not recreated: the creation batch does not run again.
+        conn.execute("DROP INDEX idx_files_sha", []).unwrap();
+        init_schema(&mut conn).unwrap();
+        let indexes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'index' AND name = 'idx_files_sha'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexes, 0, "current catalogs skip the creation batch");
     }
 
     #[test]

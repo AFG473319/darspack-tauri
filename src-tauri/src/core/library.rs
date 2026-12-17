@@ -192,6 +192,63 @@ impl Library {
         self.open_catalog(false)
     }
 
+    /// Open an existing library folder read-write without
+    /// creating or migrating anything and without sweeping
+    /// placeholder rows: the catalog file must already exist as
+    /// a regular file (a symbolic link at the catalog path is
+    /// refused), and the expected columns and schema version
+    /// are validated exactly as on the other open paths. This
+    /// is the open to use when merely serving a library another
+    /// process may be working in, where neither schema work nor
+    /// placeholder cleanup belongs. The returned handle's
+    /// `connect_existing_no_sweep` opens connections the same
+    /// way.
+    pub fn open_existing_readwrite_at(root: &Path) -> Result<Library, String> {
+        let lib = Library::new(root.to_path_buf());
+        let conn = lib.open_existing_catalog(false, true)?;
+        drop(conn);
+        Ok(lib)
+    }
+
+    /// Open the existing catalog read-write with no creation, no
+    /// schema work, and no placeholder sweep. The catalog path
+    /// must be a regular file, not a symbolic link.
+    pub fn connect_existing_no_sweep(&self) -> Result<Connection, String> {
+        self.open_existing_catalog(false, true)
+    }
+
+    /// Shared no-create open: refuse a missing catalog, open it
+    /// read-write without creating the file, then validate the
+    /// expected columns. `sweep` keeps the desktop open's
+    /// placeholder cleanup; `refuse_symlink` additionally
+    /// refuses a catalog reached through a symbolic link.
+    fn open_existing_catalog(
+        &self,
+        sweep: bool,
+        refuse_symlink: bool,
+    ) -> Result<Connection, String> {
+        let catalog = self.db_path();
+        let missing =|| {
+            "کتابخانه در این پوشه پیدا نشد؛ پوشه‌ی کتابخانه وجود ندارد یا هنوز ساخته نشده است."
+                .to_string()
+        };
+        let metadata = std::fs::symlink_metadata(&catalog).map_err(|_| missing())?;
+        if refuse_symlink && metadata.file_type().is_symlink() {
+            return Err(
+                "کاتالوگ کتابخانه یک پیوند نمادین است و باز نشد.".to_string(),
+            );
+        }
+        if !catalog.is_file() {
+            return Err(missing());
+        }
+        let conn = db::open_existing_readwrite(&catalog).map_err(err_text)?;
+        db::validate_expected_columns(&conn).map_err(err_text)?;
+        if sweep {
+            let _ = self.sweep_stale_placeholders(&conn);
+        }
+        Ok(conn)
+    }
+
     fn open_catalog(&self, create: bool) -> Result<Connection, String> {
         if create {
             std::fs::create_dir_all(self.root.join("files")).map_err(err_text)?;
@@ -209,19 +266,11 @@ impl Library {
         } else {
             // An existing folder only: never create the catalog, the
             // files folder, or any table. A catalog that vanished
-            // after the check above still refuses in the no-create
-            // open, and a catalog missing expected columns refuses
-            // in the validation instead of being silently rebuilt.
-            if !self.db_path().is_file() {
-                return Err(
-                    "کتابخانه در این پوشه پیدا نشد؛ پوشه‌ی کتابخانه وجود ندارد یا هنوز ساخته نشده است."
-                        .to_string(),
-                );
-            }
-            let conn = db::open_existing_readwrite(&self.db_path()).map_err(err_text)?;
-            db::validate_expected_columns(&conn).map_err(err_text)?;
-            let _ = self.sweep_stale_placeholders(&conn);
-            Ok(conn)
+            // after the check still refuses in the no-create open,
+            // and a catalog missing expected columns refuses in the
+            // validation instead of being silently rebuilt. The
+            // desktop open keeps its placeholder sweep.
+            self.open_existing_catalog(true, false)
         }
     }
 
@@ -1215,7 +1264,7 @@ pub(crate) fn sync_file_and_parent(path: &Path) -> Result<(), String> {
 /// fallback checks the destination is absent and renames; a race
 /// in that narrow window can still refuse on platforms whose
 /// rename refuses an occupied target.
-fn claim_move_no_overwrite(src: &Path, dest: &Path) -> Result<(), String> {
+pub(crate) fn claim_move_no_overwrite(src: &Path, dest: &Path) -> Result<(), String> {
     match std::fs::hard_link(src, dest) {
         Ok(()) => match std::fs::remove_file(src) {
             Ok(()) => Ok(()),
@@ -5288,6 +5337,77 @@ mod tests {
         assert!(lib.connect_existing().is_err());
         assert!(!dir.join("catalog.db").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_existing_readwrite_at_creates_nothing_and_skips_the_sweep() {
+        let dir = std::env::temp_dir().join(format!(
+            "darspack-readwriteat-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = Library::new(dir.clone());
+        // Missing folder and missing catalog both refuse, and
+        // the refused open creates neither catalog nor files/.
+        assert!(Library::open_existing_readwrite_at(&dir).is_err());
+        assert!(!dir.join("catalog.db").exists());
+        let mut conn = lib.connect().unwrap();
+        conn.execute(
+            "INSERT INTO files(stored_name, original_name, name_norm, size_bytes, \
+             sha256, imported_at, available) \
+             VALUES ('', 'stale.txt', 'stale.txt', 1, 'aa', '2020-01-01T00:00:00', 0)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let opened = Library::open_existing_readwrite_at(&dir).unwrap();
+        let conn = opened.connect_existing_no_sweep().unwrap();
+        let placeholders: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE stored_name = ''",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(placeholders, 1, "the no-sweep open leaves rows alone");
+        drop(conn);
+        // The desktop existing-open still sweeps the stale row.
+        let conn = lib.connect_existing().unwrap();
+        let placeholders: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE stored_name = ''",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(placeholders, 0, "the desktop open sweeps as before");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_existing_readwrite_at_refuses_a_symlinked_catalog() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-readwriteatlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = Library::new(base.join("real"));
+        let conn = real.connect().unwrap();
+        drop(conn);
+        let linked_root = base.join("linked");
+        std::fs::create_dir_all(&linked_root).unwrap();
+        std::os::unix::fs::symlink(
+            base.join("real/catalog.db"),
+            linked_root.join("catalog.db"),
+        )
+        .unwrap();
+        assert!(Library::open_existing_readwrite_at(&linked_root).is_err());
+        assert!(Library::new(linked_root.clone())
+            .connect_existing_no_sweep()
+            .is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
