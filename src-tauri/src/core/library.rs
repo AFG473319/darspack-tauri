@@ -26,6 +26,16 @@ fn err_text(e: impl std::fmt::Display) -> String {
     format!("خطا در کتابخانه: {e}")
 }
 
+/// A permit to commit work against the catalog. `hold` returns
+/// `Some` while the guarded operation is live; the returned
+/// permit must be held across the commit or rename it guards,
+/// and dropping it ends the hold. `None` means the operation
+/// must abort without committing. Callers that need no permit
+/// pass `None` for the gate itself.
+pub trait CommitGate: Send + Sync {
+    fn hold(&self) -> Option<Box<dyn Send + '_>>;
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubjectCount {
@@ -351,6 +361,20 @@ impl Library {
     /// catalog snapshot): they ask for the pass directly instead
     /// of paying it on every open.
     pub(crate) fn reconcile_available(&self, conn: &Connection) -> Result<(), String> {
+        self.reconcile_available_gated(conn, None)
+    }
+
+    /// Availability refresh that holds a commit-gate permit
+    /// across its write transaction. The read and stat pass run
+    /// unconditionally; when a write-back is needed and the
+    /// gate refuses, no writes happen and the pass still
+    /// reports success, since a stale flag is refreshed by the
+    /// next pass that may write.
+    pub fn reconcile_available_gated(
+        &self,
+        conn: &Connection,
+        gate: Option<&dyn CommitGate>,
+    ) -> Result<(), String> {
         let mut stmt = conn
             .prepare("SELECT id, stored_name, available FROM files")
             .map_err(err_text)?;
@@ -378,6 +402,13 @@ impl Library {
         if updates.is_empty() {
             return Ok(());
         }
+        let _permit: Option<Box<dyn Send + '_>> = match gate {
+            None => None,
+            Some(gate) => match gate.hold() {
+                Some(permit) => Some(permit),
+                None => return Ok(()),
+            },
+        };
         // One IMMEDIATE transaction for the write-back: the read
         // above ran in autocommit, so no deferred snapshot is held
         // across the upgrade to a write.
@@ -1580,6 +1611,26 @@ impl Library {
         detect: bool,
         keep_duplicate: bool,
     ) -> Result<ImportReport, String> {
+        self.import_paths_gated(conn, paths, school_year, detect, keep_duplicate, None)
+    }
+
+    /// Import with an optional commit gate. Per file, a permit
+    /// is held across the decision transaction's commit and
+    /// again across the claim rename that follows it. When the
+    /// gate refuses at either point, the temp copy and any
+    /// placeholder row this attempt inserted are removed, the
+    /// file is reported as failed with no skip-log entry, and
+    /// every remaining file fails the same way without touching
+    /// the disk: a dead gate stays dead for the rest of the run.
+    pub fn import_paths_gated(
+        &self,
+        conn: &mut Connection,
+        paths: &[String],
+        school_year: Option<String>,
+        detect_from_content: bool,
+        keep_duplicate: bool,
+        gate: Option<&dyn CommitGate>,
+    ) -> Result<ImportReport, String> {
         let (sources, skipped_paths) = collect_import_files(paths);
 
         let mut stmt = conn
@@ -1616,12 +1667,17 @@ impl Library {
         // advances with every allocation in this run, and the
         // catalog maximum is still read inside each transaction.
         let mut id_floor = highest_file_prefix(&files_dir);
+        let mut gate_dead = false;
         for src in &sources {
             let Some(file_name_os) = src.file_name() else {
                 report.skipped_paths.push(src.to_string_lossy().into_owned());
                 continue;
             };
             let original_name = file_name_os.to_string_lossy().into_owned();
+            if gate_dead {
+                report.failed.push(original_name);
+                continue;
+            }
             if has_blocked_import_extension(&original_name) {
                 report.failed.push(original_name);
                 continue;
@@ -1691,7 +1747,7 @@ impl Library {
             let mut suggestion_subject = base_suggestion.subject.clone();
             let mut suggestion_confidence: Option<String> = None;
             let mut suggestion_source: Option<String> = None;
-            if detect {
+            if detect_from_content {
                 // Content evidence (opt-in): confident text chapter/
                 // lesson/kind are stored over the filename hints; the
                 // subject only ever travels as a review suggestion.
@@ -1726,6 +1782,23 @@ impl Library {
                     }
                 }
             }
+
+            // Hold a gate permit across the decision transaction
+            // below and its commit. A refusal aborts this file
+            // before anything was decided or logged, and every
+            // later file fails at the loop head without disk work.
+            let _permit_decision: Option<Box<dyn Send + '_>> = match gate {
+                None => None,
+                Some(gate) => match gate.hold() {
+                    Some(permit) => Some(permit),
+                    None => {
+                        gate_dead = true;
+                        let _ = std::fs::remove_file(&tmp_path);
+                        report.failed.push(original_name);
+                        continue;
+                    }
+                },
+            };
 
             // Short allocating transaction: duplicate decision
             // plus, for a new file, the placeholder row whose
@@ -1776,6 +1849,18 @@ impl Library {
                 let mut duplicate_of: Option<String> = None;
                 let mut repair_target: Option<(i64, String, Option<String>, Option<i64>, Option<i64>, Option<String>)> = None;
                 for (rid, rstored, rorig, rsubject, rchapter, rlesson, rkind) in &existing_rows {
+                    if rstored.is_empty() {
+                        // A placeholder row with this hash is a
+                        // claim another attempt is still placing:
+                        // it counts as a duplicate in flight, so
+                        // no second copy is inserted beside it
+                        // unless duplicates were asked for.
+                        if !keep_duplicate {
+                            duplicate_of = Some(rorig.clone());
+                            break;
+                        }
+                        continue;
+                    }
                     if !is_plain_stored_name(rstored) {
                         continue;
                     }
@@ -1881,6 +1966,19 @@ impl Library {
                     kind,
                 } => {
                     let dest = files_dir.join(&stored_name);
+                    // Hold a fresh permit across the claim rename.
+                    let _permit_claim: Option<Box<dyn Send + '_>> = match gate {
+                        None => None,
+                        Some(gate) => match gate.hold() {
+                            Some(permit) => Some(permit),
+                            None => {
+                                gate_dead = true;
+                                let _ = std::fs::remove_file(&tmp_path);
+                                report.failed.push(original_name);
+                                continue;
+                            }
+                        },
+                    };
                     // The repair move claims its destination
                     // without overwriting: anything that appeared
                     // at the stored path after the decision fails
@@ -1890,7 +1988,11 @@ impl Library {
                         report.failed.push(original_name);
                         continue;
                     }
-                    let _ = sync_file_and_parent(&dest);
+                    if sync_file_and_parent(&dest).is_err() {
+                        let _ = std::fs::remove_file(&dest);
+                        report.failed.push(original_name);
+                        continue;
+                    }
                     match conn.execute(
                         "UPDATE files SET available = 1 WHERE id = ?1 \
                          AND stored_name = ?2",
@@ -1920,6 +2022,25 @@ impl Library {
                         sanitized_import_extension(&original_name)
                     );
                     let dest = files_dir.join(&stored_name);
+                    // Hold a fresh permit across the claim rename;
+                    // a refusal removes the temp copy and this
+                    // attempt's placeholder row, with no skip log.
+                    let _permit_claim: Option<Box<dyn Send + '_>> = match gate {
+                        None => None,
+                        Some(gate) => match gate.hold() {
+                            Some(permit) => Some(permit),
+                            None => {
+                                gate_dead = true;
+                                let _ = std::fs::remove_file(&tmp_path);
+                                let _ = conn.execute(
+                                    "DELETE FROM files WHERE id = ?1 AND stored_name = ''",
+                                    params![id],
+                                );
+                                report.failed.push(original_name);
+                                continue;
+                            }
+                        },
+                    };
                     // Claim the generated name without overwriting:
                     // a file that appeared at the target after the
                     // id was allocated stays untouched, and only
@@ -1936,7 +2057,15 @@ impl Library {
                         report.failed.push(original_name);
                         continue;
                     }
-                    let _ = sync_file_and_parent(&dest);
+                    if sync_file_and_parent(&dest).is_err() {
+                        let _ = std::fs::remove_file(&dest);
+                        let _ = conn.execute(
+                            "DELETE FROM files WHERE id = ?1 AND stored_name = ''",
+                            params![id],
+                        );
+                        report.failed.push(original_name);
+                        continue;
+                    }
                     match conn.execute(
                         "UPDATE files SET stored_name = ?1, available = 1 \
                          WHERE id = ?2 AND stored_name = ''",
@@ -5412,6 +5541,167 @@ mod tests {
         assert!(Library::new(linked_root.clone())
             .connect_existing_no_sweep()
             .is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    struct DeadGate;
+
+    impl CommitGate for DeadGate {
+        fn hold(&self) -> Option<Box<dyn Send + '_>> {
+            None
+        }
+    }
+
+    struct FirstHoldOnlyGate {
+        calls: AtomicU64,
+    }
+
+    impl CommitGate for FirstHoldOnlyGate {
+        fn hold(&self) -> Option<Box<dyn Send + '_>> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Some(Box::new(()))
+            } else {
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn gated_import_with_a_dead_gate_writes_and_logs_nothing() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-gatedead-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("incoming");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("a-first.txt"), "first content\n").unwrap();
+        std::fs::write(src_dir.join("b-second.txt"), "second content\n").unwrap();
+        let lib = Library::new(base.join("library"));
+        let mut conn = lib.connect().unwrap();
+
+        let report = lib
+            .import_paths_gated(
+                &mut conn,
+                &[src_dir.to_string_lossy().into_owned()],
+                Some("1405-1406".to_string()),
+                false,
+                false,
+                Some(&DeadGate),
+            )
+            .unwrap();
+        assert!(report.imported.is_empty(), "{report:?}");
+        assert_eq!(report.failed.len(), 2, "{report:?}");
+        assert!(report.skipped.is_empty(), "{report:?}");
+        assert_eq!(lib.summary(&conn).unwrap().total, 0);
+        let skips: i64 = conn
+            .query_row("SELECT COUNT(*) FROM import_skips", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(skips, 0, "a gate refusal writes no skip-log entry");
+        let leftovers: Vec<String> = std::fs::read_dir(base.join("library/files"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(leftovers.is_empty(), "no temp file is left behind: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gated_import_gate_refusal_at_the_claim_leaves_no_placeholder() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-gateclaim-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("incoming");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("only.txt"), "only content\n").unwrap();
+        let lib = Library::new(base.join("library"));
+        let mut conn = lib.connect().unwrap();
+        let gate = FirstHoldOnlyGate {
+            calls: AtomicU64::new(0),
+        };
+
+        // The first hold (decision) succeeds, the second (claim
+        // rename) refuses: the placeholder row inserted by the
+        // decision must be removed again.
+        let report = lib
+            .import_paths_gated(
+                &mut conn,
+                &[src_dir.to_string_lossy().into_owned()],
+                Some("1405-1406".to_string()),
+                false,
+                false,
+                Some(&gate),
+            )
+            .unwrap();
+        assert!(report.imported.is_empty(), "{report:?}");
+        assert_eq!(report.failed, vec!["only.txt".to_string()]);
+        assert_eq!(lib.summary(&conn).unwrap().total, 0);
+        let skips: i64 = conn
+            .query_row("SELECT COUNT(*) FROM import_skips", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(skips, 0);
+        let leftovers: Vec<String> = std::fs::read_dir(base.join("library/files"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(leftovers.is_empty(), "no temp file is left behind: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_treats_same_hash_placeholder_as_duplicate_in_flight() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-importinflight-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("incoming");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("incoming.txt"), "shared content\n").unwrap();
+        let lib = Library::new(base.join("library"));
+        let mut conn = lib.connect().unwrap();
+        // A placeholder row (empty stored name) with the same
+        // hash stands in for another attempt still placing the
+        // file. Computed the same way the importer hashes.
+        let sha = hash_file(&src_dir.join("incoming.txt")).unwrap();
+        conn.execute(
+            "INSERT INTO files(stored_name, original_name, name_norm, size_bytes, \
+             sha256, imported_at, available) \
+             VALUES ('', 'placed-first.txt', 'placed-first.txt', 15, ?1, ?2, 0)",
+            params![sha, now_iso()],
+        )
+        .unwrap();
+
+        let report = lib
+            .import_paths(
+                &mut conn,
+                &[src_dir.join("incoming.txt").to_string_lossy().into_owned()],
+                Some("1405-1406".to_string()),
+                false,
+                false,
+            )
+            .unwrap();
+        assert!(report.imported.is_empty(), "{report:?}");
+        assert_eq!(report.skipped.len(), 1, "{report:?}");
+        assert_eq!(report.skipped[0].duplicate_of, "placed-first.txt");
+        assert_eq!(lib.summary(&conn).unwrap().total, 1, "no second row inserted");
+
+        // Keeping duplicates still inserts beside the placeholder.
+        let report = lib
+            .import_paths(
+                &mut conn,
+                &[src_dir.join("incoming.txt").to_string_lossy().into_owned()],
+                Some("1405-1406".to_string()),
+                false,
+                true,
+            )
+            .unwrap();
+        assert_eq!(report.imported.len(), 1, "{report:?}");
+        assert_eq!(lib.summary(&conn).unwrap().total, 2);
         let _ = std::fs::remove_dir_all(&base);
     }
 
