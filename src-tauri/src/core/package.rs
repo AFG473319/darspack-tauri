@@ -353,6 +353,19 @@ fn extract_member_capped<R: Read, W: Write>(
     Ok((digest, total))
 }
 
+/// Read a whole stream up to `cap` bytes. A longer stream is an
+/// error even when a header declared a smaller size, because the
+/// cap is enforced on the bytes actually read.
+fn read_manifest_bytes_capped<R: Read>(reader: &mut R, cap: u64) -> Result<Vec<u8>, String> {
+    let mut limited = reader.take(cap.saturating_add(1));
+    let mut bytes = Vec::new();
+    limited.read_to_end(&mut bytes).map_err(err_text)?;
+    if bytes.len() as u64 > cap {
+        return Err("manifest.json غیرعادی بزرگ است — بسته معتبر نیست".to_string());
+    }
+    Ok(bytes)
+}
+
 /// Turn a filename into a safe ZIP member name (Persian kept):
 /// runs of `\/:*?"<>|` and control chars become a single `_`.
 pub fn safe_name(name: &str) -> String {
@@ -790,13 +803,21 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
                 problems: vec!["manifest.json غیرعادی بزرگ است — بسته معتبر نیست".to_string()],
             };
         }
-        let mut bytes = Vec::new();
-        if entry.read_to_end(&mut bytes).is_err() {
-            return VerifyReport {
-                ok: false,
-                problems: vec!["manifest.json مخدوش است — بسته معتبر نیست".to_string()],
-            };
-        }
+        let bytes = match read_manifest_bytes_capped(&mut entry, MAX_MANIFEST_BYTES) {
+            Ok(v) => v,
+            Err(e) if e == "manifest.json غیرعادی بزرگ است — بسته معتبر نیست" => {
+                return VerifyReport {
+                    ok: false,
+                    problems: vec![e],
+                }
+            }
+            Err(_) => {
+                return VerifyReport {
+                    ok: false,
+                    problems: vec!["manifest.json مخدوش است — بسته معتبر نیست".to_string()],
+                }
+            }
+        };
         match serde_json::from_slice(&bytes) {
             Ok(v) => v,
             Err(_) => {
@@ -974,8 +995,7 @@ fn read_manifest_entries(zip_path: &Path) -> Result<Vec<ManifestEntry>, String> 
     if entry.size() > MAX_MANIFEST_BYTES {
         return Err("manifest.json غیرعادی بزرگ است — بسته معتبر نیست".to_string());
     }
-    let mut bytes = Vec::new();
-    entry.read_to_end(&mut bytes).map_err(err_text)?;
+    let bytes = read_manifest_bytes_capped(&mut entry, MAX_MANIFEST_BYTES)?;
     let value: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|_| "manifest.json مخدوش است".to_string())?;
     if value.get("format").and_then(|f| f.as_str()) != Some(FORMAT) {
@@ -2603,5 +2623,18 @@ mod tests {
         );
         assert_eq!(info.missing_count, info.missing.len());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn manifest_reader_rejects_stream_past_cap() {
+        let mut lying = std::io::Cursor::new(vec![b'x'; 32]);
+        assert!(read_manifest_bytes_capped(&mut lying, 8).is_err());
+        let mut exact = std::io::Cursor::new(vec![b'x'; 8]);
+        assert_eq!(read_manifest_bytes_capped(&mut exact, 8).unwrap().len(), 8);
+        let mut small = std::io::Cursor::new(b"abc".to_vec());
+        assert_eq!(
+            read_manifest_bytes_capped(&mut small, 8).unwrap(),
+            b"abc".to_vec()
+        );
     }
 }
