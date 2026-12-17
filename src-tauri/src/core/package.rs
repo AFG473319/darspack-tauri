@@ -51,6 +51,8 @@ const MAX_TAGS_PER_ENTRY: usize = 64;
 const MAX_TAG_CHARS: usize = 100;
 /// Bounded retries when claiming a stored destination name.
 const MAX_CLAIM_ATTEMPTS: usize = 8;
+/// Ids per lookup query, well under the bound-parameter limit.
+const FETCH_ID_CHUNK: usize = 500;
 const FEEDBACK_MEMBER_NAMES: [&str; 3] = [
     "feedback.jsonl",
     "feedback_pending.json",
@@ -700,58 +702,88 @@ struct FetchRow {
     stored_name: String,
 }
 
+/// Ids with repeats removed, keeping the first occurrence order.
+fn dedupe_ids(file_ids: &[i64]) -> Vec<i64> {
+    let mut seen: HashSet<i64> = HashSet::new();
+    file_ids
+        .iter()
+        .copied()
+        .filter(|id| seen.insert(*id))
+        .collect()
+}
+
+/// Deduped ids split into chunks of at most `chunk_size`.
+fn id_chunks(file_ids: &[i64], chunk_size: usize) -> Vec<Vec<i64>> {
+    dedupe_ids(file_ids)
+        .chunks(chunk_size.max(1))
+        .map(|chunk| chunk.to_vec())
+        .collect()
+}
+
+/// Keep the first row per stored name, so one stored file is
+/// emitted once even when several rows point at it.
+fn dedupe_rows_by_stored_name(rows: Vec<FetchRow>) -> Vec<FetchRow> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for row in rows {
+        if !row.stored_name.is_empty() && !seen.insert(row.stored_name.clone()) {
+            continue;
+        }
+        out.push(row);
+    }
+    out
+}
+
 /// Manifest entries for `file_ids`, in the order given.
 fn fetch_entries(
     conn: &Connection,
     file_ids: &[i64],
 ) -> Result<Vec<FetchRow>, String> {
-    if file_ids.is_empty() {
+    let chunks = id_chunks(file_ids, FETCH_ID_CHUNK);
+    if chunks.is_empty() {
         return Ok(Vec::new());
     }
-    let placeholders = file_ids
-        .iter()
-        .map(|_| "?")
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!(
-        "SELECT f.id, f.original_name, f.sha256, f.size_bytes, s.name, \
-         f.chapter, f.lesson, f.school_year, f.kind, f.stored_name \
-         FROM files f LEFT JOIN subjects s ON s.id = f.subject_id \
-         WHERE f.id IN ({placeholders})"
-    );
-    let mut stmt = conn.prepare(&sql).map_err(err_text)?;
-    let param_list: Vec<rusqlite::types::Value> =
-        file_ids.iter().map(|id| rusqlite::types::Value::Integer(*id)).collect();
-    let rows = stmt
-        .query_map(rusqlite::params_from_iter(param_list.iter()), |r| {
-            let row_id: i64 = r.get(0)?;
-            Ok((
-                row_id,
-                FetchRow {
-                    id: row_id,
-                    entry: ManifestEntry {
-                        name: r.get(1)?,
-                        sha256: r.get(2)?,
-                        size: r.get(3)?,
-                        subject: r.get(4)?,
-                        chapter: r.get(5)?,
-                        lesson: r.get(6)?,
-                        school_year: r.get(7)?,
-                        kind: r.get(8)?,
-                        tags: Vec::new(),
-                        path: String::new(),
+    let mut by_id: std::collections::HashMap<i64, FetchRow> = std::collections::HashMap::new();
+    for chunk in &chunks {
+        let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT f.id, f.original_name, f.sha256, f.size_bytes, s.name, \
+             f.chapter, f.lesson, f.school_year, f.kind, f.stored_name \
+             FROM files f LEFT JOIN subjects s ON s.id = f.subject_id \
+             WHERE f.id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(err_text)?;
+        let param_list: Vec<rusqlite::types::Value> =
+            chunk.iter().map(|id| rusqlite::types::Value::Integer(*id)).collect();
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(param_list.iter()), |r| {
+                let row_id: i64 = r.get(0)?;
+                Ok((
+                    row_id,
+                    FetchRow {
+                        id: row_id,
+                        entry: ManifestEntry {
+                            name: r.get(1)?,
+                            sha256: r.get(2)?,
+                            size: r.get(3)?,
+                            subject: r.get(4)?,
+                            chapter: r.get(5)?,
+                            lesson: r.get(6)?,
+                            school_year: r.get(7)?,
+                            kind: r.get(8)?,
+                            tags: Vec::new(),
+                            path: String::new(),
+                        },
+                        stored_name: r.get(9)?,
                     },
-                    stored_name: r.get(9)?,
-                },
-            ))
-        })
-        .map_err(err_text)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(err_text)?;
-    drop(stmt);
-
-    let by_id: std::collections::HashMap<i64, FetchRow> =
-        rows.into_iter().map(|(id, row)| (id, row)).collect();
+                ))
+            })
+            .map_err(err_text)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(err_text)?;
+        drop(stmt);
+        by_id.extend(rows.into_iter().map(|(id, row)| (id, row)));
+    }
 
     // Tags per file (small IN queries would also do; one pass is fine).
     let mut tag_map: std::collections::HashMap<i64, Vec<String>> =
@@ -776,13 +808,15 @@ fn fetch_entries(
     }
 
     let mut out = Vec::new();
-    for id in file_ids {
-        let mut row = by_id
-            .get(id)
-            .cloned()
-            .ok_or_else(|| format!("فایل پیدا نشد: {id}"))?;
-        row.entry.tags = tag_map.get(id).cloned().unwrap_or_default();
-        out.push(row);
+    for chunk in &chunks {
+        for id in chunk {
+            let mut row = by_id
+                .get(id)
+                .cloned()
+                .ok_or_else(|| format!("فایل پیدا نشد: {id}"))?;
+            row.entry.tags = tag_map.get(id).cloned().unwrap_or_default();
+            out.push(row);
+        }
     }
     Ok(out)
 }
@@ -833,7 +867,7 @@ fn export_with_extras(
     sync_catalog_hashes: bool,
     extra_missing: Vec<String>,
 ) -> Result<ExportInfo, String> {
-    let entries = fetch_entries(conn, file_ids)?;
+    let entries = dedupe_rows_by_stored_name(fetch_entries(conn, file_ids)?);
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent).map_err(err_text)?;
     }
@@ -3561,5 +3595,38 @@ mod tests {
             report.problems
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn id_chunks_dedupe_and_bound_each_chunk() {
+        assert_eq!(
+            id_chunks(&[1, 2, 2, 3, 1, 4], 2),
+            vec![vec![1, 2], vec![3, 4]]
+        );
+        assert!(id_chunks(&[], 4).is_empty());
+        let many: Vec<i64> = (0..33_005).map(|i| i % 33_000).collect();
+        let chunks = id_chunks(&many, 1000);
+        assert!(chunks.iter().all(|chunk| chunk.len() <= 1000));
+        assert_eq!(chunks.iter().map(|chunk| chunk.len()).sum::<usize>(), 33_000);
+    }
+
+    #[test]
+    fn rows_dedupe_by_stored_name_keeps_first() {
+        fn row(id: i64, stored: &str) -> FetchRow {
+            FetchRow {
+                id,
+                entry: ManifestEntry::default(),
+                stored_name: stored.to_string(),
+            }
+        }
+        let deduped = dedupe_rows_by_stored_name(vec![
+            row(1, "000001.txt"),
+            row(2, "000001.txt"),
+            row(3, "000002.txt"),
+            row(4, ""),
+            row(5, ""),
+        ]);
+        let ids: Vec<i64> = deduped.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![1, 3, 4, 5]);
     }
 }
