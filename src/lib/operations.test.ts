@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { anyModalOpen, loadBlockForView, tryRefresh, type ModalOpenState } from './operations';
+import { reviewItemsFromList } from './import-report';
+import { unappliedIds } from './sequential-save';
 
 function modalState(patch: Partial<ModalOpenState> = {}): ModalOpenState {
   return {
@@ -56,5 +58,37 @@ describe('tryRefresh', () => {
       throw new Error('catalog locked');
     });
     expect(result).toEqual({ ok: false, message: 'catalog locked' });
+  });
+
+  it('leaves the failed list exact and the retry set failed-only', async () => {
+    // A batch whose saves partly failed, followed by a refresh that
+    // rejects: the caller still acts on the save outcome alone.
+    const failures = [{ id: 2, name: 'b.txt', message: 'locked' }];
+    const refreshed = await tryRefresh(async () => {
+      throw new Error('refresh failed');
+    });
+    expect(refreshed.ok).toBe(false);
+    expect(failures).toEqual([{ id: 2, name: 'b.txt', message: 'locked' }]);
+    expect(unappliedIds([1, 2, 3], failures)).toEqual([2]);
+  });
+
+  it('still yields a review from the report when the refresh rejects', async () => {
+    const refreshed = await tryRefresh(async () => {
+      throw new Error('refresh failed');
+    });
+    const report = {
+      imported: [
+        { fileId: 5, subject: null, chapter: null, lesson: null, kind: null, tags: [], subjectConfidence: null, source: null },
+      ],
+      skipped: [{ name: 'dup.txt', duplicateOf: 'orig.txt' }],
+      failed: ['broken.txt'],
+      skippedPaths: [],
+    };
+    const list = refreshed.ok ? refreshed.value : [];
+    const { items, missingCount } = reviewItemsFromList(list, report);
+    expect(items).toEqual([]);
+    expect(missingCount).toBe(1);
+    expect(report.skipped).toHaveLength(1);
+    expect(report.failed).toEqual(['broken.txt']);
   });
 });

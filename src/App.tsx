@@ -30,13 +30,17 @@ import * as api from './lib/api';
 import { currentSchoolYear, formatCount } from './lib/format';
 import { summarizeBatchFailures, summarizeExportMissing } from './lib/batch';
 import {
-  bulkMetaPayload,
+  applyBulkPatch,
   runSequentially,
   unappliedIds,
   type SaveFailure,
 } from './lib/sequential-save';
-import { importReportIsEmpty, normalizeImportReport } from './lib/import-report';
-import { anyModalOpen, loadBlockForView } from './lib/operations';
+import {
+  importReportIsEmpty,
+  normalizeImportReport,
+  reviewItemsFromList,
+} from './lib/import-report';
+import { anyModalOpen, loadBlockForView, tryRefresh } from './lib/operations';
 import { shortcutForEvent } from './lib/shortcuts';
 import type {
   BatchOutcome,
@@ -149,6 +153,7 @@ export default function App() {
     skipped: SkippedDuplicate[];
     skippedPaths: string[];
     failed: string[];
+    missingCount: number;
   } | null>(null);
   const importStateRef = useRef(importState);
   useEffect(() => {
@@ -413,9 +418,8 @@ export default function App() {
     setSeeding(true);
     try {
       await api.seedSampleLibrary();
-      const [sum, list] = await Promise.all([api.openLibrary(), api.listFiles()]);
-      setSummary(sum);
-      setFiles(list);
+      const refreshed = await tryRefresh(refreshData);
+      if (!refreshed.ok) pushToast(refreshed.message, 'error');
       pushToast(t.seedDone);
     } catch (e) {
       pushToast(e instanceof Error ? e.message : String(e), 'error');
@@ -448,27 +452,31 @@ export default function App() {
   const openReviewForReport = useCallback(
     async (rawReport: ImportReport): Promise<boolean> => {
       const report = normalizeImportReport(rawReport);
-      const list = await refreshData();
+      // A failed refresh is reported on its own and never hides the
+      // report: the review still opens with skipped and failed intact.
+      const refreshed = await tryRefresh(refreshData);
+      if (!refreshed.ok) pushToast(refreshed.message, 'error');
       if (importReportIsEmpty(report)) {
         return false;
       }
       // A review that is already open is never replaced by a new import.
       if (importStateRef.current) return false;
-      const byId = new Map(list.map((f) => [f.id, f] as const));
-      const items = report.imported.flatMap((suggestion) => {
-        const file = byId.get(suggestion.fileId);
-        return file ? [{ file, suggestion }] : [];
-      });
+      const list = refreshed.ok ? refreshed.value : [];
+      const { items, missingCount } = reviewItemsFromList(list, report);
+      if (refreshed.ok && missingCount > 0) {
+        pushToast(`${formatCount(missingCount, fa)} ${t.importedNotShown}`, 'error');
+      }
       setView('library');
       setImportState({
         items,
         skipped: report.skipped,
         skippedPaths: report.skippedPaths,
         failed: report.failed,
+        missingCount,
       });
       return true;
     },
-    [refreshData],
+    [refreshData, pushToast, t, fa],
   );
 
   const handleDropPaths = useCallback(
@@ -541,7 +549,8 @@ export default function App() {
   ): Promise<SaveFailure[]> => {
     if (payloads.length === 0) {
       setImportState(null);
-      await refreshData();
+      const refreshed = await tryRefresh(refreshData);
+      if (!refreshed.ok) pushToast(refreshed.message, 'error');
       return [];
     }
     const failures = await runSequentially(
@@ -554,7 +563,10 @@ export default function App() {
         };
       }),
     );
-    await refreshData();
+    // The refresh outcome never replaces the save outcome: failures
+    // keep the review open on the failed items either way.
+    const refreshed = await tryRefresh(refreshData);
+    if (!refreshed.ok) pushToast(refreshed.message, 'error');
     if (failures.length === 0) {
       setImportState(null);
       pushToast(t.saved);
@@ -630,28 +642,21 @@ export default function App() {
   const handleBulkApply = async (fields: BulkFields): Promise<SaveFailure[]> => {
     if (!bulkIds) return [];
     const ids = [...bulkIds];
-    // Re-read the list before each write and merge only the patched
-    // fields into that freshest record, so untouched fields (note and
-    // tags in particular) keep their current values instead of the
-    // snapshot from when the dialog opened. After a partial failure
-    // the dialog keeps only the unapplied ids, so a retry resends
-    // just those.
-    const failures = await runSequentially(
-      ids.map((id) => {
-        const known = files.find((f) => f.id === id);
-        return {
-          id,
-          name: known?.originalName ?? `#${id}`,
-          run: async () => {
-            const fresh = await api.listFiles();
-            const cur = fresh.find((f) => f.id === id);
-            if (!cur) throw new Error(`#${id}`);
-            await api.updateFileMeta(bulkMetaPayload(cur, fields));
-          },
-        };
-      }),
+    // One snapshot per batch, taken at apply time: each payload
+    // merges only the patched fields into that record, so untouched
+    // fields (note and tags in particular) keep the values current
+    // when the batch starts, not the ones from when the dialog
+    // opened. After a partial failure the dialog keeps only the
+    // unapplied ids, so a retry resends just those.
+    const failures = await applyBulkPatch(
+      ids,
+      fields,
+      () => api.listFiles(),
+      (payload) => api.updateFileMeta(payload),
+      (id) => files.find((f) => f.id === id)?.originalName ?? `#${id}`,
     );
-    await refreshData();
+    const refreshed = await tryRefresh(refreshData);
+    if (!refreshed.ok) pushToast(refreshed.message, 'error');
     if (failures.length === 0) {
       setBulkIds(null);
       pushToast(t.saved);
@@ -811,7 +816,8 @@ export default function App() {
     try {
       const summary = await api.restoreBackup();
       if (summary) {
-        await refreshData();
+        const refreshed = await tryRefresh(refreshData);
+        if (!refreshed.ok) pushToast(refreshed.message, 'error');
         setTrashTick((n) => n + 1);
         setView('library');
         pushToast(t.restoreBackupDone);
