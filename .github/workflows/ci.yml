@@ -217,6 +217,18 @@ jobs:
         run: |
           npm ci --no-fund
 
+      # The frontend build puts dist/ in place for Tauri's build
+      # script, as in the check job. The Rust tests then exercise
+      # the Windows code paths on a Windows runner.
+      - name: Build frontend
+        shell: pwsh
+        run: npm run build
+
+      - name: Test (Rust core)
+        working-directory: src-tauri
+        shell: pwsh
+        run: cargo test --locked --all-targets
+
       # The bundler includes every bin target of the package, so the
       # sidecar ships beside the main app; this pre-build feeds the
       # smoke test below.
