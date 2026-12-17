@@ -393,8 +393,7 @@ impl Library {
         let files_dir = self.root.join("files");
         let mut updates: Vec<(i64, bool)> = Vec::new();
         for (id, stored_name, available) in &rows {
-            let present = is_plain_stored_name(stored_name)
-                && files_dir.join(stored_name).is_file();
+            let present = stored_file_present(&files_dir, stored_name);
             if present != (*available != 0) {
                 updates.push((*id, present));
             }
@@ -586,8 +585,7 @@ impl Library {
             let files_dir = self.root.join("files");
             let mut updates: Vec<(i64, bool)> = Vec::new();
             for row in rows.iter_mut() {
-                let present = is_plain_stored_name(&row.stored_name)
-                    && files_dir.join(&row.stored_name).is_file();
+                let present = stored_file_present(&files_dir, &row.stored_name);
                 if present != row.available {
                     row.available = present;
                     updates.push((row.id, present));
@@ -736,8 +734,7 @@ impl Library {
         }
 
         let files_dir = self.root.join("files");
-        let present = is_plain_stored_name(&row.stored_name)
-            && files_dir.join(&row.stored_name).is_file();
+        let present = stored_file_present(&files_dir, &row.stored_name);
         if present != row.available {
             row.available = present;
             // Single conditional autocommit update for this row.
@@ -1002,7 +999,8 @@ impl Library {
         let mut entries: Vec<TrashEntry> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
 
-        if let Ok(read) = std::fs::read_dir(&meta_dir) {
+        if dir_is_plain(&files_dir) && dir_is_plain(&meta_dir) {
+            if let Ok(read) = std::fs::read_dir(&meta_dir) {
             for item in read.flatten() {
                 let path = item.path();
                 if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -1022,7 +1020,7 @@ impl Library {
                     // surfaced, so every listed entry is purgeable.
                     continue;
                 }
-                let parsed = std::fs::read_to_string(&path)
+                let parsed = read_text_capped(&path, MAX_SIDECAR_BYTES)
                     .ok()
                     .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
                 let Some(v) = parsed else {
@@ -1072,11 +1070,13 @@ impl Library {
                     deleted_at: get_str(&["deleted_at", "deleted", "ts"]),
                 });
             }
+            }
         }
 
         // Trash files with no sidecar (or with the sidecar folder
         // gone entirely) still list, so they can be purged.
-        if let Ok(read) = std::fs::read_dir(&trash_dir) {
+        if dir_is_plain(&files_dir) && dir_is_plain(&trash_dir) {
+            if let Ok(read) = std::fs::read_dir(&trash_dir) {
             for item in read.flatten() {
                 let name = item.file_name().to_string_lossy().into_owned();
                 if name.is_empty()
@@ -1104,6 +1104,7 @@ impl Library {
                     size_bytes,
                     deleted_at: None,
                 });
+            }
             }
         }
 
@@ -1557,41 +1558,43 @@ fn collect_import_files(paths: &[String]) -> (Vec<PathBuf>, Vec<String>) {
     (out, skipped)
 }
 
-/// A free trash filename for `stored_name` (`000001.pdf`, then
-/// `000001~1.pdf`, `000001~2.pdf`, …) inside the trash folder.
-fn trash_candidate_name(stored_name: &str, trash_files: &Path) -> String {
-    let (stem, ext) = match stored_name.rfind('.') {
-        Some(dot) if dot > 0 => (&stored_name[..dot], &stored_name[dot..]),
-        _ => (stored_name, ""),
-    };
-    let mut candidate = stored_name.to_string();
-    let mut n = 1;
-    while trash_files.join(&candidate).exists() {
-        candidate = format!("{stem}~{n}{ext}");
-        n += 1;
-    }
-    candidate
+/// True when any directory entry — including a broken symbolic
+/// link — occupies `name` inside `dir`. `symlink_metadata`
+/// reports the entry itself, so a dangling link counts as taken
+/// exactly like a file does.
+fn dir_entry_occupied(dir: &Path, name: &str) -> bool {
+    std::fs::symlink_metadata(dir.join(name)).is_ok()
 }
 
-/// Like `trash_candidate_name`, but also avoids names claimed
-/// earlier in the same batch (two rows can share a stored name
-/// in a hand-edited catalog).
+/// A free trash filename for `stored_name` (`000001.pdf`, then
+/// `000001~1.pdf`, `000001~2.pdf`, …). A candidate is free only
+/// when it is not claimed earlier in the same batch (two rows
+/// can share a stored name in a hand-edited catalog) and when
+/// neither the trash folder nor the sidecar folder holds an
+/// entry for it; every candidate is rechecked against the disk
+/// on every round, never against a stale snapshot.
 fn trash_candidate_name_avoiding(
     stored_name: &str,
     trash_files: &Path,
+    trash_meta: &Path,
     claimed: &HashSet<String>,
 ) -> String {
     let (stem, ext) = match stored_name.rfind('.') {
         Some(dot) if dot > 0 => (&stored_name[..dot], &stored_name[dot..]),
         _ => (stored_name, ""),
     };
-    let mut candidate = trash_candidate_name(stored_name, trash_files);
+    let mut candidate = stored_name.to_string();
     let mut n = 1;
-    while claimed.contains(&candidate) {
+    loop {
+        if !claimed.contains(&candidate)
+            && !dir_entry_occupied(trash_files, &candidate)
+            && !dir_entry_occupied(trash_meta, &format!("{candidate}.json"))
+        {
+            return candidate;
+        }
         candidate = format!("{stem}~{n}{ext}");
         n += 1;
     }
-    candidate
 }
 
 impl Library {
@@ -1864,7 +1867,7 @@ impl Library {
                     if !is_plain_stored_name(rstored) {
                         continue;
                     }
-                    if files_dir.join(rstored).is_file() {
+                    if stored_file_present(&files_dir, rstored) {
                         duplicate_of = Some(rorig.clone());
                         break;
                     }
@@ -2116,8 +2119,13 @@ impl Library {
         let files_dir = self.root.join("files");
         let trash_dir = files_dir.join(".trash");
         let meta_dir = files_dir.join(".trash_meta");
+        ensure_dir_not_symlink(&files_dir)?;
+        ensure_dir_not_symlink(&trash_dir)?;
+        ensure_dir_not_symlink(&meta_dir)?;
         std::fs::create_dir_all(&trash_dir).map_err(err_text)?;
         std::fs::create_dir_all(&meta_dir).map_err(err_text)?;
+        ensure_dir_not_symlink(&trash_dir)?;
+        ensure_dir_not_symlink(&meta_dir)?;
 
         // Phase 1: read and validate everything before any
         // filesystem move. A stored name that is not one plain
@@ -2204,7 +2212,7 @@ impl Library {
             };
 
             let trash_name =
-                trash_candidate_name_avoiding(&stored_name, &trash_dir, &claimed_trash);
+                trash_candidate_name_avoiding(&stored_name, &trash_dir, &meta_dir, &claimed_trash);
             claimed_trash.insert(trash_name.clone());
 
             let sidecar = serde_json::json!({
@@ -2353,6 +2361,9 @@ impl Library {
         let files_dir = self.root.join("files");
         let trash_dir = files_dir.join(".trash");
         let meta_dir = files_dir.join(".trash_meta");
+        ensure_dir_not_symlink(&files_dir)?;
+        ensure_dir_not_symlink(&trash_dir)?;
+        ensure_dir_not_symlink(&meta_dir)?;
 
         // Phase 1: read, parse and validate every entry before
         // any file moves. The supplied trash name and the
@@ -2676,8 +2687,12 @@ impl Library {
         conn: &mut Connection,
         trash_names: &[String],
     ) -> Result<BatchOutcome, String> {
-        let trash_dir = self.root.join("files").join(".trash");
-        let meta_dir = self.root.join("files").join(".trash_meta");
+        let files_dir = self.root.join("files");
+        let trash_dir = files_dir.join(".trash");
+        let meta_dir = files_dir.join(".trash_meta");
+        ensure_dir_not_symlink(&files_dir)?;
+        ensure_dir_not_symlink(&trash_dir)?;
+        ensure_dir_not_symlink(&meta_dir)?;
         // Every name is validated before anything is removed:
         // a name that is not one plain component refuses the
         // whole call, so a crafted name can never steer a
@@ -3048,6 +3063,68 @@ pub(crate) fn checked_stored_path(
     Ok(path)
 }
 
+/// Presence of a stored file for availability purposes: the
+/// name must be one plain component and the entry itself must
+/// be a regular file. A symbolic link at the stored path —
+/// broken or pointing at a real file — never counts as the
+/// stored file being present.
+pub(crate) fn stored_file_present(files_dir: &Path, stored_name: &str) -> bool {
+    is_plain_stored_name(stored_name)
+        && std::fs::symlink_metadata(files_dir.join(stored_name))
+            .map(|md| md.is_file())
+            .unwrap_or(false)
+}
+
+/// Refuse a folder path whose final component is a symbolic
+/// link (or is not a folder at all) before it is created or
+/// joined onto. A missing path is fine: the caller creates it.
+/// Library subfolders such as `files/`, `.trash/`, and
+/// `.trash_meta/` must be real folders inside the library, not
+/// links steering writes elsewhere.
+fn ensure_dir_not_symlink(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(md) if md.file_type().is_symlink() => Err(
+            "مسیر پوشه‌های کتابخانه یک پیوند نمادین است و استفاده نمی‌شود".to_string(),
+        ),
+        Ok(md) if md.is_dir() => Ok(()),
+        Ok(_) => Err("مسیر پوشه‌های کتابخانه پوشه نیست".to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(err_text(e)),
+    }
+}
+
+/// Cap for trash sidecar text read back from disk: a real
+/// sidecar stays far below it (its text fields carry their own
+/// generous bounds), and anything larger is treated as unreadable
+/// instead of being loaded whole.
+const MAX_SIDECAR_BYTES: usize = 256 * 1024;
+
+/// Read a whole text file up to `cap` bytes; a larger file is an
+/// error, so callers never load unbounded sidecar text.
+fn read_text_capped(path: &Path, cap: usize) -> Result<String, std::io::Error> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(cap as u64 + 1).read_to_end(&mut buf)?;
+    if buf.len() > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file is larger than the readable cap",
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// True when `path` is an existing real folder (not a symbolic
+/// link), for read paths that simply skip a folder that is
+/// missing or linked elsewhere.
+fn dir_is_plain(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|md| md.is_dir() && !md.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
 /// A stored name must be one plain file name: no separators, no
 /// drive or colon parts, no parent references, no trailing dot
 /// or space trimming tricks, on every platform. Rows come from
@@ -3271,7 +3348,7 @@ pub fn relocate_to(src: &Library, dest: &Path) -> Result<PathBuf, String> {
                 "نام ذخیره‌شده‌ی نامعتبر در کاتالوگ: {original_name}"
             ));
         }
-        if !src_files.join(stored_name).is_file() {
+        if !stored_file_present(&src_files, stored_name) {
             missing_stored.insert(stored_name.clone());
         }
     }
@@ -5379,6 +5456,57 @@ mod tests {
         let free = meta_dir.join("000002.txt.json");
         write_sidecar_atomic_claim(&free, "whole\n").unwrap();
         assert_eq!(std::fs::read_to_string(&free).unwrap(), "whole\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trash_candidate_avoids_both_folders_and_the_claimed_set() {
+        let dir = std::env::temp_dir().join(format!(
+            "darspack-trashcandidate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let trash_dir = dir.join("files/.trash");
+        let meta_dir = dir.join("files/.trash_meta");
+        std::fs::create_dir_all(&trash_dir).unwrap();
+        std::fs::create_dir_all(&meta_dir).unwrap();
+        // The plain name is taken in the trash folder and the
+        // first suffix is taken by a sidecar alone: the next
+        // free candidate must skip both.
+        std::fs::write(trash_dir.join("000001.txt"), "x").unwrap();
+        std::fs::write(meta_dir.join("000001~1.txt.json"), "{}").unwrap();
+        let claimed: HashSet<String> = ["000002.txt".to_string()].into_iter().collect();
+        assert_eq!(
+            trash_candidate_name_avoiding("000001.txt", &trash_dir, &meta_dir, &claimed),
+            "000001~2.txt"
+        );
+        assert_eq!(
+            trash_candidate_name_avoiding("000002.txt", &trash_dir, &meta_dir, &claimed),
+            "000002~1.txt"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stored_file_present_rejects_symlinks_and_broken_links() {
+        let dir = std::env::temp_dir().join(format!(
+            "darspack-storedpresent-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files_dir = dir.join("files");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        std::fs::write(files_dir.join("real.txt"), "x").unwrap();
+        std::os::unix::fs::symlink("real.txt", files_dir.join("000001.txt")).unwrap();
+        std::os::unix::fs::symlink("gone.txt", files_dir.join("000002.txt")).unwrap();
+        assert!(stored_file_present(&files_dir, "real.txt"));
+        assert!(
+            !stored_file_present(&files_dir, "000001.txt"),
+            "a link to a file is not the stored file"
+        );
+        assert!(!stored_file_present(&files_dir, "000002.txt"));
+        assert!(!stored_file_present(&files_dir, "missing.txt"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
