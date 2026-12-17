@@ -19,8 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::db;
 use super::library::{
-    is_plain_stored_name, next_free_file_id, ImportReport, ImportSuggestion, Library,
-    SkippedDuplicate,
+    claim_move_no_overwrite, is_plain_stored_name, next_free_file_id, ImportReport,
+    ImportSuggestion, Library, SkippedDuplicate,
 };
 use super::normalize::match_key;
 
@@ -557,6 +557,35 @@ fn extract_member_capped<R: Read, W: Write>(
     Ok((digest, total))
 }
 
+/// Outcome of a failed destination claim: the destination is
+/// already occupied, or the move failed for another reason.
+#[derive(Debug)]
+enum ClaimFailure {
+    AlreadyExists,
+    Other(String),
+}
+
+/// Classify a failed claim by whether the destination is present.
+fn claim_failure(dest_exists: bool, error: String) -> ClaimFailure {
+    if dest_exists {
+        ClaimFailure::AlreadyExists
+    } else {
+        ClaimFailure::Other(error)
+    }
+}
+
+/// Move `src` to `dest` without overwriting, classifying failures
+/// for callers that retry on an occupied destination.
+fn claim_move_package(src: &Path, dest: &Path) -> Result<(), ClaimFailure> {
+    match claim_move_no_overwrite(src, dest) {
+        Ok(()) => Ok(()),
+        Err(e) => Err(claim_failure(
+            std::fs::symlink_metadata(dest).is_ok(),
+            e,
+        )),
+    }
+}
+
 /// Read a whole stream up to `cap` bytes. A longer stream is an
 /// error even when a header declared a smaller size, because the
 /// cap is enforced on the bytes actually read.
@@ -934,20 +963,18 @@ fn export_with_extras(
             return Err(e);
         }
     };
-    // Claim the destination without overwriting: the staged file
-    // is hard-linked into place, so an existing destination is
-    // never replaced, whatever appears there after the early check.
-    match std::fs::hard_link(&tmp_path, out_path) {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&tmp_path);
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+    // Claim the destination without overwriting, so an existing
+    // destination is never replaced, whatever appears there after
+    // the early check.
+    match claim_move_package(&tmp_path, out_path) {
+        Ok(()) => {}
+        Err(ClaimFailure::AlreadyExists) => {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(err_text("فایل مقصد از قبل وجود دارد"));
         }
-        Err(e) => {
+        Err(ClaimFailure::Other(e)) => {
             let _ = std::fs::remove_file(&tmp_path);
-            return Err(err_text(e));
+            return Err(e);
         }
     }
     sync_parent_dir(out_path);
@@ -1528,15 +1555,14 @@ pub fn import_package(
             let stored_name = format!("{id:06}{ext}");
             let dest_path = files_dir.join(&stored_name);
             // Claim the destination without overwriting: only the
-            // attempt that links the name owns the path.
-            match std::fs::hard_link(&tmp_path, &dest_path) {
+            // attempt that claims the name owns the path.
+            match claim_move_package(&tmp_path, &dest_path) {
                 Ok(()) => {
-                    let _ = std::fs::remove_file(&tmp_path);
                     outcome = ClaimOutcome::Claimed(id, stored_name, dest_path);
                     break;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(_) => break,
+                Err(ClaimFailure::AlreadyExists) => continue,
+                Err(ClaimFailure::Other(_)) => break,
             }
         }
         let (id, stored_name, dest_path) = match outcome {
@@ -3255,6 +3281,36 @@ mod tests {
             "problems: {:?}",
             report.problems
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn claim_failure_classification() {
+        assert!(matches!(
+            claim_failure(true, "occupied".to_string()),
+            ClaimFailure::AlreadyExists
+        ));
+        match claim_failure(false, "boom".to_string()) {
+            ClaimFailure::Other(error) => assert_eq!(error, "boom"),
+            ClaimFailure::AlreadyExists => panic!("expected an other failure"),
+        }
+    }
+
+    #[test]
+    fn claim_onto_existing_destination_refuses_overwrite() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-claimtest-{}",
+            unique_temp_suffix()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let src = base.join("source.tmp");
+        let dest = base.join("dest.bin");
+        std::fs::write(&src, b"new-bytes").unwrap();
+        std::fs::write(&dest, b"sentinel").unwrap();
+        let result = claim_move_package(&src, &dest);
+        assert!(matches!(result, Err(ClaimFailure::AlreadyExists)));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"sentinel");
+        assert!(src.is_file());
         let _ = std::fs::remove_dir_all(&base);
     }
 }
