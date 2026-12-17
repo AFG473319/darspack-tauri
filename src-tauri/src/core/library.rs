@@ -764,7 +764,12 @@ impl Library {
         let kind = db::resolve_kind(meta.kind.as_deref().unwrap_or(""))
             .ok_or_else(|| "نوع فایل معتبر نیست".to_string())?;
 
-        let tx = conn.transaction().map_err(err_text)?;
+        // One IMMEDIATE transaction spans the read of the row's
+        // name and every write below, so no other connection's
+        // commit can slip between the read and the update.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(err_text)?;
         let original_name: String = tx
             .query_row(
                 "SELECT original_name FROM files WHERE id = ?1",
