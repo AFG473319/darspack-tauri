@@ -6,7 +6,8 @@ name: Release
 #
 # Manual dispatch rehearses the whole pipeline without publishing
 # (dry_run, default true): builds run, artifacts are uploaded, and the
-# publish job is skipped.
+# publish job is skipped. Publishing is limited to tag refs; a
+# dispatch from a branch never publishes.
 
 on:
   push:
@@ -209,15 +210,33 @@ jobs:
 
   publish:
     needs: [build-windows, build-linux]
-    # Tag pushes publish; a manual dispatch publishes only with an
-    # explicit dry_run of false. The default dispatch (dry_run true)
-    # builds and uploads artifacts without publishing.
-    if: startsWith(github.ref, 'refs/tags/') || inputs.dry_run == false
+    # Publishing requires a tag ref. A manual dispatch with dry_run
+    # set to false publishes only from a tag ref as well; a dispatch
+    # from any other ref builds and uploads artifacts without
+    # publishing, whatever dry_run is set to.
+    if: startsWith(github.ref, 'refs/tags/') && (github.event_name != 'workflow_dispatch' || inputs.dry_run == false)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # The job condition already requires a tag ref; this step
+      # repeats the check so the publish path fails closed if the
+      # condition changes.
+      - name: Require a tag ref
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/*) ;;
+            *) echo "refusing to publish from $GITHUB_REF: not a tag ref" >&2; exit 1 ;;
+          esac
+
+      - name: Check version against tag
+        run: python3 scripts/check_release_tag.py "$GITHUB_REF_NAME"
+
       - name: Download all build assets
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
