@@ -98,6 +98,8 @@ jobs:
 
   # Plays every state of the interface on the real build and captures it.
   # Chrome is on the runner already; the harness needs nothing else.
+  # This job only reads the repository: posting a pull request comment
+  # is the separate screenshots-comment job below.
   screenshots:
     name: UI screenshots
     runs-on: ubuntu-latest
@@ -106,7 +108,6 @@ jobs:
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     permissions:
       contents: read
-      pull-requests: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -140,8 +141,39 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  # Posts the pull request comment from the downloaded screenshots
+  # artifact. The only write permission in this job is
+  # pull-requests: write, so the comment script is checked out from
+  # the base branch, never from the pull request head.
+  screenshots-comment:
+    name: UI screenshots comment
+    needs: screenshots
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Download screenshots
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: screenshots
+          path: dist-screenshots
+
+      # Fork pull requests receive a read-only token, so the comment
+      # step is skipped there and the job still succeeds.
       - name: Point the pull request at the screenshots
-        if: github.event_name == 'pull_request' && hashFiles('dist-screenshots/summary.md') != ''
+        if: github.event.pull_request.head.repo.full_name == github.repository && hashFiles('dist-screenshots/summary.md') != ''
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
