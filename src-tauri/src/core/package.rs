@@ -37,6 +37,7 @@ const MAX_RESTORED_MEMBER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// while streaming, so a small archive cannot expand without bound.
 const MAX_PACKAGE_MEMBERS: usize = 100_000;
 const MAX_MANIFEST_ENTRIES: usize = 100_000;
+const MAX_VERIFY_PROBLEMS: usize = 500;
 const MAX_PACKAGE_TOTAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 /// Manifest metadata ceilings (characters unless noted). Values past
 /// a ceiling are rejected per entry instead of being stored, listed,
@@ -150,6 +151,7 @@ fn checked_member_names(
     }
     let mut names: Vec<String> = Vec::with_capacity(archive.len());
     let mut sizes: HashMap<String, u64> = HashMap::new();
+    let mut folded_names: HashSet<String> = HashSet::new();
     let mut total: u64 = 0;
     for i in 0..archive.len() {
         let entry = archive.by_index(i).map_err(|e| e.to_string())?;
@@ -163,9 +165,32 @@ fn checked_member_names(
         if sizes.insert(name.clone(), size).is_some() {
             return Err(format!("عضو تکراری در بسته: {name}"));
         }
+        if !folded_names.insert(name.to_lowercase()) {
+            return Err(format!("عضو تکراری در بسته: {name}"));
+        }
         names.push(name);
     }
     Ok((names, sizes))
+}
+
+/// Problem when a manifest carries a version other than the one
+/// this build writes and reads.
+fn manifest_version_problem(value: &serde_json::Value) -> Option<String> {
+    if value.get("version").and_then(|v| v.as_i64()) != Some(VERSION) {
+        Some("نسخه‌ی بسته پشتیبانی نمی‌شود".to_string())
+    } else {
+        None
+    }
+}
+
+/// Keep a verification problem list bounded, noting the count of
+/// problems past the limit instead of listing each one.
+fn cap_problems(problems: &mut Vec<String>) {
+    if problems.len() > MAX_VERIFY_PROBLEMS {
+        let extra = problems.len() - MAX_VERIFY_PROBLEMS;
+        problems.truncate(MAX_VERIFY_PROBLEMS);
+        problems.push(format!("موارد دیگر نیز یافت شد: {extra} مورد"));
+    }
 }
 
 fn manifest_entry_over_bound(entry: &ManifestEntry) -> bool {
@@ -1083,6 +1108,12 @@ fn verify_archive(archive: &mut zip::ZipArchive<std::fs::File>) -> VerifyReport 
             problems: vec!["این فایل یک بسته‌ی معتبر درس‌پک نیست".to_string()],
         };
     }
+    if let Some(problem) = manifest_version_problem(&manifest_value) {
+        return VerifyReport {
+            ok: false,
+            problems: vec![problem],
+        };
+    }
     let Some(files) = manifest_value.get("files").and_then(|f| f.as_array()) else {
         return VerifyReport {
             ok: false,
@@ -1261,6 +1292,7 @@ fn verify_archive(archive: &mut zip::ZipArchive<std::fs::File>) -> VerifyReport 
         problems.push(format!("فایل اضافه در بسته: {extra}"));
     }
 
+    cap_problems(&mut problems);
     VerifyReport {
         ok: problems.is_empty(),
         problems,
@@ -1289,6 +1321,9 @@ fn read_manifest_entries_from_archive(
         serde_json::from_slice(&bytes).map_err(|_| "manifest.json مخدوش است".to_string())?;
     if value.get("format").and_then(|f| f.as_str()) != Some(FORMAT) {
         return Err("این فایل یک بسته‌ی معتبر درس‌پک نیست".to_string());
+    }
+    if let Some(problem) = manifest_version_problem(&value) {
+        return Err(problem);
     }
     let Some(files) = value.get("files").and_then(|f| f.as_array()) else {
         return Err("فهرست فایل‌ها در manifest.json معتبر نیست".to_string());
@@ -3482,6 +3517,49 @@ mod tests {
         let plain = base.join("plain");
         std::fs::create_dir_all(plain.join("files")).unwrap();
         assert!(reject_symlink_components(&plain, &plain.join("files")).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn manifest_version_and_problem_cap_helpers() {
+        assert!(manifest_version_problem(&serde_json::json!({"version": 1})).is_none());
+        assert!(manifest_version_problem(&serde_json::json!({"version": 2})).is_some());
+        assert!(manifest_version_problem(&serde_json::json!({})).is_some());
+        assert!(manifest_version_problem(&serde_json::json!({"version": "1"})).is_some());
+
+        let mut problems: Vec<String> = (0..600).map(|i| format!("p{i}")).collect();
+        cap_problems(&mut problems);
+        assert_eq!(problems.len(), MAX_VERIFY_PROBLEMS + 1);
+        assert_eq!(problems[0], "p0");
+        assert!(problems.last().unwrap().contains("100"));
+    }
+
+    #[test]
+    fn case_folded_duplicate_members_are_refused() {
+        let (base, _lib, _conn) = setup("foldeddup");
+        let data = b"some-bytes".to_vec();
+        let zip_path = base.join("folded.zip");
+        write_package_zip(
+            &zip_path,
+            &[
+                ("files/A.txt".to_string(), data.clone()),
+                ("files/a.txt".to_string(), data.clone()),
+            ],
+            serde_json::json!([package_entry(
+                "a.txt",
+                "files/A.txt",
+                &data,
+                None,
+                None
+            )]),
+        );
+        let report = verify_package(&zip_path);
+        assert!(!report.ok);
+        assert!(
+            report.problems.iter().any(|p| p.contains("تکراری")),
+            "problems: {:?}",
+            report.problems
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }
