@@ -36,6 +36,7 @@ import {
   type SaveFailure,
 } from './lib/sequential-save';
 import { importReportIsEmpty, normalizeImportReport } from './lib/import-report';
+import { loadBlockForView } from './lib/operations';
 import { shortcutForEvent } from './lib/shortcuts';
 import type {
   BatchOutcome,
@@ -889,6 +890,9 @@ export default function App() {
       endOperation();
     }
   };
+  // Settings stays reachable while the library is loading or failed
+  // to open; every other view shows the load state instead.
+  const loadBlock = loadBlockForView(view, loading, error !== '');
   const libraryEmpty = !loading && summary != null && summary.total === 0;
   const libraryPath = summary?.libraryPath ?? '';
   const pathParts = splitPath(libraryPath);
@@ -1008,7 +1012,7 @@ export default function App() {
                   exit={{ opacity: 0 }}
                   transition={{ duration: 0.16, ease: 'easeOut' }}
                 >
-                  {error ? (
+                  {loadBlock === 'error' ? (
                     <div className="screen-pad">
                       <div className="error-card">
                         <span className="error-icon">
@@ -1024,7 +1028,7 @@ export default function App() {
                         </button>
                       </div>
                     </div>
-                  ) : loading ? (
+                  ) : loadBlock === 'loading' ? (
                     <SkeletonList />
                   ) : isLibraryView && libraryEmpty ? (
                     <EmptyState

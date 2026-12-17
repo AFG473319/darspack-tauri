@@ -272,6 +272,7 @@ export const SCENARIOS = [
     { id: 'reading-trash', title: 'The trash being read', scene: 'slow', steps: [{ click: nav(4) }], expect: ['.skeleton-row'], settle: 80 },
     { id: 'library-unopenable', title: 'A library that could not be opened', scene: 'broken', ready: '.error-card', sizes: true, themes: 'all' },
     { id: 'library-retrying', title: 'Trying again to open the library', scene: 'broken', ready: '.error-card', steps: [{ click: '.error-card .btn-primary' }], expect: ['.skeleton-row'], settle: 80 },
+    { id: 'settings-after-load-failure', title: 'Settings reachable after the library could not be opened', scene: 'broken', ready: '.error-card', steps: [{ click: nav(5) }], expect: ['.settings-screen', '.about-list'] },
     { id: 'sample-building', title: 'The sample library being created', scene: 'seed-slow', steps: [seed], expect: ['.empty-state .btn-hero:disabled'], settle: 80 },
     { id: 'sample-built', title: 'The sample library created', scene: 'library-empty', steps: [seed], expect: ['.toast', '.file-row'] },
     { id: 'sample-refused', title: 'A sample library that could not be created', scene: 'seed-refused', steps: [seed], expect: ['.toast.error'] },
