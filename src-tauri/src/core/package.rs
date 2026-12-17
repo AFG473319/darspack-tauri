@@ -217,21 +217,85 @@ fn verify_entry_over_bound(entry: &serde_json::Value) -> bool {
     }
 }
 
+/// Compare catalog rows `(stored_name, size, sha256, available)` with
+/// manifest entries `(path, size, sha256)`. Rows marked available
+/// with a stored name claim exactly one manifest entry at
+/// `files/<stored_name>` with matching size and hash; every manifest
+/// entry must be claimed by exactly one such row. Rows that are
+/// unavailable or have no stored name need no entry.
+fn catalog_manifest_problems(
+    rows: &[(String, i64, String, i64)],
+    manifest: &[(String, i64, String)],
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut by_path: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+    for (path, size, sha) in manifest {
+        by_path
+            .entry(path.clone())
+            .or_default()
+            .push((*size, sha.clone()));
+    }
+    let mut claims: HashSet<String> = HashSet::new();
+    for (stored_name, size, sha, available) in rows {
+        if *available == 0 || stored_name.is_empty() {
+            continue;
+        }
+        if !is_plain_stored_name(stored_name) {
+            problems.push(format!("نام ذخیره‌شده ناامن در کاتالوگ بسته: {stored_name}"));
+            continue;
+        }
+        if !claims.insert(stored_name.clone()) {
+            problems.push(format!("نام ذخیره‌شده تکراری در کاتالوگ بسته: {stored_name}"));
+            continue;
+        }
+        let key = format!("files/{stored_name}");
+        match by_path.get(&key) {
+            None => problems.push(format!("گم‌شده در بسته: {key}")),
+            Some(entries) if entries.len() != 1 => {
+                problems.push(format!("مسیر تکراری در فهرست بسته: {key}"))
+            }
+            Some(entries) => {
+                let (manifest_size, manifest_sha) = &entries[0];
+                if *manifest_size != *size || !manifest_sha.eq_ignore_ascii_case(sha) {
+                    problems.push(format!(
+                        "اندازه یا هش فایل با کاتالوگ بسته نمی‌خواند: {key}"
+                    ));
+                }
+            }
+        }
+    }
+    for path in by_path.keys() {
+        let claimed = path
+            .strip_prefix("files/")
+            .map_or(false, |stored| claims.contains(stored));
+        if !claimed {
+            problems.push(format!("عضو فهرست بسته در کاتالوگ نیست: {path}"));
+        }
+    }
+    problems
+}
+
 /// Extract the `catalog.db` member to a private temp file and check
 /// that it parses as a catalog of the expected shape and schema
-/// version. Returns a problem description, or `None` when the
-/// member is absent or acceptable. The temp file is removed on
-/// every path.
-fn catalog_member_problem(archive: &mut zip::ZipArchive<std::fs::File>) -> Option<String> {
-    let mut member = archive.by_name("catalog.db").ok()?;
+/// version, and that its rows match the manifest entries. Returns
+/// problem descriptions; an absent member yields none. The temp
+/// file is removed on every path.
+fn catalog_member_problems(
+    archive: &mut zip::ZipArchive<std::fs::File>,
+    manifest: &[(String, i64, String)],
+) -> Vec<String> {
+    let mut member = match archive.by_name("catalog.db") {
+        Ok(m) => m,
+        Err(_) => return Vec::new(),
+    };
     if member.size() > MAX_CATALOG_BYTES {
-        return Some("catalog.db در بسته بیش از اندازه‌ی مجاز است".to_string());
+        return vec!["catalog.db در بسته بیش از اندازه‌ی مجاز است".to_string()];
     }
     let temp_path = std::env::temp_dir().join(format!(
         ".darspack-catcheck-{}.db",
         unique_temp_suffix()
     ));
-    let result = (|| -> Result<(), String> {
+    let result = (|| -> Result<Vec<(String, i64, String, i64)>, String> {
         let mut out = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -240,15 +304,27 @@ fn catalog_member_problem(archive: &mut zip::ZipArchive<std::fs::File>) -> Optio
         copy_capped(&mut member, &mut out, MAX_CATALOG_BYTES)?;
         drop(out);
         let conn = db::open_existing(&temp_path).map_err(|e| e.to_string())?;
-        db::validate_expected_columns(&conn)
+        db::validate_expected_columns(&conn)?;
+        let mut stmt = conn
+            .prepare("SELECT stored_name, size_bytes, sha256, available FROM files ORDER BY id")
+            .map_err(|e| e.to_string())?;
+        let rows: Vec<(String, i64, String, i64)> = stmt
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(rows)
     })();
     drop(member);
     let _ = std::fs::remove_file(&temp_path);
     let _ = std::fs::remove_file(format!("{}-wal", temp_path.to_string_lossy()));
     let _ = std::fs::remove_file(format!("{}-shm", temp_path.to_string_lossy()));
-    result
-        .err()
-        .map(|e| format!("catalog.db در بسته معتبر نیست: {e}"))
+    match result {
+        Ok(rows) => catalog_manifest_problems(&rows, manifest),
+        Err(e) => vec![format!("catalog.db در بسته معتبر نیست: {e}")],
+    }
 }
 
 /// Best-effort flush of a directory entry after a claim inside it.
@@ -857,6 +933,7 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
     let mut problems: Vec<String> = Vec::new();
     let mut listed: HashSet<String> = HashSet::new();
     let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut manifest_catalog_entries: Vec<(String, i64, String)> = Vec::new();
     for entry in files {
         if !entry.is_object() {
             problems.push("رکورد نامعتبر در فهرست بسته".to_string());
@@ -873,6 +950,15 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
             problems.push(format!("گم‌شده: {name} (None)"));
             continue;
         };
+        manifest_catalog_entries.push((
+            arc.to_string(),
+            entry.get("size").and_then(|s| s.as_i64()).unwrap_or(-1),
+            entry
+                .get("sha256")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string(),
+        ));
         if !seen_paths.insert(arc.to_string()) {
             problems.push(format!("مسیر تکراری در فهرست بسته: {arc}"));
             continue;
@@ -965,9 +1051,7 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
         }
     }
     if name_set.contains("catalog.db") {
-        if let Some(p) = catalog_member_problem(&mut archive) {
-            problems.push(p);
-        }
+        problems.extend(catalog_member_problems(&mut archive, &manifest_catalog_entries));
     }
 
     let mut extras: Vec<String> = names
@@ -1511,6 +1595,7 @@ pub fn backup_library(lib: &Library, out_path: &Path) -> Result<ExportInfo, Stri
     let snapshot_result = (|| -> Result<ExportInfo, String> {
         {
             let conn = lib.connect()?;
+            lib.reconcile_available(&conn)?;
             let escaped = snapshot.to_string_lossy().replace('\'', "''");
             conn.execute_batch(&format!("VACUUM INTO '{escaped}'"))
                 .map_err(err_text)?;
@@ -2674,6 +2759,214 @@ mod tests {
         let err = restore_backup(&zip_path, &dest).unwrap_err();
         assert!(err.contains("تکراری"), "err: {err}");
         assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn catalog_with_rows(base: &Path, label: &str, insert_sql: &str) -> Vec<u8> {
+        let lib0 = Library::new(base.join(format!("craft-{label}")));
+        let conn0 = lib0.connect().unwrap();
+        if !insert_sql.is_empty() {
+            conn0.execute_batch(insert_sql).unwrap();
+        }
+        conn0.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        drop(conn0);
+        std::fs::read(lib0.db_path()).unwrap()
+    }
+
+    fn row_insert(
+        id: i64,
+        stored: &str,
+        size: i64,
+        sha: &str,
+        available: i64,
+    ) -> String {
+        format!(
+            "INSERT INTO files(id, stored_name, original_name, name_norm, size_bytes, \
+             sha256, imported_at, available) VALUES ({id}, '{stored}', 'note.txt', \
+             'note', {size}, '{sha}', '2026-01-01T00:00:00', {available});"
+        )
+    }
+
+    #[test]
+    fn catalog_manifest_cross_check_refuses_mismatches() {
+        let (base, _lib, _conn) = setup("catalogcross");
+        let data = b"note-body".to_vec();
+        let data_sha = sha256_hex(&data);
+        let other_sha = sha256_hex(b"other-body");
+        let size = data.len() as i64;
+
+        // Empty catalog carrying a plain-package-shaped manifest.
+        let empty_catalog = catalog_with_rows(&base, "empty", "");
+        let zip_empty = base.join("emptycat.zip");
+        write_package_zip(
+            &zip_empty,
+            &[
+                ("catalog.db".to_string(), empty_catalog),
+                ("files/001 - note.txt".to_string(), data.clone()),
+            ],
+            serde_json::json!([package_entry(
+                "note.txt",
+                "files/001 - note.txt",
+                &data,
+                None,
+                None
+            )]),
+        );
+        let report = verify_package(&zip_empty);
+        assert!(!report.ok);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.contains("در کاتالوگ نیست")),
+            "problems: {:?}",
+            report.problems
+        );
+        let dest_empty = base.join("restored-empty");
+        assert!(restore_backup(&zip_empty, &dest_empty).is_err());
+        assert!(!dest_empty.exists());
+
+        // Catalog row points at a stored name absent from the manifest.
+        let absent_catalog = catalog_with_rows(
+            &base,
+            "absent",
+            &row_insert(1, "000777.txt", size, &data_sha, 1),
+        );
+        let zip_absent = base.join("absent.zip");
+        write_package_zip(
+            &zip_absent,
+            &[
+                ("catalog.db".to_string(), absent_catalog),
+                ("files/000001.txt".to_string(), data.clone()),
+            ],
+            serde_json::json!([package_entry(
+                "note.txt",
+                "files/000001.txt",
+                &data,
+                None,
+                None
+            )]),
+        );
+        let report = verify_package(&zip_absent);
+        assert!(!report.ok);
+        assert!(
+            report.problems.iter().any(|p| p.contains("000777")),
+            "problems: {:?}",
+            report.problems
+        );
+
+        // Same stored name, different bytes in the manifest.
+        let drift_catalog = catalog_with_rows(
+            &base,
+            "drift",
+            &row_insert(1, "000001.txt", size, &other_sha, 1),
+        );
+        let zip_drift = base.join("drift.zip");
+        write_package_zip(
+            &zip_drift,
+            &[
+                ("catalog.db".to_string(), drift_catalog),
+                ("files/000001.txt".to_string(), data.clone()),
+            ],
+            serde_json::json!([package_entry(
+                "note.txt",
+                "files/000001.txt",
+                &data,
+                None,
+                None
+            )]),
+        );
+        let report = verify_package(&zip_drift);
+        assert!(!report.ok);
+        assert!(
+            report.problems.iter().any(|p| p.contains("نمی‌خواند")),
+            "problems: {:?}",
+            report.problems
+        );
+
+        // Two catalog claims for one stored name.
+        let dup_sql = format!(
+            "{}{}",
+            row_insert(1, "000001.txt", size, &data_sha, 1),
+            row_insert(2, "000001.txt", size, &data_sha, 1)
+        );
+        let dup_catalog = catalog_with_rows(&base, "dupstored", &dup_sql);
+        let zip_dup = base.join("dupstored.zip");
+        write_package_zip(
+            &zip_dup,
+            &[
+                ("catalog.db".to_string(), dup_catalog),
+                ("files/000001.txt".to_string(), data.clone()),
+            ],
+            serde_json::json!([package_entry(
+                "note.txt",
+                "files/000001.txt",
+                &data,
+                None,
+                None
+            )]),
+        );
+        let report = verify_package(&zip_dup);
+        assert!(!report.ok);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.contains("تکراری در کاتالوگ")),
+            "problems: {:?}",
+            report.problems
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn backup_with_unavailable_row_restores() {
+        let (base, _lib, _conn) = setup("catalogmissingrow");
+        let data = b"note-body".to_vec();
+        let data_sha = sha256_hex(&data);
+        let size = data.len() as i64;
+        let sql = format!(
+            "{}{}",
+            row_insert(1, "000001.txt", size, &data_sha, 1),
+            row_insert(2, "000002.txt", size, &data_sha, 0)
+        );
+        let catalog = catalog_with_rows(&base, "missingrow", &sql);
+        let zip_path = base.join("missingrow.zip");
+        write_package_zip(
+            &zip_path,
+            &[
+                ("catalog.db".to_string(), catalog),
+                ("files/000001.txt".to_string(), data.clone()),
+            ],
+            serde_json::json!([package_entry(
+                "note.txt",
+                "files/000001.txt",
+                &data,
+                None,
+                None
+            )]),
+        );
+        let report = verify_package(&zip_path);
+        assert!(report.ok, "problems: {:?}", report.problems);
+        let dest = base.join("restored");
+        assert_eq!(restore_backup(&zip_path, &dest).unwrap(), 1);
+        assert!(dest.join("catalog.db").is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn backup_reconciles_missing_file_before_snapshot() {
+        let (base, lib, conn) = setup("backupreconcile");
+        let files = lib.list_files(&conn).unwrap();
+        std::fs::remove_file(lib.root().join("files").join(&files[0].stored_name)).unwrap();
+        drop(conn);
+        let backup_path = base.join("backup.zip");
+        let info = backup_library(&lib, &backup_path).unwrap();
+        assert_eq!(info.count, files.len() - 1);
+        let report = verify_package(&backup_path);
+        assert!(report.ok, "problems: {:?}", report.problems);
+        let dest = base.join("restored");
+        assert_eq!(restore_backup(&backup_path, &dest).unwrap(), info.count);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
