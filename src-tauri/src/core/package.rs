@@ -856,6 +856,7 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
 
     let mut problems: Vec<String> = Vec::new();
     let mut listed: HashSet<String> = HashSet::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
     for entry in files {
         if !entry.is_object() {
             problems.push("رکورد نامعتبر در فهرست بسته".to_string());
@@ -872,6 +873,10 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
             problems.push(format!("گم‌شده: {name} (None)"));
             continue;
         };
+        if !seen_paths.insert(arc.to_string()) {
+            problems.push(format!("مسیر تکراری در فهرست بسته: {arc}"));
+            continue;
+        }
         listed.insert(arc.to_string());
         if !is_safe_files_member(arc) {
             problems.push(format!("نام مسیر ناامن است: {name} ({arc})"));
@@ -2636,5 +2641,39 @@ mod tests {
             read_manifest_bytes_capped(&mut small, 8).unwrap(),
             b"abc".to_vec()
         );
+    }
+
+    #[test]
+    fn verify_rejects_duplicate_manifest_path() {
+        let (base, lib, _conn) = setup("dupmanifest");
+        let data = b"some-bytes".to_vec();
+        let catalog_bytes = std::fs::read(lib.root().join("catalog.db")).unwrap();
+        let zip_path = base.join("dup.zip");
+        write_package_zip(
+            &zip_path,
+            &[
+                ("catalog.db".to_string(), catalog_bytes),
+                ("files/001 - a.txt".to_string(), data.clone()),
+            ],
+            serde_json::json!([
+                package_entry("a.txt", "files/001 - a.txt", &data, None, None),
+                package_entry("b.txt", "files/001 - a.txt", &data, None, None),
+            ]),
+        );
+        let report = verify_package(&zip_path);
+        assert!(!report.ok);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.contains("تکراری") && p.contains("files/001 - a.txt")),
+            "problems: {:?}",
+            report.problems
+        );
+        let dest = base.join("restored");
+        let err = restore_backup(&zip_path, &dest).unwrap_err();
+        assert!(err.contains("تکراری"), "err: {err}");
+        assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
