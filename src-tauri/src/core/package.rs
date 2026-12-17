@@ -1464,7 +1464,7 @@ pub fn import_package(
         let stem = super::suggest::stem_of(&original_name);
         let base = super::suggest::suggest_from_filename(stem, &active, &learned);
         let det = if detect {
-            let sample = super::detect::sample_text(&tmp_path);
+            let sample = super::detect::sample_text_named(&tmp_path, &original_name);
             super::detect::detect(&sample, stem, &active)
         } else {
             super::detect::Detection::default()
@@ -3311,6 +3311,43 @@ mod tests {
         assert!(matches!(result, Err(ClaimFailure::AlreadyExists)));
         assert_eq!(std::fs::read(&dest).unwrap(), b"sentinel");
         assert!(src.is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn package_import_detects_subject_from_text_body() {
+        let (base, _lib, _conn) = setup("pkgdetect");
+        let lib2 = Library::new(base.join("library2"));
+        let mut conn2 = lib2.connect().unwrap();
+        let data = "علوم تجربی فصل ۳ — مقدمه. در این فصل علوم تجربی درباره‌ی گیاهان صحبت می‌کند. علوم تجربی فصل ۳"
+            .as_bytes()
+            .to_vec();
+        let zip_path = base.join("detect.zip");
+        write_package_zip(
+            &zip_path,
+            &[("files/001 - note.txt".to_string(), data.clone())],
+            serde_json::json!([package_entry(
+                "note.txt",
+                "files/001 - note.txt",
+                &data,
+                None,
+                None
+            )]),
+        );
+        let report = import_package(
+            &mut conn2,
+            &lib2.root().join("files"),
+            &zip_path,
+            true,
+        )
+        .unwrap();
+        assert!(report.failed.is_empty(), "failed: {:?}", report.failed);
+        assert_eq!(report.imported.len(), 1);
+        assert_eq!(
+            report.imported[0].subject.as_deref(),
+            Some("علوم تجربی")
+        );
+        assert_eq!(report.imported[0].chapter, Some(3));
         let _ = std::fs::remove_dir_all(&base);
     }
 }
