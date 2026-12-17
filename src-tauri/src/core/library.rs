@@ -113,6 +113,26 @@ pub struct UpdateMeta {
     pub tags: Vec<String>,
 }
 
+/// One trash entry read and validated during phase 1 of a
+/// restore, ready for the placeholder/finish pair below.
+struct PendingRestore {
+    trash_name: String,
+    trash_path: PathBuf,
+    sidecar_path: PathBuf,
+    original_name: String,
+    orig_stored: String,
+    subject: Option<String>,
+    chapter: Option<i64>,
+    lesson: Option<i64>,
+    school_year: Option<String>,
+    kind: Option<String>,
+    note: String,
+    imported_at: String,
+    tags: Vec<String>,
+    size_bytes: i64,
+    sha: String,
+}
+
 /// Generous caps for editable metadata text, counted in chars.
 /// Legitimate values sit far below these; the caps only refuse
 /// unbounded payloads before any row is touched.
@@ -215,8 +235,10 @@ impl Library {
     /// only until its rename and update land, which follow the
     /// commit immediately. The sweep therefore deletes a row only
     /// when its import stamp is older than a short grace period,
-    /// parsed safely; an unparseable stamp cannot belong to a live
-    /// attempt (live stamps always parse) and counts as stale.
+    /// parsed safely. A stamp that does not parse proves nothing
+    /// about the row's age, so such a row is always kept: deleting
+    /// a row another process may still hold would strand the file
+    /// that process is about to place under the row's name.
     /// Each delete is conditional on the id, the empty stored name,
     /// and the exact stamp read, inside one IMMEDIATE transaction.
     pub(crate) fn sweep_stale_placeholders(
@@ -244,7 +266,7 @@ impl Library {
                     "%Y-%m-%dT%H:%M:%S",
                 ) {
                     Ok(stamp) => (now - stamp).num_seconds() > GRACE_SECS,
-                    Err(_) => true,
+                    Err(_) => false,
                 }
             })
             .collect();
@@ -1047,6 +1069,79 @@ pub struct ImportReport {
 
 fn now_iso() -> String {
     chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string()
+}
+
+/// Placeholder-begin step of a restore: allocate the next id and
+/// commit the placeholder row (empty stored name) for `item`. The
+/// stamp written here is the allocation time, never the sidecar's
+/// original import stamp: a placeholder sweep in another process
+/// judges a live row by this stamp, so a sidecar stamp from long
+/// ago (or one that does not parse at all) must not be able to
+/// make a live row look abandoned. The original stamp is written
+/// back by `finish_restore_placeholder` once the file is in place,
+/// so a finished restore carries exactly the sidecar's values.
+fn insert_restore_placeholder(
+    conn: &mut Connection,
+    item: &PendingRestore,
+    id_floor: &mut i64,
+) -> Result<i64, String> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(err_text)?;
+    let subject_id: Option<i64> = match &item.subject {
+        Some(subject) if !subject.trim().is_empty() => {
+            db::get_or_create(&tx, "subjects", subject).map_err(err_text)?
+        }
+        _ => None,
+    };
+    let db_max: i64 = tx
+        .query_row("SELECT COALESCE(MAX(id), 0) FROM files", [], |r| r.get(0))
+        .map_err(err_text)?;
+    let Some(id) = db_max.max(*id_floor).checked_add(1) else {
+        return Err("شناسه‌ی فایل بعدی در دسترس نیست".to_string());
+    };
+    *id_floor = id;
+    tx.execute(
+        "INSERT INTO files(id, stored_name, original_name, name_norm, size_bytes, \
+         sha256, imported_at, subject_id, chapter, lesson, school_year, kind, \
+         note, available) \
+         VALUES (?1, '', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0)",
+        params![
+            id,
+            item.original_name,
+            match_key(&item.original_name),
+            item.size_bytes,
+            item.sha,
+            now_iso(),
+            subject_id,
+            item.chapter,
+            item.lesson,
+            item.school_year,
+            item.kind,
+            item.note,
+        ],
+    )
+    .map_err(err_text)?;
+    tx.commit().map_err(err_text)?;
+    Ok(id)
+}
+
+/// Placeholder-finish step of a restore: name the placed file on
+/// its placeholder row and write back the sidecar's original
+/// import stamp. Conditional on the empty stored name, so it can
+/// only ever finish the placeholder this attempt inserted.
+fn finish_restore_placeholder(
+    conn: &Connection,
+    id: i64,
+    stored_name: &str,
+    imported_at: &str,
+) -> Result<usize, String> {
+    conn.execute(
+        "UPDATE files SET stored_name = ?1, available = 1, imported_at = ?3 \
+         WHERE id = ?2 AND stored_name = ''",
+        params![stored_name, id, imported_at],
+    )
+    .map_err(err_text)
 }
 
 /// Streaming SHA-256 of a whole file (the dedup key).
@@ -2083,23 +2178,6 @@ impl Library {
         // is still untouched. An entry whose sidecar is missing
         // or unreadable, or whose trash file is gone, is
         // reported as failed and left in the trash.
-        struct PendingRestore {
-            trash_name: String,
-            trash_path: PathBuf,
-            sidecar_path: PathBuf,
-            original_name: String,
-            orig_stored: String,
-            subject: Option<String>,
-            chapter: Option<i64>,
-            lesson: Option<i64>,
-            school_year: Option<String>,
-            kind: Option<String>,
-            note: String,
-            imported_at: String,
-            tags: Vec<String>,
-            size_bytes: i64,
-            sha: String,
-        }
         let mut pending: Vec<PendingRestore> = Vec::new();
         let mut failed: Vec<BatchFailure> = Vec::new();
         let mut seen_names: HashSet<String> = HashSet::new();
@@ -2240,70 +2318,16 @@ impl Library {
             let mut placed: Option<(i64, String)> = None;
             let mut failure_msg = "نام ذخیره‌شده‌ی مقصد از قبل وجود دارد".to_string();
             for _attempt in 0..3 {
-                let tx = match conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                {
-                    Ok(tx) => tx,
+                // Placeholder-begin: the row is stamped with the
+                // allocation time; finishing writes the sidecar's
+                // original stamp back (see the pair of helpers).
+                let id = match insert_restore_placeholder(conn, item, &mut id_floor) {
+                    Ok(id) => id,
                     Err(e) => {
-                        failure_msg = err_text(e);
+                        failure_msg = e;
                         break;
                     }
                 };
-                let subject_id: Option<i64> = match &item.subject {
-                    Some(subject) if !subject.trim().is_empty() => {
-                        match db::get_or_create(&tx, "subjects", subject) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                failure_msg = err_text(e);
-                                break;
-                            }
-                        }
-                    }
-                    _ => None,
-                };
-                let db_max: i64 = match tx.query_row(
-                    "SELECT COALESCE(MAX(id), 0) FROM files",
-                    [],
-                    |r| r.get(0),
-                ) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        failure_msg = err_text(e);
-                        break;
-                    }
-                };
-                let Some(id) = db_max.max(id_floor).checked_add(1) else {
-                    failure_msg = "شناسه‌ی فایل بعدی در دسترس نیست".to_string();
-                    break;
-                };
-                id_floor = id;
-                if let Err(e) = tx.execute(
-                    "INSERT INTO files(id, stored_name, original_name, name_norm, size_bytes, \
-                     sha256, imported_at, subject_id, chapter, lesson, school_year, kind, \
-                     note, available) \
-                     VALUES (?1, '', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0)",
-                    params![
-                        id,
-                        item.original_name,
-                        match_key(&item.original_name),
-                        item.size_bytes,
-                        item.sha,
-                        item.imported_at,
-                        subject_id,
-                        item.chapter,
-                        item.lesson,
-                        item.school_year,
-                        item.kind,
-                        item.note,
-                    ],
-                ) {
-                    failure_msg = err_text(e);
-                    break;
-                }
-                if let Err(e) = tx.commit() {
-                    failure_msg = err_text(e);
-                    break;
-                }
                 let generated = format!(
                     "{id:06}{}",
                     sanitized_import_extension(&item.orig_stored)
@@ -2372,11 +2396,7 @@ impl Library {
                     undo_failure
                 }};
             }
-            match conn.execute(
-                "UPDATE files SET stored_name = ?1, available = 1 \
-                 WHERE id = ?2 AND stored_name = ''",
-                params![stored_name, id],
-            ) {
+            match finish_restore_placeholder(conn, id, &stored_name, &item.imported_at) {
                 Ok(1) => {}
                 Ok(_) => {
                     let undo_msg = undo_restore!("");
@@ -2394,10 +2414,8 @@ impl Library {
                     failed.push(BatchFailure {
                         name: item.trash_name.clone(),
                         message: match undo_msg {
-                            Some(m) => {
-                                format!("{}: بازگردانی ناموفق بود: {m}", err_text(e))
-                            }
-                            None => err_text(e),
+                            Some(m) => format!("{e}: بازگردانی ناموفق بود: {m}"),
+                            None => e,
                         },
                     });
                     continue;
@@ -4979,9 +4997,11 @@ mod tests {
             .unwrap();
         };
         placeholder(&conn, "stale.txt", "2020-01-01T00:00:00".to_string());
+        // An unparseable stamp proves nothing about age: the row
+        // is kept, never swept.
         placeholder(&conn, "garbage.txt", "not-a-date".to_string());
         placeholder(&conn, "fresh.txt", now_iso());
-        assert_eq!(lib.sweep_stale_placeholders(&conn).unwrap(), 2);
+        assert_eq!(lib.sweep_stale_placeholders(&conn).unwrap(), 1);
         let remaining: Vec<String> = {
             let mut stmt = conn
                 .prepare("SELECT original_name FROM files WHERE stored_name = ''")
@@ -4991,7 +5011,9 @@ mod tests {
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap()
         };
-        assert_eq!(remaining, vec!["fresh.txt".to_string()]);
+        assert_eq!(remaining.len(), 2, "fresh and unparseable rows stay");
+        assert!(remaining.iter().any(|n| n == "fresh.txt"), "{remaining:?}");
+        assert!(remaining.iter().any(|n| n == "garbage.txt"), "{remaining:?}");
 
         // Opening the library sweeps a placeholder gone stale
         // since it was written, without any explicit call.
@@ -5005,8 +5027,130 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(left, 1, "only the fresh placeholder remains");
+        assert_eq!(left, 2, "the fresh and unparseable placeholders remain");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_placeholder_survives_sweep_between_begin_and_finish() {
+        // A restore's placeholder row must survive a library open
+        // (and its sweep) in another connection between the
+        // placeholder insert and the finish update, whatever the
+        // sidecar's original import stamp was: far in the past or
+        // not a date at all. The finished row carries the sidecar
+        // stamp byte for byte.
+        let dir = std::env::temp_dir().join(format!(
+            "darspack-restoresweep-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = Library::new(dir.clone());
+        let mut conn = lib.connect().unwrap();
+        let files_dir = dir.join("files");
+        let mut id_floor = highest_file_prefix(&files_dir);
+        let mut placed: Vec<(i64, String, String)> = Vec::new();
+        for (index, stamp) in ["2020-01-01T00:00:00", "not-a-date"]
+            .iter()
+            .enumerate()
+        {
+            let trash_name = format!("00000{}.txt", index + 1);
+            let item = PendingRestore {
+                trash_name: trash_name.clone(),
+                trash_path: files_dir.join(".trash").join(&trash_name),
+                sidecar_path: files_dir
+                    .join(".trash_meta")
+                    .join(format!("{trash_name}.json")),
+                original_name: format!("case{index}.txt"),
+                orig_stored: trash_name.clone(),
+                subject: None,
+                chapter: None,
+                lesson: None,
+                school_year: None,
+                kind: None,
+                note: String::new(),
+                imported_at: stamp.to_string(),
+                tags: Vec::new(),
+                size_bytes: 1,
+                sha: "aa".repeat(32),
+            };
+            let id = insert_restore_placeholder(&mut conn, &item, &mut id_floor).unwrap();
+            placed.push((id, trash_name, stamp.to_string()));
+        }
+        drop(conn);
+
+        // A fresh library open runs the placeholder sweep while
+        // both restores are still in flight.
+        let conn = lib.connect().unwrap();
+        let still_open: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE stored_name = ''",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(still_open, 2, "both live placeholders survive the sweep");
+
+        for (id, stored_name, stamp) in &placed {
+            assert_eq!(
+                finish_restore_placeholder(&conn, *id, stored_name, stamp).unwrap(),
+                1
+            );
+            let finished: (String, String) = conn
+                .query_row(
+                    "SELECT stored_name, imported_at FROM files WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(finished.0, *stored_name);
+            assert_eq!(
+                finished.1, *stamp,
+                "the finished row carries the sidecar stamp exactly"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_with_old_or_unparseable_sidecar_stamp_keeps_that_stamp() {
+        for (index, stamp) in ["2020-01-01T00:00:00", "not-a-date"]
+            .iter()
+            .enumerate()
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "darspack-restorestamp-{index}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let lib = Library::new(dir.clone());
+            let mut conn = lib.connect().unwrap();
+            lib.seed_sample(&mut conn).unwrap();
+            let victim = lib.list_files(&conn).unwrap().remove(0);
+            lib.delete_files(&mut conn, &[victim.id]).unwrap();
+            let trash_name = lib.list_trash()[0].trash_name.clone();
+            let sidecar_path = dir
+                .join("files/.trash_meta")
+                .join(format!("{trash_name}.json"));
+            let mut v: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&sidecar_path).unwrap())
+                    .unwrap();
+            v["imported_at"] = serde_json::json!(stamp);
+            std::fs::write(&sidecar_path, serde_json::to_string_pretty(&v).unwrap())
+                .unwrap();
+
+            let outcome = lib.restore_trash(&mut conn, &[trash_name]).unwrap();
+            assert_eq!(outcome.done, 1, "{outcome:?}");
+            assert!(outcome.failed.is_empty(), "{outcome:?}");
+            let kept: String = conn
+                .query_row(
+                    "SELECT imported_at FROM files WHERE original_name = ?1",
+                    params![victim.original_name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(kept, *stamp);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
