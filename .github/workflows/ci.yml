@@ -24,6 +24,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check version consistency
+        run: python3 scripts/check_release_tag.py
+
+      - name: Test release version check
+        run: python3 scripts/test_check_release_tag.py
+
       # Installs are frozen: `npm ci` and `cargo --locked` resolve
       # dependencies only from the committed lockfiles.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -92,9 +98,6 @@ jobs:
         run: |
           cargo build --locked --bin darspack-mcp --manifest-path src-tauri/Cargo.toml
           python3 scripts/mcp_smoke.py src-tauri/target/debug/darspack-mcp
-
-      - name: Check version consistency
-        run: python3 scripts/check_release_tag.py
 
   # Plays every state of the interface on the real build and captures it.
   # Chrome is on the runner already; the harness needs nothing else.
