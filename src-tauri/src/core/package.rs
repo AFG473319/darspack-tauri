@@ -295,7 +295,7 @@ fn catalog_member_problems(
         ".darspack-catcheck-{}.db",
         unique_temp_suffix()
     ));
-    let result = (|| -> Result<Vec<(String, i64, String, i64)>, String> {
+    let result = (|| -> Result<Vec<String>, String> {
         let mut out = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -305,26 +305,154 @@ fn catalog_member_problems(
         drop(out);
         let conn = db::open_existing(&temp_path).map_err(|e| e.to_string())?;
         db::validate_expected_columns(&conn)?;
+        let mut problems: Vec<String> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare("PRAGMA integrity_check")
+                .map_err(|e| e.to_string())?;
+            let lines: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            if lines.is_empty() || lines.iter().any(|line| line != "ok") {
+                problems.push(
+                    "catalog.db در بسته معتبر نیست: بررسی یکپارچگی پایگاه داده موفق نبود"
+                        .to_string(),
+                );
+                return Ok(problems);
+            }
+        }
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT type, name FROM sqlite_master \
+                     WHERE type IN ('trigger', 'view') ORDER BY type, name",
+                )
+                .map_err(|e| e.to_string())?;
+            let extras: Vec<String> = stmt
+                .query_map([], |r| {
+                    Ok(format!(
+                        "{}:{}",
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?
+                    ))
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            if !extras.is_empty() {
+                problems.push(format!(
+                    "catalog.db در بسته معتبر نیست: عضو اضافی در پایگاه داده: {}",
+                    extras.join(", ")
+                ));
+            }
+        }
+        let mistyped: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE typeof(stored_name) <> 'text' \
+                 OR typeof(size_bytes) <> 'integer' OR typeof(sha256) <> 'text' \
+                 OR typeof(available) <> 'integer'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if mistyped > 0 {
+            problems.push(
+                "catalog.db در بسته معتبر نیست: نوع ستون‌های فایل‌ها معتبر نیست".to_string(),
+            );
+        }
         let mut stmt = conn
             .prepare("SELECT stored_name, size_bytes, sha256, available FROM files ORDER BY id")
             .map_err(|e| e.to_string())?;
-        let rows: Vec<(String, i64, String, i64)> = stmt
+        let raw_rows: Vec<(
+            rusqlite::types::Value,
+            rusqlite::types::Value,
+            rusqlite::types::Value,
+            rusqlite::types::Value,
+        )> = stmt
             .query_map([], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
-        Ok(rows)
+        drop(stmt);
+        let mut rows: Vec<(String, i64, String, i64)> = Vec::new();
+        for (stored_name, size, sha, available) in raw_rows {
+            if let (
+                rusqlite::types::Value::Text(stored_name),
+                rusqlite::types::Value::Integer(size),
+                rusqlite::types::Value::Text(sha),
+                rusqlite::types::Value::Integer(available),
+            ) = (stored_name, size, sha, available)
+            {
+                rows.push((stored_name, size, sha, available));
+            }
+        }
+        problems.extend(catalog_manifest_problems(&rows, manifest));
+        Ok(problems)
     })();
     drop(member);
     let _ = std::fs::remove_file(&temp_path);
     let _ = std::fs::remove_file(format!("{}-wal", temp_path.to_string_lossy()));
     let _ = std::fs::remove_file(format!("{}-shm", temp_path.to_string_lossy()));
     match result {
-        Ok(rows) => catalog_manifest_problems(&rows, manifest),
+        Ok(problems) => problems,
         Err(e) => vec![format!("catalog.db در بسته معتبر نیست: {e}")],
     }
+}
+
+/// Read one ZIP member into memory under a hard byte cap.
+fn member_bytes_capped(
+    archive: &mut zip::ZipArchive<std::fs::File>,
+    name: &str,
+    cap: u64,
+) -> Result<Vec<u8>, String> {
+    let mut member = archive.by_name(name).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    copy_capped(&mut member, &mut out, cap)?;
+    Ok(out)
+}
+
+/// Problem when a JSON member cannot be parsed within its cap.
+fn json_member_problem(
+    archive: &mut zip::ZipArchive<std::fs::File>,
+    name: &str,
+    cap: u64,
+) -> Option<String> {
+    match member_bytes_capped(archive, name, cap) {
+        Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(_) => None,
+            Err(_) => Some(format!("{name} در بسته معتبر نیست")),
+        },
+        Err(_) => Some(format!("{name} در بسته معتبر نیست")),
+    }
+}
+
+/// Problem when a JSON-lines member has a line that cannot be parsed.
+fn feedback_lines_problem(
+    archive: &mut zip::ZipArchive<std::fs::File>,
+    name: &str,
+    cap: u64,
+) -> Option<String> {
+    let bytes = match member_bytes_capped(archive, name, cap) {
+        Ok(bytes) => bytes,
+        Err(_) => return Some(format!("{name} در بسته معتبر نیست")),
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    for (index, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if serde_json::from_str::<serde_json::Value>(line).is_err() {
+            return Some(format!(
+                "{name} در بسته معتبر نیست: خط {}",
+                index + 1
+            ));
+        }
+    }
+    None
 }
 
 /// Best-effort flush of a directory entry after a claim inside it.
@@ -1052,6 +1180,33 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
     }
     if name_set.contains("catalog.db") {
         problems.extend(catalog_member_problems(&mut archive, &manifest_catalog_entries));
+    }
+
+    for name in &names {
+        let declared = member_sizes.get(name).copied().unwrap_or(0);
+        if name == "feedback.jsonl" {
+            if declared <= MAX_FEEDBACK_BYTES {
+                if let Some(problem) =
+                    feedback_lines_problem(&mut archive, name, MAX_FEEDBACK_BYTES)
+                {
+                    problems.push(problem);
+                }
+            }
+        } else if name == "feedback_pending.json" || name == "feedback_draft.json" {
+            if declared <= MAX_FEEDBACK_BYTES {
+                if let Some(problem) =
+                    json_member_problem(&mut archive, name, MAX_FEEDBACK_BYTES)
+                {
+                    problems.push(problem);
+                }
+            }
+        } else if name.starts_with("files/.trash_meta/") && name.ends_with(".json") {
+            if let Some(problem) =
+                json_member_problem(&mut archive, name, MAX_MANIFEST_BYTES)
+            {
+                problems.push(problem);
+            }
+        }
     }
 
     let mut extras: Vec<String> = names
@@ -2967,6 +3122,139 @@ mod tests {
         assert!(report.ok, "problems: {:?}", report.problems);
         let dest = base.join("restored");
         assert_eq!(restore_backup(&backup_path, &dest).unwrap(), info.count);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn catalog_with_extra_database_object_is_refused() {
+        let (base, _lib, _conn) = setup("catalogtrigger");
+        let data = b"note-body".to_vec();
+        let data_sha = sha256_hex(&data);
+        let size = data.len() as i64;
+        let sql = format!(
+            "{}CREATE TRIGGER extra_check AFTER INSERT ON files BEGIN SELECT 1; END;",
+            row_insert(1, "000001.txt", size, &data_sha, 1)
+        );
+        let catalog = catalog_with_rows(&base, "trigger", &sql);
+        let zip_path = base.join("trigger.zip");
+        write_package_zip(
+            &zip_path,
+            &[
+                ("catalog.db".to_string(), catalog),
+                ("files/000001.txt".to_string(), data.clone()),
+            ],
+            serde_json::json!([package_entry(
+                "note.txt",
+                "files/000001.txt",
+                &data,
+                None,
+                None
+            )]),
+        );
+        let report = verify_package(&zip_path);
+        assert!(!report.ok);
+        assert!(
+            report.problems.iter().any(|p| p.contains("catalog.db")),
+            "problems: {:?}",
+            report.problems
+        );
+        let dest = base.join("restored");
+        assert!(restore_backup(&zip_path, &dest).is_err());
+        assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn catalog_with_mistyped_file_columns_is_refused() {
+        let (base, _lib, _conn) = setup("catalogtypes");
+        let data = b"note-body".to_vec();
+        let data_sha = sha256_hex(&data);
+        let sql = format!(
+            "INSERT INTO files(id, stored_name, original_name, name_norm, size_bytes, \
+             sha256, imported_at, available) VALUES (1, '000001.txt', 'note.txt', \
+             'note', 'bad', '{data_sha}', '2026-01-01T00:00:00', 1);"
+        );
+        let catalog = catalog_with_rows(&base, "types", &sql);
+        let zip_path = base.join("types.zip");
+        write_package_zip(
+            &zip_path,
+            &[
+                ("catalog.db".to_string(), catalog),
+                ("files/000001.txt".to_string(), data.clone()),
+            ],
+            serde_json::json!([package_entry(
+                "note.txt",
+                "files/000001.txt",
+                &data,
+                None,
+                None
+            )]),
+        );
+        let report = verify_package(&zip_path);
+        assert!(!report.ok);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.contains("catalog.db") && p.contains("نوع ستون")),
+            "problems: {:?}",
+            report.problems
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn corrupt_json_members_are_refused() {
+        let (base, lib, mut conn) = setup("badjson");
+        let files = lib.list_files(&conn).unwrap();
+        lib.delete_files(&mut conn, &[files[0].id]).unwrap();
+        std::fs::write(lib.root().join("feedback.jsonl"), "{\"x\":1}\n").unwrap();
+        drop(conn);
+        let backup_path = base.join("backup.zip");
+        backup_library(&lib, &backup_path).unwrap();
+        assert!(verify_package(&backup_path).ok);
+
+        let broken = base.join("broken.zip");
+        {
+            let src = std::fs::File::open(&backup_path).unwrap();
+            let mut archive = zip::ZipArchive::new(src).unwrap();
+            let out = std::fs::File::create(&broken).unwrap();
+            let mut writer = zip::ZipWriter::new(out);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i).unwrap();
+                let name = entry.name().to_string();
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).unwrap();
+                if name.starts_with("files/.trash_meta/") {
+                    data = b"not json".to_vec();
+                } else if name == "feedback.jsonl" {
+                    data = b"not json\n".to_vec();
+                }
+                writer.start_file(&name, options).unwrap();
+                writer.write_all(&data).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let report = verify_package(&broken);
+        assert!(!report.ok);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.contains("files/.trash_meta/")),
+            "problems: {:?}",
+            report.problems
+        );
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.contains("feedback.jsonl")),
+            "problems: {:?}",
+            report.problems
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }
