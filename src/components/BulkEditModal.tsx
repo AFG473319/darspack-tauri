@@ -148,6 +148,7 @@ export default function BulkEditModal({
               ))}
             </div>
           )}
+          <fieldset disabled={saving}>
           <div className="bulk-fields">
             <div className="bulk-field">
               <label className="bulk-field-head">
@@ -272,6 +273,7 @@ export default function BulkEditModal({
               />
             </div>
           </div>
+          </fieldset>
         </div>
 
         <div className="modal-foot">

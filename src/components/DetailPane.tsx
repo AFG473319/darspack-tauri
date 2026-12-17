@@ -332,6 +332,7 @@ export default function DetailPane({
             void handleSave();
           }}
         >
+          <fieldset disabled={savingNow}>
           <SubjectField
             label={t.subject}
             value={subjectName}
@@ -437,12 +438,14 @@ export default function DetailPane({
               t.save
             )}
           </button>
+          </fieldset>
         </form>
 
         <div className="detail-delete">
           <button
             type="button"
             className={`btn btn-danger ${confirmDelete ? 'armed' : ''}`}
+            disabled={savingNow}
             onClick={handleDeleteClick}
           >
             <Icon name="trash-2" size={16} />

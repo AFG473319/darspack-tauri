@@ -130,6 +130,7 @@ export default function PackageModal({
         </div>
 
         <div className="modal-body">
+          <fieldset disabled={saving}>
           <div className="segmented" role="radiogroup" aria-label={t.makePackage} style={{ marginBottom: '1.1rem' }}>
             <button
               type="button"
@@ -219,6 +220,7 @@ export default function PackageModal({
               </div>
             </>
           )}
+          </fieldset>
         </div>
 
         <div className="modal-foot">

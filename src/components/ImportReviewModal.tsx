@@ -220,6 +220,7 @@ export default function ImportReviewModal({
         </div>
 
         <div className="modal-body">
+          <fieldset disabled={saving}>
           {skipped.length > 0 && (
             <div className="flag-box flag-box-dup" style={{ marginTop: 0 }}>
               <div className="flag-box-title">
@@ -351,6 +352,7 @@ export default function ImportReviewModal({
               );
             })}
           </div>
+          </fieldset>
         </div>
 
         <div className="modal-foot">

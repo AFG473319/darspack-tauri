@@ -127,6 +127,16 @@ a:focus-visible {
   background: var(--selection);
 }
 
+/* Forms group their fields in a fieldset so one disabled attribute
+   covers every control while a save is running; the element itself
+   draws nothing. */
+fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
 .mono {
   font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
   font-size: 0.82em;
@@ -1585,6 +1595,11 @@ input[type='range']::-webkit-slider-thumb {
 
 .detail-form {
   margin-top: 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+.detail-form fieldset {
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
