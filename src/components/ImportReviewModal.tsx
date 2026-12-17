@@ -5,7 +5,7 @@
 // from the filename suggestion. Closing without saving leaves the files
 // unclassified (visible under «بدون درس») — by design, never silently
 // classified. Skipped duplicates and failed reads are reported here too.
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import Icon from './Icon';
 import { KindTile, Modal } from './ui';
@@ -32,6 +32,47 @@ type RowState = {
 
 export type ImportReviewItem = { file: LibraryFile; suggestion: ImportSuggestion };
 
+/** The pre-fill a row opens with, from its suggestion and record. */
+function initialRowFor(item: ImportReviewItem): RowState {
+  const { file, suggestion } = item;
+  return {
+    subject: suggestion.subject ?? '',
+    chapter:
+      suggestion.chapter != null
+        ? String(suggestion.chapter)
+        : file.chapter != null
+          ? String(file.chapter)
+          : '',
+    lesson:
+      suggestion.lesson != null
+        ? String(suggestion.lesson)
+        : file.lesson != null
+          ? String(file.lesson)
+          : '',
+    kind: suggestion.kind ?? file.kind ?? 'سایر',
+  };
+}
+
+/** A row differs from the pre-fill of the given item version. */
+function rowIsDirty(row: RowState, item: ImportReviewItem): boolean {
+  const base = initialRowFor(item);
+  return (
+    row.subject !== base.subject ||
+    row.chapter !== base.chapter ||
+    row.lesson !== base.lesson ||
+    row.kind !== base.kind
+  );
+}
+
+function sameRow(a: RowState, b: RowState): boolean {
+  return (
+    a.subject === b.subject &&
+    a.chapter === b.chapter &&
+    a.lesson === b.lesson &&
+    a.kind === b.kind
+  );
+}
+
 const SKIPPED_PATHS_SHOWN = 20;
 
 export default function ImportReviewModal({
@@ -55,23 +96,8 @@ export default function ImportReviewModal({
 }) {
   const [rows, setRows] = useState<Record<number, RowState>>(() => {
     const init: Record<number, RowState> = {};
-    for (const { file, suggestion } of items) {
-      init[file.id] = {
-        subject: suggestion.subject ?? '',
-        chapter:
-          suggestion.chapter != null
-            ? String(suggestion.chapter)
-            : file.chapter != null
-              ? String(file.chapter)
-              : '',
-        lesson:
-          suggestion.lesson != null
-            ? String(suggestion.lesson)
-            : file.lesson != null
-              ? String(file.lesson)
-              : '',
-        kind: suggestion.kind ?? file.kind ?? 'سایر',
-      };
+    for (const item of items) {
+      init[item.file.id] = initialRowFor(item);
     }
     return init;
   });
@@ -89,26 +115,36 @@ export default function ImportReviewModal({
   }, [subjects, items]);
 
   // A row is dirty when it differs from the pre-fill it opened with.
-  const dirty = items.some(({ file, suggestion }) => {
-    const row = rows[file.id];
-    if (!row) return false;
-    return (
-      row.subject !== (suggestion.subject ?? '') ||
-      row.chapter !==
-        (suggestion.chapter != null
-          ? String(suggestion.chapter)
-          : file.chapter != null
-            ? String(file.chapter)
-            : '') ||
-      row.lesson !==
-        (suggestion.lesson != null
-          ? String(suggestion.lesson)
-          : file.lesson != null
-            ? String(file.lesson)
-            : '') ||
-      row.kind !== (suggestion.kind ?? file.kind ?? 'سایر')
-    );
+  const dirty = items.some((item) => {
+    const row = rows[item.file.id];
+    return row ? rowIsDirty(row, item) : false;
   });
+
+  // When the item list changes under the dialog, rows with no edits
+  // of their own take the new pre-fill as their baseline; edited
+  // rows keep their values. New items gain a row from their pre-fill.
+  const prevItemsRef = useRef(items);
+  useEffect(() => {
+    const prev = prevItemsRef.current;
+    if (prev === items) return;
+    prevItemsRef.current = items;
+    setRows((current) => {
+      let next = current;
+      for (const item of items) {
+        const init = initialRowFor(item);
+        const row = current[item.file.id];
+        if (!row) {
+          next = { ...next, [item.file.id]: init };
+          continue;
+        }
+        if (sameRow(row, init)) continue;
+        const old = prev.find((p) => p.file.id === item.file.id);
+        if (old && rowIsDirty(row, old)) continue;
+        next = { ...next, [item.file.id]: init };
+      }
+      return next;
+    });
+  }, [items]);
 
   const requestClose = (): void => {
     if (saving) return;
@@ -128,7 +164,7 @@ export default function ImportReviewModal({
       const validationErrors: SaveFailure[] = [];
       const payloads: UpdateFileMetaPayload[] = [];
       for (const { file, suggestion } of items) {
-        const row = rows[file.id];
+        const row = rows[file.id] ?? initialRowFor({ file, suggestion });
         const parsedChapter = parsePositiveIntField(row.chapter);
         const parsedLesson = parsePositiveIntField(row.lesson);
         const messages: string[] = [];
@@ -241,7 +277,7 @@ export default function ImportReviewModal({
 
           <div className="review-list" style={{ marginTop: '1rem' }}>
             {items.map(({ file, suggestion }) => {
-              const row = rows[file.id];
+              const row = rows[file.id] ?? initialRowFor({ file, suggestion });
               const bandLabel =
                 suggestion.subjectConfidence === 'high'
                   ? t.confHigh

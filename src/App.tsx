@@ -42,6 +42,7 @@ import {
 } from './lib/import-report';
 import { anyModalOpen, loadBlockForView, tryRefresh } from './lib/operations';
 import { shortcutForEvent } from './lib/shortcuts';
+import { detailNavigationAllowed } from './lib/detail-guard';
 import type {
   BatchOutcome,
   ImportReport,
@@ -990,6 +991,7 @@ export default function App() {
             fa={fa}
             view={view}
             onNavigate={(v: ViewId) => {
+              if (!detailNavigationAllowed()) return;
               setView(v);
               setDetailId(null);
             }}

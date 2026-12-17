@@ -14,6 +14,7 @@ import { persianDigits } from '../lib/normalize';
 import { formatCount, formatSize } from '../lib/format';
 import { buildSearchIndex, filterPreparedFiles } from '../lib/search';
 import { duplicateSelectionIds } from '../lib/selection';
+import { detailNavigationAllowed } from '../lib/detail-guard';
 import type { Strings } from '../i18n';
 import type {
   LibraryFile,
@@ -189,6 +190,13 @@ export default function LibraryScreen({
 
   const visible = filtered.slice(0, visibleCount);
 
+  // Opening another file replaces the pane content, so it passes
+  // through the pane's discard guard like every other navigation.
+  const openDetail = (file: LibraryFile): void => {
+    if (detailFile && file.id !== detailFile.id && !detailNavigationAllowed()) return;
+    onOpenFile(file);
+  };
+
   const toggleCheck = (id: number): void => {
     setChecked((prev) => {
       const next = new Set(prev);
@@ -322,7 +330,12 @@ export default function LibraryScreen({
           <StatCard label={t.totalSubjects}>
             {formatCount(summary.subjects.length, fa)}
           </StatCard>
-          <StatCard label={t.navUnclassified} onClick={() => onNavigate('unclassified')}>
+          <StatCard
+            label={t.navUnclassified}
+            onClick={() => {
+              if (detailNavigationAllowed()) onNavigate('unclassified');
+            }}
+          >
             {formatCount(summary.unclassified, fa)}
           </StatCard>
           <StatCard label={t.wastedBytes}>
@@ -432,7 +445,7 @@ export default function LibraryScreen({
                 checked={checked.has(file.id)}
                 active={detailFile?.id === file.id}
                 onToggleCheck={toggleCheck}
-                onOpen={onOpenFile}
+                onOpen={openDetail}
                 onOpenExternal={onOpenFileExternal}
                 onContextMenu={openMenu}
               />
@@ -556,7 +569,7 @@ export default function LibraryScreen({
               type="button"
               role="menuitem" className="ctx-item"
               onClick={() => {
-                onOpenFile(menuFile);
+                openDetail(menuFile);
                 setMenu(null);
               }}
             >
