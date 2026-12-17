@@ -22,6 +22,7 @@ export default function TrashScreen({
   onRestore,
   onPurge,
   onEmpty,
+  operationBusy = false,
 }: {
   t: Strings;
   fa: boolean;
@@ -31,11 +32,14 @@ export default function TrashScreen({
   onRestore: (trashNames: string[]) => Promise<boolean>;
   onPurge: (trashNames: string[]) => Promise<boolean>;
   onEmpty: () => Promise<boolean>;
+  /** A shell-level operation is running; mutating controls stay off. */
+  operationBusy?: boolean;
 }) {
   const [checked, setChecked] = useState<Set<string>>(() => new Set());
   const [confirmEmpty, setConfirmEmpty] = useState(false);
   const [confirmPurge, setConfirmPurge] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [localBusy, setLocalBusy] = useState(false);
+  const busy = localBusy || operationBusy;
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
 
   useEffect(() => {
@@ -102,7 +106,7 @@ export default function TrashScreen({
   };
 
   const runBusy = async (fn: () => Promise<boolean>): Promise<void> => {
-    setBusy(true);
+    setLocalBusy(true);
     try {
       const ok = await fn();
       if (ok) {
@@ -110,7 +114,7 @@ export default function TrashScreen({
         resetConfirmations();
       }
     } finally {
-      setBusy(false);
+      setLocalBusy(false);
     }
   };
 

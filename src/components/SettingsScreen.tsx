@@ -18,12 +18,14 @@ function Segmented<T extends string>({
   onChange,
   layoutId,
   ariaLabel,
+  disabled = false,
 }: {
   options: { value: T; label: string }[];
   value: T;
   onChange: (v: T) => void;
   layoutId: string;
   ariaLabel: string;
+  disabled?: boolean;
 }) {
   return (
     <div className="segmented" role="radiogroup" aria-label={ariaLabel}>
@@ -36,6 +38,7 @@ function Segmented<T extends string>({
             role="radio"
             aria-checked={active}
             className={`segmented-item ${active ? 'on' : ''}`}
+            disabled={disabled}
             onClick={() => onChange(opt.value)}
           >
             {active && (
@@ -72,6 +75,7 @@ export default function SettingsScreen({
   onRelocate,
   onSwitchLibrary,
   onPickFolder,
+  operationBusy = false,
 }: {
   t: Strings;
   fa: boolean;
@@ -91,8 +95,11 @@ export default function SettingsScreen({
   onRelocate: (dest: string) => Promise<boolean>;
   onSwitchLibrary: (dest: string) => Promise<boolean>;
   onPickFolder: () => Promise<string | null>;
+  /** A shell-level operation is running; library-changing controls stay off. */
+  operationBusy?: boolean;
 }) {
   const [busy, setBusy] = useState(false);
+  const controlsDisabled = busy || operationBusy;
   const destInput = (): HTMLInputElement | null =>
     document.getElementById('relocate-dest') as HTMLInputElement | null;
   const runLocationChange = async (
@@ -100,7 +107,7 @@ export default function SettingsScreen({
   ): Promise<void> => {
     const el = destInput();
     const dest = el?.value.trim() ?? '';
-    if (!dest || busy) return;
+    if (!dest || controlsDisabled) return;
     setBusy(true);
     try {
       const ok = await action(dest);
@@ -110,7 +117,7 @@ export default function SettingsScreen({
     }
   };
   const chooseFolder = async (): Promise<void> => {
-    if (busy) return;
+    if (controlsDisabled) return;
     setBusy(true);
     try {
       const picked = await onPickFolder();
@@ -242,6 +249,7 @@ export default function SettingsScreen({
             layoutId="detect-pill"
             ariaLabel={t.detectFromContent}
             value={detect ? 'on' : 'off'}
+            disabled={controlsDisabled}
             onChange={(v: string) => onDetectChange(v === 'on')}
             options={[
               { value: 'on', label: t.detectOn },
@@ -287,12 +295,12 @@ export default function SettingsScreen({
         <div className="relocate-block">
           <div className="setting-label">{t.relocationTitle}</div>
           <p className="modal-sub">{t.relocationHint}</p>
-          <input id="relocate-dest" placeholder={libraryPath} dir="ltr" disabled={busy} />
+          <input id="relocate-dest" placeholder={libraryPath} dir="ltr" disabled={controlsDisabled} />
           <div className="relocate-actions">
             <button
               type="button"
               className="btn btn-ghost btn-sm"
-              disabled={busy}
+              disabled={controlsDisabled}
               onClick={() => void runLocationChange(onRelocate)}
             >
               <Icon name="folder-open" size={15} />
@@ -301,7 +309,7 @@ export default function SettingsScreen({
             <button
               type="button"
               className="btn btn-ghost btn-sm"
-              disabled={busy}
+              disabled={controlsDisabled}
               onClick={() => void chooseFolder()}
             >
               {t.relocationChoose}
@@ -312,7 +320,7 @@ export default function SettingsScreen({
             <button
               type="button"
               className="btn btn-ghost btn-sm"
-              disabled={busy}
+              disabled={controlsDisabled}
               onClick={() => void runLocationChange(onSwitchLibrary)}
             >
               {t.switchLibraryTitle}
@@ -322,6 +330,7 @@ export default function SettingsScreen({
         <button
           type="button"
           className="about-link"
+          disabled={controlsDisabled}
           onClick={onRestoreBackup}
         >
           <Icon name="rotate-ccw" size={15} />

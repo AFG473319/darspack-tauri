@@ -485,6 +485,7 @@ export default function LibraryScreen({
             <button
               type="button"
               className="dock-btn"
+              disabled={busy}
               onClick={() => onBulkEdit([...checked])}
             >
               <Icon name="grid" size={15} />
@@ -493,6 +494,7 @@ export default function LibraryScreen({
             <button
               type="button"
               className={`dock-btn danger${confirmDockDelete ? ' armed' : ''}`}
+              disabled={busy}
               onClick={() => void handleDockDelete()}
             >
               <Icon name="trash-2" size={15} />

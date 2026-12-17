@@ -36,7 +36,7 @@ import {
   type SaveFailure,
 } from './lib/sequential-save';
 import { importReportIsEmpty, normalizeImportReport } from './lib/import-report';
-import { loadBlockForView } from './lib/operations';
+import { anyModalOpen, loadBlockForView } from './lib/operations';
 import { shortcutForEvent } from './lib/shortcuts';
 import type {
   BatchOutcome,
@@ -280,6 +280,10 @@ export default function App() {
   }, []);
 
   const handleDetectChange = async (value: boolean): Promise<void> => {
+    if (operationBusyRef.current) {
+      pushToast(t.busyNotice, 'error');
+      return;
+    }
     setDetect(value);
     try {
       const effective = await api.setDetectFromContent(value);
@@ -353,36 +357,6 @@ export default function App() {
     };
   }, [view, trashTick]);
 
-  const handleSeed = async (): Promise<void> => {
-    setSeeding(true);
-    try {
-      await api.seedSampleLibrary();
-      const [sum, list] = await Promise.all([api.openLibrary(), api.listFiles()]);
-      setSummary(sum);
-      setFiles(list);
-      pushToast(t.seedDone);
-    } catch (e) {
-      pushToast(e instanceof Error ? e.message : String(e), 'error');
-    } finally {
-      setSeeding(false);
-    }
-  };
-
-  const handleSaveMeta = async (
-    payload: UpdateFileMetaPayload,
-  ): Promise<LibraryFile> => {
-    const updated = await api.updateFileMeta(payload);
-    setFiles((prev) =>
-      prev.map((f) => (f.id === updated.id ? { ...f, ...updated } : f)),
-    );
-    api
-      .openLibrary()
-      .then(setSummary)
-      .catch(() => undefined);
-    pushToast(t.saved);
-    return updated;
-  };
-
   const beginOperation = useCallback((): boolean => {
     if (operationBusyRef.current) {
       pushToast(t.busyNotice, 'error');
@@ -398,12 +372,78 @@ export default function App() {
     setOperationBusy(false);
   }, []);
 
-  /** True (with a localized notice) when a review dialog is already open. */
-  const reviewIsOpen = useCallback((): boolean => {
-    if (!importStateRef.current) return false;
-    pushToast(t.reviewOpenNotice, 'error');
-    return true;
-  }, [pushToast, t]);
+  /**
+   * True (with a localized notice) when a dialog is already open and
+   * the caller must not start another mutating action. The review
+   * dialog has its own notice; every other dialog shares one.
+   */
+  const refuseIfModalOpen = useCallback((): boolean => {
+    if (importStateRef.current) {
+      pushToast(t.reviewOpenNotice, 'error');
+      return true;
+    }
+    if (
+      anyModalOpen({
+        bulkOpen: bulkIds != null,
+        packageOpen,
+        verifyOpen: verifyReport != null,
+        shareOpen,
+        reviewOpen: false,
+        helpOpen,
+        feedbackOpen,
+      })
+    ) {
+      pushToast(t.modalOpenNotice, 'error');
+      return true;
+    }
+    return false;
+  }, [bulkIds, feedbackOpen, helpOpen, packageOpen, pushToast, shareOpen, t, verifyReport]);
+
+  /** Open a dialog only when no operation is running. */
+  const openDialogGuarded = (open: () => void): void => {
+    if (operationBusyRef.current) {
+      pushToast(t.busyNotice, 'error');
+      return;
+    }
+    open();
+  };
+
+  const handleSeed = async (): Promise<void> => {
+    if (!beginOperation()) return;
+    setSeeding(true);
+    try {
+      await api.seedSampleLibrary();
+      const [sum, list] = await Promise.all([api.openLibrary(), api.listFiles()]);
+      setSummary(sum);
+      setFiles(list);
+      pushToast(t.seedDone);
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+      setSeeding(false);
+      endOperation();
+    }
+  };
+
+  const handleSaveMeta = async (
+    payload: UpdateFileMetaPayload,
+  ): Promise<LibraryFile> => {
+    if (!beginOperation()) throw new Error(t.busyNotice);
+    try {
+      const updated = await api.updateFileMeta(payload);
+      setFiles((prev) =>
+        prev.map((f) => (f.id === updated.id ? { ...f, ...updated } : f)),
+      );
+      api
+        .openLibrary()
+        .then(setSummary)
+        .catch(() => undefined);
+      pushToast(t.saved);
+      return updated;
+    } finally {
+      endOperation();
+    }
+  };
 
   const openReviewForReport = useCallback(
     async (rawReport: ImportReport): Promise<boolean> => {
@@ -434,7 +474,7 @@ export default function App() {
   const handleDropPaths = useCallback(
     async (paths: string[]): Promise<void> => {
       if (paths.length === 0) return;
-      if (reviewIsOpen()) return;
+      if (refuseIfModalOpen()) return;
       if (!beginOperation()) return;
       try {
         const report = await api.importPaths(paths);
@@ -446,7 +486,7 @@ export default function App() {
         endOperation();
       }
     },
-    [beginOperation, endOperation, openReviewForReport, pushToast, reviewIsOpen, t],
+    [beginOperation, endOperation, openReviewForReport, pushToast, refuseIfModalOpen, t],
   );
 
   // File drops arrive as paths from the webview event, not as File
@@ -480,7 +520,7 @@ export default function App() {
 
   const handleImport = useCallback(
     async (mode: 'files' | 'folder'): Promise<void> => {
-      if (reviewIsOpen()) return;
+      if (refuseIfModalOpen()) return;
       if (!beginOperation()) return;
       try {
         const report = await api.importPickedFiles(mode, currentSchoolYear());
@@ -493,7 +533,7 @@ export default function App() {
         endOperation();
       }
     },
-    [beginOperation, endOperation, openReviewForReport, pushToast, reviewIsOpen, t],
+    [beginOperation, endOperation, openReviewForReport, pushToast, refuseIfModalOpen, t],
   );
 
   const handleSaveAllImport = async (
@@ -555,31 +595,36 @@ export default function App() {
   };
 
   const handleDeleteFiles = async (ids: number[]): Promise<boolean> => {
+    if (!beginOperation()) return false;
     let ok = true;
     let outcome: BatchOutcome | null = null;
     try {
-      outcome = await api.deleteFiles(ids);
-      if (outcome.failed.length > 0) {
+      try {
+        outcome = await api.deleteFiles(ids);
+        if (outcome.failed.length > 0) {
+          ok = false;
+        } else {
+          setDetailId((prev) => (prev != null && ids.includes(prev) ? null : prev));
+        }
+      } catch (e) {
         ok = false;
-      } else {
-        setDetailId((prev) => (prev != null && ids.includes(prev) ? null : prev));
+        pushToast(errMsg(e), 'error');
       }
-    } catch (e) {
-      ok = false;
-      pushToast(errMsg(e), 'error');
+      // A batch delete can partly succeed before failing, so the list is
+      // refreshed either way; a failed refresh also counts as failure.
+      try {
+        await refreshData();
+      } catch (e) {
+        ok = false;
+        pushToast(errMsg(e), 'error');
+      }
+      if (ok) pushToast(t.movedToTrash);
+      else if (outcome && outcome.failed.length > 0)
+        pushToast(summarizeBatchFailures(outcome.failed, t.failedTitle, fa), 'error');
+      return ok;
+    } finally {
+      endOperation();
     }
-    // A batch delete can partly succeed before failing, so the list is
-    // refreshed either way; a failed refresh also counts as failure.
-    try {
-      await refreshData();
-    } catch (e) {
-      ok = false;
-      pushToast(errMsg(e), 'error');
-    }
-    if (ok) pushToast(t.movedToTrash);
-    else if (outcome && outcome.failed.length > 0)
-      pushToast(summarizeBatchFailures(outcome.failed, t.failedTitle, fa), 'error');
-    return ok;
   };
 
   const handleBulkApply = async (fields: BulkFields): Promise<SaveFailure[]> => {
@@ -617,61 +662,76 @@ export default function App() {
   };
 
   const handleRestoreTrash = async (names: string[]): Promise<boolean> => {
+    if (!beginOperation()) return false;
     let ok = true;
     let outcome: BatchOutcome | null = null;
     try {
-      outcome = await api.restoreTrash(names);
-      if (outcome.failed.length > 0) ok = false;
-    } catch (e) {
-      ok = false;
-      pushToast(errMsg(e), 'error');
+      try {
+        outcome = await api.restoreTrash(names);
+        if (outcome.failed.length > 0) ok = false;
+      } catch (e) {
+        ok = false;
+        pushToast(errMsg(e), 'error');
+      }
+      // Refresh even after a failure so a partly applied restore shows.
+      try {
+        await refreshData();
+      } catch (e) {
+        ok = false;
+        pushToast(errMsg(e), 'error');
+      }
+      setTrashTick((n) => n + 1);
+      if (ok) pushToast(t.restoredFromTrash);
+      else if (outcome && outcome.failed.length > 0)
+        pushToast(summarizeBatchFailures(outcome.failed, t.failedTitle, fa), 'error');
+      return ok;
+    } finally {
+      endOperation();
     }
-    // Refresh even after a failure so a partly applied restore shows.
-    try {
-      await refreshData();
-    } catch (e) {
-      ok = false;
-      pushToast(errMsg(e), 'error');
-    }
-    setTrashTick((n) => n + 1);
-    if (ok) pushToast(t.restoredFromTrash);
-    else if (outcome && outcome.failed.length > 0)
-      pushToast(summarizeBatchFailures(outcome.failed, t.failedTitle, fa), 'error');
-    return ok;
   };
 
   const handlePurgeTrash = async (names: string[]): Promise<boolean> => {
+    if (!beginOperation()) return false;
     let ok = true;
     let outcome: BatchOutcome | null = null;
     try {
-      outcome = await api.purgeTrash(names);
-      if (outcome.failed.length > 0) ok = false;
-    } catch (e) {
-      ok = false;
-      pushToast(errMsg(e), 'error');
+      try {
+        outcome = await api.purgeTrash(names);
+        if (outcome.failed.length > 0) ok = false;
+      } catch (e) {
+        ok = false;
+        pushToast(errMsg(e), 'error');
+      }
+      setTrashTick((n) => n + 1);
+      if (ok) pushToast(t.purgedFromTrash);
+      else if (outcome && outcome.failed.length > 0)
+        pushToast(summarizeBatchFailures(outcome.failed, t.failedTitle, fa), 'error');
+      return ok;
+    } finally {
+      endOperation();
     }
-    setTrashTick((n) => n + 1);
-    if (ok) pushToast(t.purgedFromTrash);
-    else if (outcome && outcome.failed.length > 0)
-      pushToast(summarizeBatchFailures(outcome.failed, t.failedTitle, fa), 'error');
-    return ok;
   };
 
   const handleEmptyTrash = async (): Promise<boolean> => {
+    if (!beginOperation()) return false;
     let ok = true;
     let outcome: BatchOutcome | null = null;
     try {
-      outcome = await api.emptyTrash();
-      if (outcome.failed.length > 0) ok = false;
-    } catch (e) {
-      ok = false;
-      pushToast(errMsg(e), 'error');
+      try {
+        outcome = await api.emptyTrash();
+        if (outcome.failed.length > 0) ok = false;
+      } catch (e) {
+        ok = false;
+        pushToast(errMsg(e), 'error');
+      }
+      setTrashTick((n) => n + 1);
+      if (ok) pushToast(t.trashEmptied);
+      else if (outcome && outcome.failed.length > 0)
+        pushToast(summarizeBatchFailures(outcome.failed, t.failedTitle, fa), 'error');
+      return ok;
+    } finally {
+      endOperation();
     }
-    setTrashTick((n) => n + 1);
-    if (ok) pushToast(t.trashEmptied);
-    else if (outcome && outcome.failed.length > 0)
-      pushToast(summarizeBatchFailures(outcome.failed, t.failedTitle, fa), 'error');
-    return ok;
   };
 
   const handleExportPackage = async (ids: number[]): Promise<boolean> => {
@@ -711,7 +771,7 @@ export default function App() {
   };
 
   const handleImportPackage = async (): Promise<void> => {
-    if (reviewIsOpen()) return;
+    if (refuseIfModalOpen()) return;
     if (!beginOperation()) return;
     try {
       const report = await api.importPackagePicked();
@@ -774,14 +834,15 @@ export default function App() {
       // any keyboard layout, not only the Latin one.
       const action = shortcutForEvent(e);
       if (!action) return;
-      const modalOpen =
-        bulkIds != null ||
-        packageOpen ||
-        verifyReport != null ||
-        shareOpen ||
-        importState != null ||
-        helpOpen ||
-        feedbackOpen;
+      const modalOpen = anyModalOpen({
+        bulkOpen: bulkIds != null,
+        packageOpen,
+        verifyOpen: verifyReport != null,
+        shareOpen,
+        reviewOpen: importState != null,
+        helpOpen,
+        feedbackOpen,
+      });
       if (action === 'escape') {
         // Dialogs and dropdowns answer Escape themselves (capture
         // phase, topmost layer only) and stop it here. What reaches
@@ -803,6 +864,10 @@ export default function App() {
       switch (action) {
         case 'help':
           e.preventDefault();
+          if (operationBusyRef.current) {
+            pushToast(t.busyNotice, 'error');
+            return;
+          }
           setHelpOpen(true);
           return;
         case 'refresh':
@@ -823,6 +888,10 @@ export default function App() {
         case 'editDetails':
           if (detailFile) {
             e.preventDefault();
+            if (operationBusyRef.current) {
+              pushToast(t.busyNotice, 'error');
+              return;
+            }
             setBulkIds([detailFile.id]);
           }
           return;
@@ -841,7 +910,9 @@ export default function App() {
     helpOpen,
     importState,
     packageOpen,
+    pushToast,
     shareOpen,
+    t,
     verifyReport,
   ]);
 
@@ -873,7 +944,7 @@ export default function App() {
   // here would handle the same files a second time.
   const handleDropFiles = async (dropped: File[]): Promise<void> => {
     if (api.IS_TAURI) return;
-    if (reviewIsOpen()) return;
+    if (refuseIfModalOpen()) return;
     if (!beginOperation()) return;
     try {
       const report: ImportReport = {
@@ -923,8 +994,8 @@ export default function App() {
             onToggleMode={() =>
               setMode(effectiveMode === 'dark' ? 'light' : 'dark')
             }
-            onOpenHelp={() => setHelpOpen(true)}
-            onOpenFeedback={() => setFeedbackOpen(true)}
+            onOpenHelp={() => openDialogGuarded(() => setHelpOpen(true))}
+            onOpenFeedback={() => openDialogGuarded(() => setFeedbackOpen(true))}
           />
 
           <div className="main-col">
@@ -963,7 +1034,8 @@ export default function App() {
               <button
                 type="button"
                 className={`icon-btn${lanRunning ? ' lan-active' : ''}`}
-                onClick={() => setShareOpen(true)}
+                disabled={operationBusy}
+                onClick={() => openDialogGuarded(() => setShareOpen(true))}
                 aria-label={t.shareTitle}
                 title={t.shareTitle}
               >
@@ -997,7 +1069,7 @@ export default function App() {
                 expiresAt={lanExpiresAt}
                 autoStop={lanAutoStop}
                 busy={lanBusy}
-                onView={() => setShareOpen(true)}
+                onView={() => openDialogGuarded(() => setShareOpen(true))}
                 onStop={() => void handleLanStop()}
               />
             )}
@@ -1064,6 +1136,7 @@ export default function App() {
                       onRestore={handleRestoreTrash}
                       onPurge={handlePurgeTrash}
                       onEmpty={handleEmptyTrash}
+                      operationBusy={operationBusy}
                     />
                   ) : view === 'settings' ? (
                     <SettingsScreen
@@ -1082,7 +1155,9 @@ export default function App() {
                       onRestoreBackup={() => void handleRestoreBackup()}
                       detect={detect}
                       onDetectChange={(b: boolean) => void handleDetectChange(b)}
+                      operationBusy={operationBusy}
                       onRelocate={async (dest: string): Promise<boolean> => {
+                        if (!beginOperation()) return false;
                         try {
                           const path = await api.relocateLibrary(dest);
                           setDetailId(null);
@@ -1093,9 +1168,12 @@ export default function App() {
                         } catch (e) {
                           pushToast(errMsg(e), 'error');
                           return false;
+                        } finally {
+                          endOperation();
                         }
                       }}
                       onSwitchLibrary={async (dest: string): Promise<boolean> => {
+                        if (!beginOperation()) return false;
                         try {
                           await api.switchLibrary(dest);
                           setDetailId(null);
@@ -1106,6 +1184,8 @@ export default function App() {
                         } catch (e) {
                           pushToast(errMsg(e), 'error');
                           return false;
+                        } finally {
+                          endOperation();
                         }
                       }}
                       onPickFolder={async (): Promise<string | null> => {
@@ -1131,9 +1211,13 @@ export default function App() {
                       onSaveMeta={handleSaveMeta}
                       onJumpToFile={(id: number) => setDetailId(id)}
                       onDeleteFiles={handleDeleteFiles}
-                      onBulkEdit={(ids: number[]) => setBulkIds(ids)}
+                      onBulkEdit={(ids: number[]) =>
+                        openDialogGuarded(() => setBulkIds(ids))
+                      }
                       onNotify={(msg: string) => pushToast(msg)}
-                      onOpenPackageModal={() => setPackageOpen(true)}
+                      onOpenPackageModal={() =>
+                        openDialogGuarded(() => setPackageOpen(true))
+                      }
                       onVerifyPackage={() => void handleVerifyPackage()}
                       onImportPackage={() => void handleImportPackage()}
                       onExportBackup={() => void handleExportBackup()}
