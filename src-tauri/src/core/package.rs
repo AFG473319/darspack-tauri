@@ -1009,7 +1009,13 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
         Ok(a) => a,
         Err(_) => return invalid(),
     };
-    let (names, member_sizes) = match checked_member_names(&mut archive) {
+    verify_archive(&mut archive)
+}
+
+/// Verification over an already open archive, so a caller that
+/// extracts afterwards reads the same bytes it checked.
+fn verify_archive(archive: &mut zip::ZipArchive<std::fs::File>) -> VerifyReport {
+    let (names, member_sizes) = match checked_member_names(archive) {
         Ok(v) => v,
         Err(p) => {
             return VerifyReport {
@@ -1265,6 +1271,13 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
 fn read_manifest_entries(zip_path: &Path) -> Result<Vec<ManifestEntry>, String> {
     let file = std::fs::File::open(zip_path).map_err(err_text)?;
     let mut archive = zip::ZipArchive::new(file).map_err(err_text)?;
+    read_manifest_entries_from_archive(&mut archive)
+}
+
+/// Manifest entries read from an already open archive.
+fn read_manifest_entries_from_archive(
+    archive: &mut zip::ZipArchive<std::fs::File>,
+) -> Result<Vec<ManifestEntry>, String> {
     let mut entry = archive
         .by_name("manifest.json")
         .map_err(|_| "manifest.json در بسته نیست".to_string())?;
@@ -1854,6 +1867,71 @@ pub fn backup_library(lib: &Library, out_path: &Path) -> Result<ExportInfo, Stri
     snapshot_result
 }
 
+/// Remove only the paths tracked during an extraction attempt:
+/// tracked files first, then tracked directories deepest first.
+/// A directory that gained other content is left in place.
+fn cleanup_tracked(created: &[PathBuf]) {
+    for path in created {
+        let _ = std::fs::remove_file(path);
+    }
+    for path in created.iter().rev() {
+        let _ = std::fs::remove_dir(path);
+    }
+}
+
+/// Refuse when any existing component of `dir` below `dest_dir` is
+/// a symbolic link, so extraction never writes through one.
+fn reject_symlink_components(dest_dir: &Path, dir: &Path) -> Result<(), String> {
+    let Ok(rel) = dir.strip_prefix(dest_dir) else {
+        return Ok(());
+    };
+    let mut current = dest_dir.to_path_buf();
+    for part in rel.components() {
+        current.push(part.as_os_str());
+        match std::fs::symlink_metadata(&current) {
+            Ok(md) if md.file_type().is_symlink() => {
+                return Err(err_text("مسیر مقصد پیوند است"));
+            }
+            Ok(md) if !md.is_dir() => {
+                return Err(err_text("مسیر مقصد نامعتبر است"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Create `dir`, refusing symbolic-link components below `dest_dir`
+/// before and after creation, and track every directory that this
+/// call brought into being.
+fn ensure_dir_tracked(
+    dest_dir: &Path,
+    dir: &Path,
+    created: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    reject_symlink_components(dest_dir, dir)?;
+    let mut missing: Vec<PathBuf> = Vec::new();
+    let mut current = Some(dir);
+    while let Some(path) = current {
+        if path.as_os_str().is_empty() || std::fs::symlink_metadata(path).is_ok() {
+            break;
+        }
+        missing.push(path.to_path_buf());
+        current = path.parent();
+    }
+    std::fs::create_dir_all(dir).map_err(err_text)?;
+    reject_symlink_components(dest_dir, dir)?;
+    for path in missing.into_iter().rev() {
+        let fresh = std::fs::symlink_metadata(&path)
+            .map(|md| md.is_dir() && !md.file_type().is_symlink())
+            .unwrap_or(false);
+        if fresh && !created.contains(&path) {
+            created.push(path);
+        }
+    }
+    Ok(())
+}
+
 /// Restore a backup ZIP into an empty destination folder: verifies the
 /// package first, then extracts `catalog.db` + `files/…`. Member names
 /// are accepted only in known shapes (`catalog.db`, plain single
@@ -1864,37 +1942,26 @@ pub fn backup_library(lib: &Library, out_path: &Path) -> Result<ExportInfo, Stri
 /// setting at the result.
 /// Returns how many library files were extracted.
 pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String> {
-    fn cleanup_dest(dest_dir: &Path, dest_existed: bool) {
-        if !dest_existed {
-            let _ = std::fs::remove_dir_all(dest_dir);
-        } else {
-            let _ = std::fs::remove_dir_all(dest_dir.join("files"));
-            let _ = std::fs::remove_file(dest_dir.join("catalog.db"));
-            for name in FEEDBACK_MEMBER_NAMES {
-                let _ = std::fs::remove_file(dest_dir.join(name));
-            }
-        }
-    }
     fn unsafe_err(name: &str) -> String {
         format!("مسیر ناامن در بسته: {name}")
     }
 
-    // Pre-flight, before the destination is touched: the archive
-    // must respect the whole-archive ceilings and must carry a
-    // catalog member. A plain package has no catalog to restore,
-    // so switching to its folder would open an empty library.
-    {
-        let file = std::fs::File::open(zip_path).map_err(err_text)?;
-        let mut archive = zip::ZipArchive::new(file).map_err(err_text)?;
-        let (names, _sizes) = checked_member_names(&mut archive).map_err(err_text)?;
-        if !names.iter().any(|n| n == "catalog.db") {
-            return Err(err_text(
-                "این فایل یک بسته‌ی معمولی است و catalog.db ندارد؛ فقط پشتیبان کامل کتابخانه بازیابی می‌شود",
-            ));
-        }
+    // Pre-flight and verification, before the destination is
+    // touched, over the same archive handle used for extraction:
+    // the archive must respect the whole-archive ceilings and must
+    // carry a catalog member. A plain package has no catalog to
+    // restore, so switching to its folder would open an empty
+    // library.
+    let file = std::fs::File::open(zip_path).map_err(err_text)?;
+    let mut archive = zip::ZipArchive::new(file).map_err(err_text)?;
+    let (names, _sizes) = checked_member_names(&mut archive).map_err(err_text)?;
+    if !names.iter().any(|n| n == "catalog.db") {
+        return Err(err_text(
+            "این فایل یک بسته‌ی معمولی است و catalog.db ندارد؛ فقط پشتیبان کامل کتابخانه بازیابی می‌شود",
+        ));
     }
 
-    let report = verify_package(zip_path);
+    let report = verify_archive(&mut archive);
     if !report.ok {
         return Err(format!(
             "بسته بررسی نشد: {}",
@@ -1908,41 +1975,28 @@ pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
             return Err("پوشه‌ی مقصد خالی نیست".to_string());
         }
     }
-    if let Err(e) = std::fs::create_dir_all(dest_dir.join("files")) {
-        cleanup_dest(dest_dir, dest_existed);
-        return Err(err_text(e));
+    let mut created: Vec<PathBuf> = Vec::new();
+    if let Err(e) = ensure_dir_tracked(dest_dir, &dest_dir.join("files"), &mut created) {
+        cleanup_tracked(&created);
+        return Err(e);
     }
-    let manifest_sizes: HashMap<String, i64> = match read_manifest_entries(zip_path) {
-        Ok(entries) => entries
-            .into_iter()
-            .map(|e| (e.path, e.size))
-            .collect(),
-        Err(e) => {
-            cleanup_dest(dest_dir, dest_existed);
-            return Err(e);
-        }
-    };
+    let manifest_entries: HashMap<String, (i64, String)> =
+        match read_manifest_entries_from_archive(&mut archive) {
+            Ok(entries) => entries
+                .into_iter()
+                .map(|e| (e.path, (e.size, e.sha256)))
+                .collect(),
+            Err(e) => {
+                cleanup_tracked(&created);
+                return Err(e);
+            }
+        };
     let cap_for = |name: &str| -> u64 {
-        manifest_sizes
+        manifest_entries
             .get(name)
-            .and_then(|s| u64::try_from(*s).ok())
+            .and_then(|(s, _sha)| u64::try_from(*s).ok())
             .map(|s| s.min(MAX_RESTORED_MEMBER_BYTES))
             .unwrap_or(MAX_RESTORED_MEMBER_BYTES)
-    };
-
-    let file = match std::fs::File::open(zip_path) {
-        Ok(f) => f,
-        Err(e) => {
-            cleanup_dest(dest_dir, dest_existed);
-            return Err(err_text(e));
-        }
-    };
-    let mut archive = match zip::ZipArchive::new(file) {
-        Ok(a) => a,
-        Err(e) => {
-            cleanup_dest(dest_dir, dest_existed);
-            return Err(err_text(e));
-        }
     };
     let mut count = 0usize;
     let mut restored_total: u64 = 0;
@@ -1950,7 +2004,7 @@ pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
         let mut entry = match archive.by_index(i) {
             Ok(e) => e,
             Err(e) => {
-                cleanup_dest(dest_dir, dest_existed);
+                cleanup_tracked(&created);
                 return Err(err_text(e));
             }
         };
@@ -1959,13 +2013,13 @@ pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
             match name.as_str() {
                 "files/" | "files/.trash/" | "files/.trash_meta/" => continue,
                 _ => {
-                    cleanup_dest(dest_dir, dest_existed);
+                    cleanup_tracked(&created);
                     return Err(unsafe_err(&name));
                 }
             }
         }
         if name.contains('\\') || name.contains(':') || name.starts_with('/') {
-            cleanup_dest(dest_dir, dest_existed);
+            cleanup_tracked(&created);
             return Err(unsafe_err(&name));
         }
         let (target, cap, is_library_file) =
@@ -1981,7 +2035,7 @@ pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
                 (dest_dir.join(&name), MAX_FEEDBACK_BYTES, false)
             } else if let Some(rest) = name.strip_prefix("files/.trash/") {
                 if !is_plain_stored_name(rest) {
-                    cleanup_dest(dest_dir, dest_existed);
+                    cleanup_tracked(&created);
                     return Err(unsafe_err(&name));
                 }
                 (
@@ -1991,7 +2045,7 @@ pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
                 )
             } else if let Some(rest) = name.strip_prefix("files/.trash_meta/") {
                 if !is_plain_stored_name(rest) {
-                    cleanup_dest(dest_dir, dest_existed);
+                    cleanup_tracked(&created);
                     return Err(unsafe_err(&name));
                 }
                 (
@@ -2004,7 +2058,7 @@ pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
                     || rest == ".trash_meta"
                     || !is_plain_stored_name(rest)
                 {
-                    cleanup_dest(dest_dir, dest_existed);
+                    cleanup_tracked(&created);
                     return Err(unsafe_err(&name));
                 }
                 (
@@ -2013,18 +2067,22 @@ pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
                     true,
                 )
             } else {
-                cleanup_dest(dest_dir, dest_existed);
+                cleanup_tracked(&created);
                 return Err(unsafe_err(&name));
             };
         let effective_cap = cap.min(MAX_PACKAGE_TOTAL_BYTES.saturating_sub(restored_total));
         if entry.size() > effective_cap {
-            cleanup_dest(dest_dir, dest_existed);
+            cleanup_tracked(&created);
             return Err(err_text("عضو پشتیبان از اندازه‌ی مجاز بزرگ‌تر است"));
         }
         if let Some(parent) = target.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                cleanup_dest(dest_dir, dest_existed);
-                return Err(err_text(e));
+            if let Err(e) = ensure_dir_tracked(dest_dir, parent, &mut created) {
+                cleanup_tracked(&created);
+                return Err(e);
+            }
+            if let Err(e) = reject_symlink_components(dest_dir, parent) {
+                cleanup_tracked(&created);
+                return Err(e);
             }
         }
         let mut out = match std::fs::OpenOptions::new()
@@ -2034,17 +2092,29 @@ pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
         {
             Ok(f) => f,
             Err(e) => {
-                cleanup_dest(dest_dir, dest_existed);
+                cleanup_tracked(&created);
                 return Err(err_text(e));
             }
         };
-        match copy_capped(&mut entry, &mut out, effective_cap) {
-            Ok(written_now) => {
+        created.push(target.clone());
+        match extract_member_capped(&mut entry, &mut out, effective_cap) {
+            Ok((digest, written_now)) => {
+                if let Some((manifest_size, manifest_sha)) = manifest_entries.get(&name) {
+                    let expected_size =
+                        u64::try_from(*manifest_size).unwrap_or(u64::MAX);
+                    if written_now != expected_size
+                        || !digest.eq_ignore_ascii_case(manifest_sha)
+                    {
+                        drop(out);
+                        cleanup_tracked(&created);
+                        return Err("استخراج پشتیبان ناموفق بود".to_string());
+                    }
+                }
                 restored_total = restored_total.saturating_add(written_now);
             }
             Err(_) => {
                 drop(out);
-                cleanup_dest(dest_dir, dest_existed);
+                cleanup_tracked(&created);
                 return Err("استخراج پشتیبان ناموفق بود".to_string());
             }
         }
@@ -3372,5 +3442,46 @@ mod tests {
             "UNIQUE constraint failed: subjects.name"
         ));
         assert!(!insert_conflict_is_pk("database is locked"));
+    }
+
+    #[test]
+    fn tracked_cleanup_leaves_foreign_content() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-cleanuptest-{}",
+            unique_temp_suffix()
+        ));
+        let dir = base.join("tracked");
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let tracked_file = sub.join("mine.txt");
+        std::fs::write(&tracked_file, b"mine").unwrap();
+        let foreign = dir.join("foreign.txt");
+        std::fs::write(&foreign, b"keep").unwrap();
+        let created = vec![dir.clone(), sub.clone(), tracked_file];
+        cleanup_tracked(&created);
+        assert!(!tracked_file.exists());
+        assert!(!sub.exists());
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"keep");
+        assert!(dir.is_dir());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_component_below_destination_is_refused() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-linktest-{}",
+            unique_temp_suffix()
+        ));
+        let dest = base.join("dest");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dest.join("files")).unwrap();
+        assert!(reject_symlink_components(&dest, &dest.join("files").join(".trash")).is_err());
+        let plain = base.join("plain");
+        std::fs::create_dir_all(plain.join("files")).unwrap();
+        assert!(reject_symlink_components(&plain, &plain.join("files")).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
