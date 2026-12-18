@@ -2764,7 +2764,8 @@ kbd {
   cursor: pointer;
   transition: background-color 0.1s ease;
 }
-.suggest-item:hover {
+.suggest-item:hover,
+.suggest-item.active {
   background: var(--accent-soft);
 }
 .suggest-item .suggest-icon {

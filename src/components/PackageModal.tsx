@@ -1,7 +1,7 @@
 // Export a درس‌پک package (خروجی بسته): the whole library, or an exam
 // revision pack (بسته‌ی شب امتحان) filtered by subject and kind with a
 // per-file checklist. The save dialog opens after confirming here.
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import Icon from './Icon';
 import { KindTile, Modal } from './ui';
@@ -14,6 +14,7 @@ import type { FileKind, LibraryFile, SubjectCount } from '../lib/types';
 type Mode = 'all' | 'exam';
 
 const DEFAULT_EXAM_KINDS: FileKind[] = ['جزوه', 'نمونه‌سوال', 'کاربرگ'];
+const EXAM_PAGE_SIZE = 25;
 
 export default function PackageModal({
   t,
@@ -43,6 +44,12 @@ export default function PackageModal({
   });
   const [saving, setSaving] = useState(false);
   const initialCheckedRef = useRef<Set<number>>(new Set(examChecked));
+  const seededKindsRef = useRef<Set<FileKind>>(new Set(DEFAULT_EXAM_KINDS));
+  const [visibleCount, setVisibleCount] = useState(EXAM_PAGE_SIZE);
+
+  useEffect(() => {
+    setVisibleCount(EXAM_PAGE_SIZE);
+  }, [mode, examSubject, examKinds]);
 
   const sameIds = (a: Set<number>, b: Set<number>): boolean =>
     a.size === b.size && [...a].every((id) => b.has(id));
@@ -82,12 +89,24 @@ export default function PackageModal({
   }, [mode, files, filtered, examChecked]);
 
   const toggleKind = (k: FileKind): void => {
+    const enabling = !examKinds.has(k);
     setExamKinds((prev) => {
       const next = new Set(prev);
       if (next.has(k)) next.delete(k);
       else next.add(k);
       return next;
     });
+    if (enabling && !seededKindsRef.current.has(k)) {
+      seededKindsRef.current.add(k);
+      const ids = files
+        .filter((f) => (f.kind ?? 'سایر') === k)
+        .map((f) => f.id);
+      setExamChecked((prev) => {
+        const next = new Set(prev);
+        for (const id of ids) next.add(id);
+        return next;
+      });
+    }
   };
 
   const toggleChecked = (id: number): void => {
@@ -194,7 +213,7 @@ export default function PackageModal({
               </div>
 
               <div className="review-list">
-                {filtered.map((file) => (
+                {filtered.slice(0, visibleCount).map((file) => (
                   <div key={file.id} className="review-row">
                     <div className="review-row-head">
                       <input
@@ -218,6 +237,21 @@ export default function PackageModal({
                   <p className="modal-sub">{t.noResults}</p>
                 )}
               </div>
+              {filtered.length > visibleCount && (
+                <div className="list-foot">
+                  <span>
+                    {t.showing} {formatCount(visibleCount, fa)} {t.of}{' '}
+                    {formatCount(filtered.length, fa)}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={() => setVisibleCount((c) => c + EXAM_PAGE_SIZE)}
+                  >
+                    {t.showMore}
+                  </button>
+                </div>
+              )}
             </>
           )}
           </fieldset>

@@ -30,6 +30,18 @@ export function checkedPresent(
   return [...checked].filter((name) => shown.has(name));
 }
 
+export function checkedNotShownCount(
+  checked: Iterable<number>,
+  shown: Iterable<number>,
+): number {
+  const shownSet = new Set(shown);
+  let count = 0;
+  for (const id of checked) {
+    if (!shownSet.has(id)) count += 1;
+  }
+  return count;
+}
+
 /**
  * Checked names left after a batch: only the ones that failed, so a
  * retry sends just those. No failures clears the selection.

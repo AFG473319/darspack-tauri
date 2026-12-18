@@ -241,7 +241,7 @@ export default function TrashScreen({
                 <button
                   type="button"
                   className={`row-check ${isChecked ? 'on' : ''}`}
-                  aria-label={t.selected}
+                  aria-label={`${t.selected}: ${entry.originalName}`}
                   aria-pressed={isChecked}
                   disabled={busy}
                   onClick={() => toggleCheck(entry.trashName)}

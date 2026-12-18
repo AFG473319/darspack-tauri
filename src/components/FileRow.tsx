@@ -6,7 +6,7 @@
 // enough to scan. Names and sizes are wrapped in <bdi> / dir="ltr" so
 // mixed Persian–Latin text keeps the row's alignment and reads in the
 // right order.
-import { Fragment, useEffect, useRef, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
+import { Fragment, memo, useEffect, useRef, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import Icon from './Icon';
 import { KindTile, FlagBadges, MissingBadge } from './ui';
 import { persianDigits } from '../lib/normalize';
@@ -14,7 +14,7 @@ import { formatSize, formatDateJalali } from '../lib/format';
 import type { LibraryFile } from '../lib/types';
 import type { Strings } from '../i18n';
 
-export default function FileRow({
+function FileRow({
   file,
   t,
   fa,
@@ -89,7 +89,7 @@ export default function FileRow({
       <button
         type="button"
         className={`row-check ${checked ? 'on' : ''}`}
-        aria-label={t.selected}
+        aria-label={`${t.selected}: ${file.originalName}`}
         aria-pressed={checked}
         onClick={(e) => {
           e.stopPropagation();
@@ -132,3 +132,5 @@ export default function FileRow({
     </li>
   );
 }
+
+export default memo(FileRow);

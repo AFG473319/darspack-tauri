@@ -13,6 +13,7 @@ import SubjectField from './SubjectField';
 import { KINDS } from '../theme';
 import { errorMessage, type SaveFailure } from '../lib/sequential-save';
 import { parsePositiveIntField } from '../lib/metadata';
+import { formatCount } from '../lib/format';
 import type { Strings } from '../i18n';
 import type {
   FileKind,
@@ -74,9 +75,12 @@ function sameRow(a: RowState, b: RowState): boolean {
 }
 
 const SKIPPED_PATHS_SHOWN = 20;
+const NOTICE_SHOWN = 20;
+const REVIEW_PAGE_SIZE = 25;
 
 export default function ImportReviewModal({
   t,
+  fa,
   items,
   skipped,
   skippedPaths,
@@ -87,6 +91,7 @@ export default function ImportReviewModal({
   onSaveAll,
 }: {
   t: Strings;
+  fa: boolean;
   items: ImportReviewItem[];
   skipped: SkippedDuplicate[];
   skippedPaths: string[];
@@ -105,6 +110,7 @@ export default function ImportReviewModal({
   });
   const [saving, setSaving] = useState(false);
   const [saveErrors, setSaveErrors] = useState<SaveFailure[]>([]);
+  const [visibleCount, setVisibleCount] = useState(REVIEW_PAGE_SIZE);
 
   const subjectNames = useMemo<string[]>(() => {
     const names = subjects.map((s) => s.name);
@@ -130,6 +136,7 @@ export default function ImportReviewModal({
     const prev = prevItemsRef.current;
     if (prev === items) return;
     prevItemsRef.current = items;
+    setVisibleCount(REVIEW_PAGE_SIZE);
     setRows((current) => {
       let next = current;
       for (const item of items) {
@@ -238,11 +245,14 @@ export default function ImportReviewModal({
                 <Icon name="copy" size={15} />
                 {t.skippedTitle}
               </div>
-              {skipped.map((s) => (
-                <p key={s.name}>
+              {skipped.slice(0, NOTICE_SHOWN).map((s, i) => (
+                <p key={`${s.name}-${i}`}>
                   {s.name} — {t.duplicate}: {s.duplicateOf}
                 </p>
               ))}
+              {skipped.length > NOTICE_SHOWN && (
+                <p>+{skipped.length - NOTICE_SHOWN} {t.moreItems}</p>
+              )}
             </div>
           )}
           {skippedPaths.length > 0 && (
@@ -267,9 +277,12 @@ export default function ImportReviewModal({
                 <Icon name="triangle-alert" size={15} />
                 {t.failedTitle}
               </div>
-              {failed.map((name) => (
-                <p key={name}>{name}</p>
+              {failed.slice(0, NOTICE_SHOWN).map((name, i) => (
+                <p key={`${name}-${i}`}>{name}</p>
               ))}
+              {failed.length > NOTICE_SHOWN && (
+                <p>+{failed.length - NOTICE_SHOWN} {t.moreItems}</p>
+              )}
             </div>
           )}
 
@@ -279,16 +292,19 @@ export default function ImportReviewModal({
                 <Icon name="triangle-alert" size={15} />
                 {t.saveFailedTitle}
               </div>
-              {saveErrors.map((failure) => (
+              {saveErrors.slice(0, NOTICE_SHOWN).map((failure) => (
                 <p key={`${failure.id}-${failure.name}`}>
                   {failure.name ? `${failure.name} — ${failure.message}` : failure.message}
                 </p>
               ))}
+              {saveErrors.length > NOTICE_SHOWN && (
+                <p>+{saveErrors.length - NOTICE_SHOWN} {t.moreItems}</p>
+              )}
             </div>
           )}
 
           <div className="review-list" style={{ marginTop: '1rem' }}>
-            {items.map(({ file, suggestion }) => {
+            {items.slice(0, visibleCount).map(({ file, suggestion }) => {
               const row = rows[file.id] ?? initialRowFor({ file, suggestion });
               const bandLabel =
                 suggestion.subjectConfidence === 'high'
@@ -363,6 +379,21 @@ export default function ImportReviewModal({
               );
             })}
           </div>
+          {items.length > visibleCount && (
+            <div className="list-foot">
+              <span>
+                {t.showing} {formatCount(visibleCount, fa)} {t.of}{' '}
+                {formatCount(items.length, fa)}
+              </span>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => setVisibleCount((c) => c + REVIEW_PAGE_SIZE)}
+              >
+                {t.showMore}
+              </button>
+            </div>
+          )}
           </fieldset>
         </div>
 

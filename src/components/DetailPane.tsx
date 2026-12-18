@@ -17,6 +17,7 @@ import { KINDS } from '../theme';
 import { latinDigits } from '../lib/normalize';
 import { parsePositiveIntField } from '../lib/metadata';
 import { registerDetailGuard } from '../lib/detail-guard';
+import { useKeyLayer } from '../lib/key-layers';
 import { formatSize, formatSchoolYear, formatDateJalali } from '../lib/format';
 import type { Strings } from '../i18n';
 import type {
@@ -160,19 +161,9 @@ export default function DetailPane({
     setSaveError('');
   }, [file, subjectName, chapter, lesson, kind, schoolYear, note, tagsText, fa]);
 
-  // Escape closes this pane only when no dialog is open above it;
-  // dialogs answer Escape themselves.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key !== 'Escape' && e.code !== 'Escape') return;
-      if (document.querySelector('.modal-backdrop')) return;
-      e.preventDefault();
-      e.stopPropagation();
-      attemptCloseRef.current();
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, []);
+  // Escape closes this pane only when no dialog, menu, dropdown or
+  // suggestions layer is open above it.
+  useKeyLayer('detail', () => attemptCloseRef.current());
 
   const issue = file.issue;
   const nameOf = (id: number): string =>

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   checkedAfterBatch,
+  checkedNotShownCount,
   checkedPresent,
   duplicateSelectionIds,
 } from './selection';
@@ -38,5 +39,15 @@ describe('trash selection pruning', () => {
 
   it('clears every checked name when nothing failed', () => {
     expect(checkedAfterBatch(['a', 'b'], [])).toEqual([]);
+  });
+});
+
+describe('checkedNotShownCount', () => {
+  it('counts checked ids hidden by filters or pagination', () => {
+    expect(checkedNotShownCount([1, 2, 3, 4], [2, 4, 5])).toBe(2);
+  });
+
+  it('is zero when every checked row is shown', () => {
+    expect(checkedNotShownCount([1, 2], [1, 2, 3])).toBe(0);
   });
 });

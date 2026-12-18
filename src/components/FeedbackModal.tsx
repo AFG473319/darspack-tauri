@@ -220,7 +220,8 @@ export default function FeedbackModal({
                     type="button"
                     className={`star-btn ${n <= rating ? 'on' : ''}`}
                     onClick={() => editRating(n)}
-                    aria-label={`${n}`}
+                    aria-label={`${t.feedbackRating}: ${n} / 5`}
+                    aria-pressed={rating === n}
                   >
                     <Icon name="star" size={24} />
                   </motion.button>

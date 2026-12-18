@@ -42,6 +42,7 @@ import {
 } from './lib/import-report';
 import { anyModalOpen, loadBlockForView, tryRefresh } from './lib/operations';
 import { shortcutForEvent } from './lib/shortcuts';
+import { hasBlockingKeyLayer } from './lib/key-layers';
 import { detailNavigationAllowed } from './lib/detail-guard';
 import type {
   BatchOutcome,
@@ -137,7 +138,8 @@ export default function App() {
   );
 
   const [view, setView] = useState<ViewId>('library');
-  const [query, setQuery] = useState('');
+  const [libraryResetKey, setLibraryResetKey] = useState(0);
+  const [focusSearchRequest, setFocusSearchRequest] = useState(false);
   const [files, setFiles] = useState<LibraryFile[]>([]);
   const [summary, setSummary] = useState<LibrarySummary | null>(null);
   const [version, setVersion] = useState('');
@@ -241,17 +243,38 @@ export default function App() {
   // the bump carries an older snapshot and is dropped on arrival, so
   // a slow poll cannot resurrect sharing after the user stopped it.
   const lanActionSeqRef = useRef(0);
+  const lanPollInFlightRef = useRef(false);
+  const lanPollQueuedRef = useRef(false);
+  const lanPollFailuresRef = useRef(0);
 
   const refreshLan = useCallback(async (): Promise<void> => {
-    const startedAtAction = lanActionSeqRef.current;
+    if (lanPollInFlightRef.current) {
+      lanPollQueuedRef.current = true;
+      return;
+    }
+    lanPollInFlightRef.current = true;
     try {
-      const next = await api.lanStatus();
-      if (lanActionSeqRef.current !== startedAtAction) return;
-      // Keep the previous object when nothing changed so an unchanged
-      // poll does not re-render the whole shell.
-      setLanInfo((prev) => (prev && sameLanInfo(prev, next) ? prev : next));
-    } catch {
-      // status is informational; the banner simply stays as it was
+      do {
+        lanPollQueuedRef.current = false;
+        const startedAtAction = lanActionSeqRef.current;
+        try {
+          const next = await api.lanStatus();
+          if (lanActionSeqRef.current !== startedAtAction) continue;
+          lanPollFailuresRef.current = 0;
+          // Keep the previous object when nothing changed so an unchanged
+          // poll does not re-render the whole shell.
+          setLanInfo((prev) => (prev && sameLanInfo(prev, next) ? prev : next));
+        } catch {
+          // A single poll failure is transient; repeated failures hide a
+          // banner that may otherwise claim sharing is still running.
+          lanPollFailuresRef.current += 1;
+          if (lanPollFailuresRef.current >= 3) {
+            setLanInfo((prev) => (prev?.running ? { ...prev, running: false } : prev));
+          }
+        }
+      } while (lanPollQueuedRef.current);
+    } finally {
+      lanPollInFlightRef.current = false;
     }
   }, []);
 
@@ -320,7 +343,7 @@ export default function App() {
     setStatsError('');
     setHistory(null);
     setHistoryError('');
-    setQuery('');
+    setLibraryResetKey((n) => n + 1);
     setDetailId(null);
     setTrashEntries(null);
     setTrashError('');
@@ -877,14 +900,11 @@ export default function App() {
         feedbackOpen,
       });
       if (action === 'escape') {
-        // Dialogs and dropdowns answer Escape themselves (capture
-        // phase, topmost layer only) and stop it here. What reaches
-        // this bubble listener is the detail pane layer at most.
-        if (modalOpen) return;
-        setDetailId(null);
+        // Escape is handled by the layer stack (topmost detail pane,
+        // dialog, menu, dropdown or suggestion panel answers it).
         return;
       }
-      // Action shortcuts stay off while typing or while a modal is open.
+      const blockingLayer = hasBlockingKeyLayer();
       const target = e.target instanceof HTMLElement ? e.target : null;
       const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       const isEditable = (el: HTMLElement | null): boolean =>
@@ -893,7 +913,14 @@ export default function App() {
           el.tagName === 'TEXTAREA' ||
           el.tagName === 'SELECT' ||
           el.isContentEditable);
-      if (isEditable(target) || isEditable(active) || modalOpen) return;
+      // Help and refresh stay available while typing, but never while a
+      // dialog, menu, dropdown or suggestion layer is open. Other action
+      // shortcuts also stay off while typing.
+      if (action === 'help' || action === 'refresh') {
+        if (modalOpen || blockingLayer) return;
+      } else if (isEditable(target) || isEditable(active) || modalOpen || blockingLayer) {
+        return;
+      }
       switch (action) {
         case 'help':
           e.preventDefault();
@@ -910,9 +937,7 @@ export default function App() {
         case 'search':
           e.preventDefault();
           setView('library');
-          window.setTimeout(() => {
-            document.querySelector<HTMLInputElement>('.search-box input')?.focus();
-          }, 50);
+          setFocusSearchRequest(true);
           return;
         case 'addFiles':
           e.preventDefault();
@@ -1105,6 +1130,7 @@ export default function App() {
                 busy={lanBusy}
                 onView={() => openDialogGuarded(() => setShareOpen(true))}
                 onStop={() => void handleLanStop()}
+                onExpire={() => void refreshLan()}
               />
             )}
 
@@ -1257,13 +1283,14 @@ export default function App() {
                       onExportBackup={() => void handleExportBackup()}
                       onExportPackage={handleExportPackage}
                       onNavigate={setView}
-                      query={query}
-                      setQuery={setQuery}
+                      resetKey={libraryResetKey}
                       sortKey={sortKey}
                       setSortKey={setSortKey}
                       onDropFiles={handleDropFiles}
                       nativeDragOver={nativeDragging}
                       busy={operationBusy}
+                      focusSearch={focusSearchRequest}
+                      onSearchFocused={() => setFocusSearchRequest(false)}
                     />
                   )}
                 </motion.div>
@@ -1276,6 +1303,7 @@ export default function App() {
             {importState && (
               <ImportReviewModal
                 t={t}
+                fa={fa}
                 items={importState.items}
                 skipped={importState.skipped}
                 skippedPaths={importState.skippedPaths}
