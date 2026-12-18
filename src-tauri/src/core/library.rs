@@ -3336,7 +3336,16 @@ fn copy_tree_files(
 }
 
 fn snapshot_file_name() -> String {
-    format!(".catalog-snapshot-{}.db", std::process::id())
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(
+        ".catalog-snapshot-{}-{nanos}-{n}.db",
+        std::process::id()
+    )
 }
 
 /// Undo a failed relocation at the destination. Only paths
@@ -3421,7 +3430,11 @@ pub fn relocate_to(src: &Library, dest: &Path) -> Result<PathBuf, String> {
     created.push(PathBuf::from(format!("{snapshot_tmp}-shm")));
     let escaped = snapshot_tmp.replace('\'', "''");
     let copy_result = (|| -> Result<Vec<(String, String, String)>, String> {
-        let conn = src.connect()?;
+        // The source is known to exist (it was resolved by the
+        // caller): open it existing-only, so a source catalog
+        // that vanished meanwhile errors instead of being
+        // recreated empty and "relocated" as a fresh library.
+        let conn = src.connect_existing_no_sweep()?;
         // The snapshot carries the source availability flags, so
         // refresh them explicitly here: the copy below hashes every
         // file anyway, and a stale flag would otherwise travel
@@ -3473,6 +3486,16 @@ pub fn relocate_to(src: &Library, dest: &Path) -> Result<PathBuf, String> {
     // the relocation log line.
     let mut missing_stored: HashSet<String> = HashSet::new();
     for (stored_name, _sha, original_name) in &rows {
+        if stored_name.is_empty() {
+            // A placeholder row: an import or restore into the
+            // source is incomplete, so the source changed under
+            // the move. Name that instead of calling the empty
+            // name invalid.
+            cleanup_partial_dest(&dest_root, &created);
+            return Err(format!(
+                "یک ورودی ناتمام در کتابخانه‌ی مبدأ وجود دارد؛ جابه‌جایی انجام نشد: {original_name}"
+            ));
+        }
         if !is_plain_stored_name(stored_name) {
             cleanup_partial_dest(&dest_root, &created);
             return Err(format!(
