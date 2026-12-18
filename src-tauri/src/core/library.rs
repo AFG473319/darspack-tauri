@@ -2264,229 +2264,321 @@ impl Library {
         ensure_dir_not_symlink(&trash_dir)?;
         ensure_dir_not_symlink(&meta_dir)?;
 
-        // Phase 1: read and validate everything before any
-        // filesystem move. A stored name that is not one plain
-        // component refuses the whole call here, while nothing
-        // has moved yet. Duplicate ids are processed once.
         struct PendingDelete {
             id: i64,
             display_name: String,
             stored_name: String,
+            name_norm: String,
+            original_name: String,
+            size_bytes: i64,
+            sha256: String,
+            imported_at: String,
+            subject_id: Option<i64>,
+            teacher_id: Option<i64>,
+            chapter: Option<i64>,
+            lesson: Option<i64>,
+            school_year: Option<String>,
+            kind: Option<String>,
+            note: Option<String>,
+            tags: Vec<String>,
+            available: i64,
             src_path: PathBuf,
             trash_path: PathBuf,
             sidecar_path: PathBuf,
             sidecar_text: String,
-            moved_file: bool,
+            movable: bool,
             sidecar_written: bool,
         }
         let mut pending: Vec<PendingDelete> = Vec::new();
         let mut failed: Vec<BatchFailure> = Vec::new();
         let mut seen_ids: HashSet<i64> = HashSet::new();
         let mut claimed_trash: HashSet<String> = HashSet::new();
-        for id in ids {
-            if !seen_ids.insert(*id) {
-                continue;
-            }
-            let row = conn
-                .query_row(
-                    "SELECT stored_name, original_name, size_bytes, subject_id, \
-                     chapter, lesson, school_year, kind, note, imported_at \
-                     FROM files WHERE id = ?1",
-                    params![id],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, i64>(2)?,
-                            r.get::<_, Option<i64>>(3)?,
-                            r.get::<_, Option<i64>>(4)?,
-                            r.get::<_, Option<i64>>(5)?,
-                            r.get::<_, Option<String>>(6)?,
-                            r.get::<_, Option<String>>(7)?,
-                            r.get::<_, Option<String>>(8)?,
-                            r.get::<_, String>(9)?,
-                        ))
-                    },
-                )
-                .optional()
-                .map_err(err_text)?;
-            let Some((stored_name, original_name, size_bytes, subject_id, chapter, lesson, school_year, kind, note, imported_at)) = row
-            else {
-                failed.push(BatchFailure {
-                    name: format!("#{id}"),
-                    message: "فایل پیدا نشد".to_string(),
-                });
-                continue;
-            };
-            if !is_plain_stored_name(&stored_name) {
-                return Err(format!(
-                    "نام ذخیره‌شده‌ی نامعتبر در کاتالوگ: {original_name}"
-                ));
-            }
 
-            let subject_name: Option<String> = match subject_id {
-                Some(sid) => conn
-                    .query_row("SELECT name FROM subjects WHERE id = ?1", params![sid], |r| {
-                        r.get(0)
-                    })
-                    .optional()
-                    .map_err(err_text)?,
-                None => None,
-            };
-            let tags: Vec<String> = {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT t.name FROM tags t JOIN file_tags ft ON ft.tag_id = t.id \
-                         WHERE ft.file_id = ?1 ORDER BY t.name",
-                    )
-                    .map_err(err_text)?;
-                let collected = stmt
-                    .query_map(params![id], |r| r.get::<_, String>(0))
-                    .map_err(err_text)?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(err_text)?;
-                collected
-            };
-
-            let trash_name =
-                trash_candidate_name_avoiding(&stored_name, &trash_dir, &meta_dir, &claimed_trash);
-            claimed_trash.insert(trash_name.clone());
-
-            let sidecar = serde_json::json!({
-                "trash_name": trash_name,
-                "stored_name": stored_name,
-                "original_name": original_name,
-                "size_bytes": size_bytes,
-                "subject": subject_name,
-                "chapter": chapter,
-                "lesson": lesson,
-                "school_year": school_year,
-                "kind": kind,
-                "note": note.unwrap_or_default(),
-                "tags": tags,
-                "imported_at": imported_at,
-                "deleted_at": now_iso(),
-            });
-            let sidecar_text = serde_json::to_string_pretty(&sidecar).map_err(err_text)?;
-            pending.push(PendingDelete {
-                id: *id,
-                display_name: original_name.clone(),
-                stored_name: stored_name.clone(),
-                src_path: files_dir.join(&stored_name),
-                trash_path: trash_dir.join(&trash_name),
-                sidecar_path: meta_dir.join(format!("{trash_name}.json")),
-                sidecar_text,
-                moved_file: false,
-                sidecar_written: false,
-            });
-        }
-
-        // Phase 2: move files one by one. A failed move undoes
-        // only its own file (rename back, drop a written
-        // sidecar) and never strands the rest of the batch.
-        // Undo one partial move. A failed undo is returned, never
-        // swallowed: the trash file is claimed back without
-        // overwriting whatever now sits at the library path.
-        let undo_move = |item: &PendingDelete| -> Option<String> {
-            let mut failure: Option<String> = None;
-            if item.moved_file && std::fs::symlink_metadata(&item.trash_path).is_ok() {
-                if let Err(e) = claim_move_no_overwrite(&item.trash_path, &item.src_path) {
-                    failure = Some(e);
-                }
-            }
-            if item.sidecar_written {
-                if let Err(e) = std::fs::remove_file(&item.sidecar_path) {
-                    if e.kind() != std::io::ErrorKind::NotFound && failure.is_none() {
-                        failure = Some(err_text(e));
-                    }
-                }
-            }
-            failure
-        };
-        let mut done: Vec<PendingDelete> = Vec::new();
-        for mut item in pending {
-            let step = (|| -> Result<(), String> {
-                if item.src_path.exists() {
-                    // Claim the trash name without overwriting a
-                    // file another process put there meanwhile.
-                    claim_move_no_overwrite(&item.src_path, &item.trash_path)?;
-                    item.moved_file = true;
-                    let _ = sync_file_and_parent(&item.trash_path);
-                }
-                write_sidecar_atomic_claim(&item.sidecar_path, &item.sidecar_text)?;
-                item.sidecar_written = true;
-                Ok(())
-            })();
-            match step {
-                Ok(()) => done.push(item),
-                Err(e) => {
-                    if let Some(undo_msg) = undo_move(&item) {
-                        failed.push(BatchFailure {
-                            name: item.display_name.clone(),
-                            message: format!("بازگردانی فایل ناموفق بود: {undo_msg}"),
-                        });
-                    }
-                    failed.push(BatchFailure {
-                        name: item.display_name.clone(),
-                        message: e,
-                    });
-                }
-            }
-        }
-
-        // Phase 3: one short transaction removes the rows of
-        // the files that moved. If it fails, every completed
-        // move is undone, so rows and files stay consistent.
-        let moved = done.len();
-        let db_result = (|| -> Result<(), String> {
+        // Phase 1: read and validate everything, then claim
+        // (remove) the matching rows inside one IMMEDIATE
+        // transaction before any file moves. A stored name that is
+        // not one plain component refuses the whole call here,
+        // while nothing has moved yet. A stored entry that is not a
+        // regular file (a directory or symbolic link) fails that
+        // item and leaves its row alone. Duplicate ids are
+        // processed once.
+        {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(err_text)?;
-            for item in &done {
-                // Conditional delete with a rows-affected check: a
-                // row another process already changed or removed
-                // refuses the whole transaction, and the moves are
-                // undone below instead of stranding files.
+            for id in ids {
+                if !seen_ids.insert(*id) {
+                    continue;
+                }
+                let row = tx
+                    .query_row(
+                        "SELECT stored_name, original_name, name_norm, size_bytes, sha256, imported_at, subject_id, teacher_id, chapter, lesson, school_year, kind, note, available FROM files WHERE id = ?1",
+                        params![id],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, i64>(3)?,
+                                r.get::<_, String>(4)?,
+                                r.get::<_, String>(5)?,
+                                r.get::<_, Option<i64>>(6)?,
+                                r.get::<_, Option<i64>>(7)?,
+                                r.get::<_, Option<i64>>(8)?,
+                                r.get::<_, Option<i64>>(9)?,
+                                r.get::<_, Option<String>>(10)?,
+                                r.get::<_, Option<String>>(11)?,
+                                r.get::<_, Option<String>>(12)?,
+                                r.get::<_, i64>(13)?,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .map_err(err_text)?;
+                let Some((
+                    stored_name,
+                    original_name,
+                    name_norm,
+                    size_bytes,
+                    sha256,
+                    imported_at,
+                    subject_id,
+                    teacher_id,
+                    chapter,
+                    lesson,
+                    school_year,
+                    kind,
+                    note,
+                    available,
+                )) = row
+                else {
+                    failed.push(BatchFailure {
+                        name: format!("#{id}"),
+                        message: "?????? ???? ???".to_string(),
+                    });
+                    continue;
+                };
+                if !is_plain_stored_name(&stored_name) {
+                    return Err(format!("??? ????????? ??????? ???: {original_name}"));
+                }
+
+                let src_path = files_dir.join(&stored_name);
+                let movable = match std::fs::symlink_metadata(&src_path) {
+                    Ok(md) if md.is_file() && !md.file_type().is_symlink() => true,
+                    Ok(_) => {
+                        failed.push(BatchFailure {
+                            name: original_name.clone(),
+                            message: "فایل ذخیره‌شده فایل معمولی نیست".to_string(),
+                        });
+                        continue;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => {
+                        failed.push(BatchFailure {
+                            name: original_name.clone(),
+                            message: err_text(e),
+                        });
+                        continue;
+                    }
+                };
+
+                let subject_name: Option<String> = match subject_id {
+                    Some(sid) => tx
+                        .query_row("SELECT name FROM subjects WHERE id = ?1", params![sid], |r| {
+                            r.get(0)
+                        })
+                        .optional()
+                        .map_err(err_text)?,
+                    None => None,
+                };
+                let tags: Vec<String> = {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT t.name FROM tags t JOIN file_tags ft ON ft.tag_id = t.id WHERE ft.file_id = ?1 ORDER BY t.name",
+                        )
+                        .map_err(err_text)?;
+                    let collected = stmt
+                        .query_map(params![id], |r| r.get::<_, String>(0))
+                        .map_err(err_text)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(err_text)?;
+                    collected
+                };
+
+                let trash_name = trash_candidate_name_avoiding(
+                    &stored_name,
+                    &trash_dir,
+                    &meta_dir,
+                    &claimed_trash,
+                );
+                claimed_trash.insert(trash_name.clone());
+
+                let sidecar = serde_json::json!({
+                    "trash_name": trash_name,
+                    "stored_name": stored_name,
+                    "original_name": original_name,
+                    "size_bytes": size_bytes,
+                    "subject": subject_name,
+                    "chapter": chapter,
+                    "lesson": lesson,
+                    "school_year": school_year,
+                    "kind": kind,
+                    "note": note.clone().unwrap_or_default(),
+                    "tags": tags,
+                    "imported_at": imported_at,
+                    "deleted_at": now_iso(),
+                    "state": "deleting",
+                });
+                let sidecar_text = serde_json::to_string_pretty(&sidecar).map_err(err_text)?;
+
+                // The row is claimed in this transaction; a concurrent
+                // delete or metadata edit either commits before it
+                // (and is read above) or waits until after it.
                 let removed = tx
                     .execute(
                         "DELETE FROM files WHERE id = ?1 AND stored_name = ?2",
-                        params![item.id, item.stored_name],
+                        params![id, stored_name],
                     )
                     .map_err(err_text)?;
                 if removed != 1 {
-                    return Err("ردیف فایل پیدا نشد".to_string());
-                }
-            }
-            db::log(&tx, "delete_to_trash", &format!("{moved} files")).map_err(err_text)?;
-            tx.commit().map_err(err_text)
-        })();
-        if let Err(e) = db_result {
-            // The row-removal transaction failed, so the moves are
-            // undone and every moved file is reported as failed
-            // with that cause instead of an error: some files were
-            // already moved (and moved back), so the caller needs
-            // the per-item outcome of what was attempted.
-            for item in &done {
-                if let Some(undo_msg) = undo_move(item) {
                     failed.push(BatchFailure {
-                        name: item.display_name.clone(),
-                        message: format!("بازگردانی فایل ناموفق بود: {undo_msg}"),
+                        name: original_name,
+                        message: "رکورد پرونده هم‌زمان تغییر کرده است".to_string(),
                     });
+                    continue;
                 }
-                failed.push(BatchFailure {
-                    name: item.display_name.clone(),
-                    message: e.clone(),
+                pending.push(PendingDelete {
+                    id: *id,
+                    display_name: original_name.clone(),
+                    stored_name: stored_name.clone(),
+                    name_norm,
+                    original_name,
+                    size_bytes,
+                    sha256,
+                    imported_at,
+                    subject_id,
+                    teacher_id,
+                    chapter,
+                    lesson,
+                    school_year,
+                    kind,
+                    note,
+                    tags,
+                    available,
+                    src_path,
+                    trash_path: trash_dir.join(&trash_name),
+                    sidecar_path: meta_dir.join(format!("{trash_name}.json")),
+                    sidecar_text,
+                    movable,
+                    sidecar_written: false,
                 });
             }
-            return Ok(BatchOutcome {
-                done: 0,
-                failed,
+            tx.commit().map_err(err_text)?;
+        }
+
+        // Phase 2: write the sidecar first, then move the file. A
+        // failure undoes only its own item (sidecar removed, file
+        // moved back, row reinserted) and never strands the rest of
+        // the batch.
+        let mut done = 0usize;
+        let mut to_reinsert: Vec<(PendingDelete, String)> = Vec::new();
+        for mut item in pending {
+            let mut failure: Option<String> = None;
+            if item.movable {
+                match write_sidecar_atomic_claim(&item.sidecar_path, &item.sidecar_text) {
+                    Ok(()) => item.sidecar_written = true,
+                    Err(e) => failure = Some(e),
+                }
+                if failure.is_none() {
+                    match claim_move_no_overwrite(&item.src_path, &item.trash_path) {
+                        Ok(()) => {
+                            if let Err(e) = sync_file_and_parent(&item.trash_path) {
+                                if let Err(back) =
+                                    claim_move_no_overwrite(&item.trash_path, &item.src_path)
+                                {
+                                    failure = Some(format!(
+                                        "{e}: ????????? ???? ?? ???????? ?????? ???: {back}"
+                                    ));
+                                } else {
+                                    failure = Some(e);
+                                }
+                            }
+                        }
+                        Err(e) => failure = Some(e),
+                    }
+                }
+                if failure.is_some() && item.sidecar_written {
+                    if let Err(e) = std::fs::remove_file(&item.sidecar_path) {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            let previous = failure.take().unwrap_or_default();
+                            failure = Some(format!(
+                                "{previous}: ??? ???? ???????? ????? ?????? ???: {}",
+                                err_text(e)
+                            ));
+                        }
+                    }
+                }
+            }
+            match failure {
+                None => done += 1,
+                Some(e) => to_reinsert.push((item, e)),
+            }
+        }
+
+        // Reinsert the rows of items that could not be moved, so
+        // their rows and files stay consistent. Failures here are
+        // reported in the item message, never swallowed.
+        for (item, message) in to_reinsert {
+            let result = (|| -> Result<(), String> {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(err_text)?;
+                tx.execute(
+                    "INSERT INTO files(id, stored_name, original_name, name_norm, size_bytes, sha256, imported_at, subject_id, teacher_id, chapter, lesson, school_year, kind, note, available) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    params![
+                        item.id,
+                        item.stored_name,
+                        item.original_name,
+                        item.name_norm,
+                        item.size_bytes,
+                        item.sha256,
+                        item.imported_at,
+                        item.subject_id,
+                        item.teacher_id,
+                        item.chapter,
+                        item.lesson,
+                        item.school_year,
+                        item.kind,
+                        item.note,
+                        item.available,
+                    ],
+                )
+                .map_err(err_text)?;
+                for tag in &item.tags {
+                    if let Some(tag_id) =
+                        db::get_or_create(&tx, "tags", tag).map_err(err_text)?
+                    {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO file_tags(file_id, tag_id) VALUES (?1, ?2)",
+                            params![item.id, tag_id],
+                        )
+                        .map_err(err_text)?;
+                    }
+                }
+                tx.commit().map_err(err_text)
+            })();
+            let final_message = match result {
+                Ok(()) => message,
+                Err(e) => format!("{message}: ????????? ????? ?????? ?????? ???: {e}"),
+            };
+            failed.push(BatchFailure {
+                name: item.display_name,
+                message: final_message,
             });
         }
-        Ok(BatchOutcome {
-            done: moved,
-            failed,
-        })
+
+        let _ = db::log(conn, "delete_to_trash", &format!("{done} files"));
+        Ok(BatchOutcome { done, failed })
     }
 
     /// Restore trash entries (by trash name) back into the library.
@@ -2520,10 +2612,10 @@ impl Library {
                 continue;
             }
             let sidecar_path = meta_dir.join(format!("{name}.json"));
-            let Ok(text) = std::fs::read_to_string(&sidecar_path) else {
+            let Ok(text) = read_text_capped(&sidecar_path, MAX_SIDECAR_BYTES) else {
                 failed.push(BatchFailure {
                     name: name.clone(),
-                    message: "شناسنامه‌ی زباله خوانده نشد".to_string(),
+                    message: "???? ???????? ????? ???? ??? ?? ??????? ???".to_string(),
                 });
                 continue;
             };
@@ -2535,10 +2627,13 @@ impl Library {
                 continue;
             };
             let trash_path = trash_dir.join(name);
-            if !trash_path.is_file() {
+            let regular = std::fs::symlink_metadata(&trash_path)
+                .map(|md| md.is_file() && !md.file_type().is_symlink())
+                .unwrap_or(false);
+            if !regular {
                 failed.push(BatchFailure {
                     name: name.clone(),
-                    message: "فایل زباله پیدا نشد".to_string(),
+                    message: "???? ????? ???? ???".to_string(),
                 });
                 continue;
             }
@@ -2664,7 +2759,7 @@ impl Library {
                     sanitized_import_extension(&item.orig_stored)
                 );
                 let candidates: Vec<String> =
-                    if files_dir.join(&item.orig_stored).exists() {
+                    if std::fs::symlink_metadata(files_dir.join(&item.orig_stored)).is_ok() {
                         vec![generated]
                     } else {
                         vec![item.orig_stored.clone(), generated]
@@ -2706,7 +2801,6 @@ impl Library {
                 continue;
             };
             let dest = files_dir.join(&stored_name);
-            let _ = sync_file_and_parent(&dest);
             // Undo this placement: claim the file back into the
             // trash without overwriting, and remove the row only
             // while it still carries the expected stored name.
@@ -2726,6 +2820,33 @@ impl Library {
                     }
                     undo_failure
                 }};
+            }
+            // Flush the restored file before its row becomes
+            // visible, and re-hash the moved content: the trash
+            // file must still be the bytes hashed in phase 1.
+            let mut placement_error: Option<String> = None;
+            if let Err(e) = sync_file_and_parent(&dest) {
+                placement_error = Some(e);
+            }
+            if placement_error.is_none() {
+                match hash_file(&dest) {
+                    Ok(sha) if sha == item.sha => {}
+                    Ok(_) => {
+                        placement_error = Some("محتوای فایل هنگام بازیابی تغییر کرده است".to_string());
+                    }
+                    Err(e) => placement_error = Some(err_text(e)),
+                }
+            }
+            if let Some(e) = placement_error {
+                let undo_msg = undo_restore!("");
+                failed.push(BatchFailure {
+                    name: item.trash_name.clone(),
+                    message: match undo_msg {
+                        Some(m) => format!("{e}: ????????? ???? ?? ???????? ?????? ???: {m}"),
+                        None => e,
+                    },
+                });
+                continue;
             }
             match finish_restore_placeholder(conn, id, &stored_name, &item.imported_at) {
                 Ok(1) => {}
@@ -3240,6 +3361,13 @@ const MAX_SIDECAR_BYTES: usize = 256 * 1024;
 /// error, so callers never load unbounded sidecar text.
 fn read_text_capped(path: &Path, cap: usize) -> Result<String, std::io::Error> {
     use std::io::Read;
+    let md = std::fs::symlink_metadata(path)?;
+    if !md.is_file() || md.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
     let file = std::fs::File::open(path)?;
     let mut buf = Vec::new();
     file.take(cap as u64 + 1).read_to_end(&mut buf)?;
@@ -4710,16 +4838,16 @@ mod tests {
         let bad = files[1].clone();
         let total_before = lib.summary(&conn).unwrap().total;
 
-        // A read-only sidecar folder makes the second item's
-        // sidecar write fail after its file move.
-        use std::os::unix::fs::PermissionsExt;
-        let meta_dir = dir.join("files/.trash_meta");
-        std::fs::create_dir_all(&meta_dir).unwrap();
-        let original_mode = std::fs::metadata(&meta_dir).unwrap().permissions();
-        std::fs::set_permissions(&meta_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // A symbolic link where the second stored file belongs
+        // is refused as a per-item failure while the first item
+        // still completes.
+        let outside = dir.join("outside-target.txt");
+        std::fs::write(&outside, "outside content\n").unwrap();
+        let bad_path = dir.join("files").join(&bad.stored_name);
+        std::fs::remove_file(&bad_path).unwrap();
+        std::os::unix::fs::symlink(&outside, &bad_path).unwrap();
 
         let outcome = lib.delete_files(&mut conn, &[good.id, bad.id]).unwrap();
-        std::fs::set_permissions(&meta_dir, original_mode).unwrap();
         assert_eq!(outcome.done, 1);
         assert_eq!(outcome.failed.len(), 1);
         assert_eq!(outcome.failed[0].name, bad.original_name);
@@ -4730,8 +4858,8 @@ mod tests {
         assert_eq!(lib.summary(&conn).unwrap().total, total_before - 1);
         assert!(!dir.join("files").join(&good.stored_name).is_file());
         assert!(dir.join("files/.trash").join(&good.stored_name).is_file());
-        // The failed file was put back: row present, library
-        // file present, no trash copy left behind.
+        // The refused link was left alone: row present, link and
+        // its target present, no trash copy left behind.
         let still_there: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM files WHERE id = ?1",
@@ -4740,7 +4868,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(still_there, 1);
-        assert!(dir.join("files").join(&bad.stored_name).is_file());
+        assert!(std::fs::symlink_metadata(&bad_path).is_ok());
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "outside content\n"
+        );
         assert!(!dir.join("files/.trash").join(&bad.stored_name).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
