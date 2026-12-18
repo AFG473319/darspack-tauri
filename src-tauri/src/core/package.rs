@@ -19,8 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::db;
 use super::library::{
-    claim_move_no_overwrite, is_plain_stored_name, next_free_file_id, ImportReport,
-    ImportSuggestion, Library, SkippedDuplicate,
+    claim_move_no_overwrite, is_plain_stored_name, next_free_file_id, stored_file_present,
+    sync_file_and_parent, ImportReport, ImportSuggestion, Library, SkippedDuplicate,
 };
 use super::normalize::match_key;
 
@@ -39,6 +39,12 @@ const MAX_PACKAGE_MEMBERS: usize = 100_000;
 const MAX_MANIFEST_ENTRIES: usize = 100_000;
 const MAX_VERIFY_PROBLEMS: usize = 500;
 const MAX_PACKAGE_TOTAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+/// Ceiling on the uncompressed-to-compressed ratio for larger
+/// members: a small archive must not expand into hours of hashing.
+const MAX_COMPRESSION_RATIO: u64 = 100;
+const RATIO_CHECK_MIN_BYTES: u64 = 1024 * 1024;
+/// Headroom kept free when checking disk space before writing.
+const FREE_SPACE_MARGIN_BYTES: u64 = 256 * 1024 * 1024;
 /// Manifest metadata ceilings (characters unless noted). Values past
 /// a ceiling are rejected per entry instead of being stored, listed,
 /// or rendered at arbitrary length.
@@ -163,7 +169,14 @@ fn checked_member_names(
         }
         let name = entry.name().to_string();
         let size = entry.size();
+        let compressed = entry.compressed_size();
         drop(entry);
+        if size >= RATIO_CHECK_MIN_BYTES
+            && (compressed == 0
+                || size > compressed.saturating_mul(MAX_COMPRESSION_RATIO))
+        {
+            return Err(format!("نسبت فشرده‌سازی غیرعادی در عضو بسته: {name}"));
+        }
         if sizes.insert(name.clone(), size).is_some() {
             return Err(format!("عضو تکراری در بسته: {name}"));
         }
@@ -482,12 +495,18 @@ fn feedback_lines_problem(
     None
 }
 
-/// Best-effort flush of a directory entry after a claim inside it.
-fn sync_parent_dir(path: &Path) {
-    if let Some(parent) = path.parent() {
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
+fn sync_dir(path: &Path) -> Result<(), String> {
+    match std::fs::File::open(path) {
+        Ok(dir) => dir.sync_all().map_err(err_text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Ok(()),
+    }
+}
+
+fn sync_parent_dir(path: &Path) -> Result<(), String> {
+    match path.parent() {
+        Some(parent) => sync_dir(parent),
+        None => Ok(()),
     }
 }
 
@@ -616,6 +635,117 @@ fn claim_move_package(src: &Path, dest: &Path) -> Result<(), ClaimFailure> {
 /// Whether a failed row insert reports its primary key as taken.
 fn insert_conflict_is_pk(message: &str) -> bool {
     message.contains("UNIQUE constraint failed: files.id")
+}
+
+fn nearest_existing_path(path: &Path) -> PathBuf {
+    let mut current = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    while !current.exists() {
+        if !current.pop() {
+            return PathBuf::from(".");
+        }
+    }
+    current
+}
+
+#[cfg(windows)]
+fn available_bytes_at(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory_name: *const u16,
+            free_bytes_available: *mut u64,
+            total_bytes: *mut u64,
+            total_free_bytes: *mut u64,
+        ) -> i32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut available: u64 = 0;
+    // SAFETY: the wide buffer is a live NUL-terminated UTF-16 path, and the
+    // available-bytes output pointer is valid for one u64 write.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 {
+        Some(available)
+    } else {
+        None
+    }
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn available_bytes_at(path: &Path) -> Option<u64> {
+    use std::ffi::{c_char, CString};
+    use std::os::unix::ffi::OsStrExt;
+    #[repr(C)]
+    struct StatVfs {
+        f_bsize: u64,
+        f_frsize: u64,
+        _f_blocks: u64,
+        _f_bfree: u64,
+        f_bavail: u64,
+        _f_files: u64,
+        _f_ffree: u64,
+        _f_favail: u64,
+        _f_fsid: u64,
+        _f_flag: u64,
+        _f_namemax: u64,
+        _spare: [u32; 6],
+    }
+    extern "C" {
+        fn statvfs(path: *const c_char, buf: *mut StatVfs) -> i32;
+    }
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut buf = std::mem::MaybeUninit::<StatVfs>::zeroed();
+    // SAFETY: the C path is NUL-terminated and buf is writable storage
+    // of the C struct layout declared above.
+    let rc = unsafe { statvfs(c_path.as_ptr(), buf.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: statvfs returned 0, so the buffer was initialized.
+    let buf = unsafe { buf.assume_init() };
+    let block = if buf.f_frsize > 0 {
+        buf.f_frsize
+    } else {
+        buf.f_bsize
+    };
+    Some(buf.f_bavail.saturating_mul(block))
+}
+
+#[cfg(not(any(windows, all(target_os = "linux", target_pointer_width = "64"))))]
+fn available_bytes_at(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// Refuse a write when the filesystem holding path reports less free
+/// space than needed plus a fixed headroom. Platforms without a free
+/// space query skip this check instead of guessing.
+fn ensure_free_space(path: &Path, needed: u64) -> Result<(), String> {
+    if needed == 0 {
+        return Ok(());
+    }
+    let Some(free) = available_bytes_at(&nearest_existing_path(path)) else {
+        return Ok(());
+    };
+    let required = needed.saturating_add(FREE_SPACE_MARGIN_BYTES);
+    if free < required {
+        return Err(err_text(
+            "فضای خالی دیسک برای نوشتن این حجم کافی نیست",
+        ));
+    }
+    Ok(())
 }
 
 /// Per-member ceiling applied when a package member is imported,
@@ -951,6 +1081,10 @@ fn export_with_extras(
         if let Some(e) = creation_ceiling_error(&measurable) {
             return Err(e);
         }
+        let needed = measurable
+            .iter()
+            .fold(0u64, |acc, (_, size)| acc.saturating_add(*size));
+        ensure_free_space(out_path, needed)?;
     }
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent).map_err(err_text)?;
@@ -1125,7 +1259,7 @@ fn export_with_extras(
             return Err(e);
         }
     }
-    sync_parent_dir(out_path);
+    sync_parent_dir(out_path)?;
     let mut missing = missing;
     missing.extend(extra_missing);
     Ok(ExportInfo {
@@ -1539,7 +1673,11 @@ pub fn import_package(
     let mut archive = zip::ZipArchive::new(file).map_err(err_text)?;
     // Whole-archive ceilings from the declared sizes, checked
     // before anything is extracted or stored.
-    checked_member_names(&mut archive).map_err(err_text)?;
+    let (_member_names, member_sizes) =
+        checked_member_names(&mut archive).map_err(err_text)?;
+    let archive_total = member_sizes
+        .values()
+        .fold(0u64, |acc, size| acc.saturating_add(*size));
     let declared_total: u64 = entries
         .iter()
         .filter(|e| e.size >= 0)
@@ -1548,6 +1686,7 @@ pub fn import_package(
     if declared_total > MAX_PACKAGE_TOTAL_BYTES {
         return Err(err_text("اندازه‌ی مجموع فایل‌های بسته بیش از حد مجاز است"));
     }
+    ensure_free_space(files_dir, declared_total.max(archive_total))?;
 
     let active = {
         let mut stmt = conn
@@ -1692,25 +1831,100 @@ pub fn import_package(
         enum ClaimOutcome {
             Claimed(i64, String, PathBuf),
             Duplicate(String),
+            Repair {
+                id: i64,
+                stored_name: String,
+                subject: Option<String>,
+                chapter: Option<i64>,
+                lesson: Option<i64>,
+                kind: Option<String>,
+            },
             Failed,
+        }
+        enum AllocDecision {
+            Claim(i64),
+            Duplicate(String),
+            Repair {
+                id: i64,
+                stored_name: String,
+                subject: Option<String>,
+                chapter: Option<i64>,
+                lesson: Option<i64>,
+                kind: Option<String>,
+            },
+        }
+        enum InsertDecision {
+            Inserted,
+            Duplicate(String),
+            Retry,
         }
         let ext = sanitized_extension(&original_name);
         let mut outcome = ClaimOutcome::Failed;
         let mut source_path = tmp_path.clone();
         for _attempt in 0..MAX_CLAIM_ATTEMPTS {
-            let decision = (|| -> Result<Result<i64, String>, String> {
+            let decision = (|| -> Result<AllocDecision, String> {
                 let tx = conn
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                     .map_err(err_text)?;
-                let existing: Option<String> = tx
-                    .query_row(
-                        "SELECT original_name FROM files WHERE sha256 = ?1 LIMIT 1",
-                        params![sha],
-                        |r| r.get(0),
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT f.id, f.stored_name, f.original_name, s.name, f.chapter, \
+                         f.lesson, f.kind FROM files f \
+                         LEFT JOIN subjects s ON s.id = f.subject_id \
+                         WHERE f.sha256 = ?1 ORDER BY f.id",
                     )
-                    .optional()
                     .map_err(err_text)?;
-                if let Some(name) = existing {
+                let rows = stmt
+                    .query_map(params![sha], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, Option<i64>>(4)?,
+                            r.get::<_, Option<i64>>(5)?,
+                            r.get::<_, Option<String>>(6)?,
+                        ))
+                    })
+                    .map_err(err_text)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(err_text)?;
+                drop(stmt);
+                let mut duplicate_of: Option<String> = None;
+                let mut repair_target: Option<(
+                    i64,
+                    String,
+                    Option<String>,
+                    Option<i64>,
+                    Option<i64>,
+                    Option<String>,
+                )> = None;
+                for (rid, rstored, rorig, rsubject, rchapter, rlesson, rkind) in &rows {
+                    if rstored.is_empty() {
+                        // A same-hash placeholder is an import still
+                        // in flight; package import never duplicates.
+                        duplicate_of = Some(rorig.clone());
+                        break;
+                    }
+                    if !is_plain_stored_name(rstored) {
+                        continue;
+                    }
+                    if stored_file_present(files_dir, rstored) {
+                        duplicate_of = Some(rorig.clone());
+                        break;
+                    }
+                    if repair_target.is_none() {
+                        repair_target = Some((
+                            *rid,
+                            rstored.clone(),
+                            rsubject.clone(),
+                            *rchapter,
+                            *rlesson,
+                            rkind.clone(),
+                        ));
+                    }
+                }
+                if let Some(duplicate_of) = duplicate_of {
                     tx.execute(
                         "INSERT INTO import_skips(ts, sha256, size_bytes, original_name) \
                          VALUES (?1, ?2, ?3, ?4)",
@@ -1718,19 +1932,48 @@ pub fn import_package(
                     )
                     .map_err(err_text)?;
                     tx.commit().map_err(err_text)?;
-                    return Ok(Err(name));
+                    return Ok(AllocDecision::Duplicate(duplicate_of));
+                }
+                if let Some((id, stored_name, subject, chapter, lesson, kind)) = repair_target {
+                    tx.commit().map_err(err_text)?;
+                    return Ok(AllocDecision::Repair {
+                        id,
+                        stored_name,
+                        subject,
+                        chapter,
+                        lesson,
+                        kind,
+                    });
                 }
                 let id = next_free_file_id(&tx, files_dir)?;
                 tx.commit().map_err(err_text)?;
-                Ok(Ok(id))
+                Ok(AllocDecision::Claim(id))
             })();
             let id = match decision {
                 Err(_) => break,
-                Ok(Err(dup)) => {
+                Ok(AllocDecision::Duplicate(dup)) => {
                     outcome = ClaimOutcome::Duplicate(dup);
                     break;
                 }
-                Ok(Ok(id)) => id,
+                Ok(AllocDecision::Repair {
+                    id,
+                    stored_name,
+                    subject,
+                    chapter,
+                    lesson,
+                    kind,
+                }) => {
+                    outcome = ClaimOutcome::Repair {
+                        id,
+                        stored_name,
+                        subject,
+                        chapter,
+                        lesson,
+                        kind,
+                    };
+                    break;
+                }
+                Ok(AllocDecision::Claim(id)) => id,
             };
             let stored_name = format!("{id:06}{ext}");
             let dest_path = files_dir.join(&stored_name);
@@ -1748,66 +1991,97 @@ pub fn import_package(
                     Err(ClaimFailure::Other(_)) => break,
                 }
             }
+            if sync_file_and_parent(&dest_path).is_err() {
+                let _ = std::fs::remove_file(&dest_path);
+                break;
+            }
 
-        // Short inserting transaction: the duplicate check runs
-        // again under the write lock, so two imports of the same
-        // bytes cannot both insert. When the allocated id was taken
-        // by another writer in between, the claimed path stays as
-        // the source and allocation runs again for a fresh id.
-        let insert_outcome = (|| -> Result<Option<String>, String> {
-            let tx = conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(err_text)?;
-            let existing: Option<String> = tx
-                .query_row(
-                    "SELECT original_name FROM files WHERE sha256 = ?1 LIMIT 1",
-                    params![sha],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(err_text)?;
-            if let Some(name) = existing {
+            // Short inserting transaction: the duplicate/repair
+            // decision runs again under the write lock, so two
+            // imports of the same bytes cannot both insert. When the
+            // allocated id was taken by another writer in between,
+            // the claimed path stays as the source and allocation
+            // runs again for a fresh id.
+            let insert_outcome: Result<InsertDecision, String> = (|| {
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(err_text)?;
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT stored_name, original_name FROM files \
+                         WHERE sha256 = ?1 ORDER BY id",
+                    )
+                    .map_err(err_text)?;
+                let rows = stmt
+                    .query_map(params![sha], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .map_err(err_text)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(err_text)?;
+                drop(stmt);
+                let mut duplicate_of: Option<String> = None;
+                let mut missing_row = false;
+                for (rstored, rorig) in &rows {
+                    if rstored.is_empty() {
+                        duplicate_of = Some(rorig.clone());
+                        break;
+                    }
+                    if !is_plain_stored_name(rstored) {
+                        continue;
+                    }
+                    if stored_file_present(files_dir, rstored) {
+                        duplicate_of = Some(rorig.clone());
+                        break;
+                    }
+                    missing_row = true;
+                }
+                if let Some(name) = duplicate_of {
+                    tx.execute(
+                        "INSERT INTO import_skips(ts, sha256, size_bytes, original_name) \
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![now_iso(), sha, written, original_name],
+                    )
+                    .map_err(err_text)?;
+                    tx.commit().map_err(err_text)?;
+                    return Ok(InsertDecision::Duplicate(name));
+                }
+                if missing_row {
+                    return Ok(InsertDecision::Retry);
+                }
                 tx.execute(
-                    "INSERT INTO import_skips(ts, sha256, size_bytes, original_name) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![now_iso(), sha, written, original_name],
+                    "INSERT INTO files(id, stored_name, original_name, name_norm, size_bytes, \
+                     sha256, imported_at, subject_id, chapter, lesson, school_year, kind, \
+                     note, available) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?11, '', 1)",
+                    params![
+                        id,
+                        stored_name,
+                        original_name,
+                        match_key(&original_name),
+                        written,
+                        sha,
+                        now_iso(),
+                        final_chapter,
+                        final_lesson,
+                        entry.school_year.clone(),
+                        final_kind.clone(),
+                    ],
                 )
                 .map_err(err_text)?;
                 tx.commit().map_err(err_text)?;
-                return Ok(Some(name));
-            }
-            tx.execute(
-                "INSERT INTO files(id, stored_name, original_name, name_norm, size_bytes, \
-                 sha256, imported_at, subject_id, chapter, lesson, school_year, kind, \
-                 note, available) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?11, '', 1)",
-                params![
-                    id,
-                    stored_name,
-                    original_name,
-                    match_key(&original_name),
-                    written,
-                    sha,
-                    now_iso(),
-                    final_chapter,
-                    final_lesson,
-                    entry.school_year.clone(),
-                    final_kind.clone(),
-                ],
-            )
-            .map_err(err_text)?;
-            tx.commit().map_err(err_text)?;
-            Ok(None)
-        })();
+                Ok(InsertDecision::Inserted)
+            })();
             match insert_outcome {
-                Ok(None) => {
+                Ok(InsertDecision::Inserted) => {
                     outcome = ClaimOutcome::Claimed(id, stored_name, dest_path);
                     break;
                 }
-                Ok(Some(duplicate_of)) => {
+                Ok(InsertDecision::Duplicate(duplicate_of)) => {
                     outcome = ClaimOutcome::Duplicate(duplicate_of);
                     break;
                 }
+                Ok(InsertDecision::Retry) => continue,
                 Err(e) if insert_conflict_is_pk(&e) => {
                     continue;
                 }
@@ -1836,6 +2110,45 @@ pub fn import_package(
                     name: original_name,
                     duplicate_of,
                 });
+            }
+            ClaimOutcome::Repair {
+                id,
+                stored_name,
+                subject,
+                chapter,
+                lesson,
+                kind,
+            } => {
+                let dest = files_dir.join(&stored_name);
+                if claim_move_package(&source_path, &dest).is_err() {
+                    let _ = std::fs::remove_file(&source_path);
+                    report.failed.push(original_name);
+                } else if sync_file_and_parent(&dest).is_err() {
+                    let _ = std::fs::remove_file(&dest);
+                    report.failed.push(original_name);
+                } else {
+                    match conn.execute(
+                        "UPDATE files SET available = 1 WHERE id = ?1 AND stored_name = ?2",
+                        params![id, stored_name],
+                    ) {
+                        Ok(1) => {
+                            report.imported.push(ImportSuggestion {
+                                file_id: id,
+                                subject,
+                                chapter,
+                                lesson,
+                                kind,
+                                tags: Vec::new(),
+                                subject_confidence: None,
+                                source: None,
+                            });
+                        }
+                        _ => {
+                            let _ = std::fs::remove_file(&dest);
+                            report.failed.push(original_name);
+                        }
+                    }
+                }
             }
             ClaimOutcome::Failed => {
                 let _ = std::fs::remove_file(&source_path);
@@ -1967,6 +2280,7 @@ pub fn backup_library(lib: &Library, out_path: &Path) -> Result<ExportInfo, Stri
             conn.execute_batch(&format!("VACUUM INTO '{escaped}'"))
                 .map_err(err_text)?;
         }
+        sync_file_and_parent(&snapshot).map_err(err_text)?;
         let snap_conn = db::connect(&snapshot).map_err(err_text)?;
         let ids: Vec<i64> = {
             let mut stmt = snap_conn
@@ -2115,7 +2429,7 @@ pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
     // library.
     let file = std::fs::File::open(zip_path).map_err(err_text)?;
     let mut archive = zip::ZipArchive::new(file).map_err(err_text)?;
-    let (names, _sizes) = checked_member_names(&mut archive).map_err(err_text)?;
+    let (names, sizes) = checked_member_names(&mut archive).map_err(err_text)?;
     if !names.iter().any(|n| n == "catalog.db") {
         return Err(err_text(
             "این فایل یک بسته‌ی معمولی است و catalog.db ندارد؛ فقط پشتیبان کامل کتابخانه بازیابی می‌شود",
@@ -2129,6 +2443,10 @@ pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
             report.problems.join("؛ ")
         ));
     }
+    let needed = sizes
+        .values()
+        .fold(0u64, |acc, size| acc.saturating_add(*size));
+    ensure_free_space(dest_dir, needed)?;
     let dest_existed = dest_dir.exists();
     if dest_existed {
         let mut entries = std::fs::read_dir(dest_dir).map_err(err_text)?;
@@ -2260,6 +2578,11 @@ pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
         created.push(target.clone());
         match extract_member_capped(&mut entry, &mut out, effective_cap) {
             Ok((digest, written_now)) => {
+                if let Err(e) = out.sync_all() {
+                    drop(out);
+                    cleanup_tracked(&created);
+                    return Err(err_text(e));
+                }
                 if let Some((manifest_size, manifest_sha)) = manifest_entries.get(&name) {
                     let expected_size =
                         u64::try_from(*manifest_size).unwrap_or(u64::MAX);
@@ -2271,6 +2594,11 @@ pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
                         return Err("استخراج پشتیبان ناموفق بود".to_string());
                     }
                 }
+                drop(out);
+                if let Err(e) = sync_file_and_parent(&target) {
+                    cleanup_tracked(&created);
+                    return Err(e);
+                }
                 restored_total = restored_total.saturating_add(written_now);
             }
             Err(_) => {
@@ -2281,6 +2609,17 @@ pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
         }
         if is_library_file {
             count += 1;
+        }
+    }
+    for path in &created {
+        let is_dir = std::fs::symlink_metadata(path)
+            .map(|md| md.is_dir() && !md.file_type().is_symlink())
+            .unwrap_or(false);
+        if is_dir {
+            if let Err(e) = sync_dir(path) {
+                cleanup_tracked(&created);
+                return Err(e);
+            }
         }
     }
     Ok(count)
@@ -3758,6 +4097,140 @@ mod tests {
             .map(|i| (format!("files/{i}"), 1u64))
             .collect::<Vec<_>>();
         assert!(creation_ceiling_error(&too_many).is_some());
+    }
+
+    #[test]
+    fn import_package_repairs_missing_file_row() {
+        let (base, lib, conn) = setup("importrepair");
+        let files = lib.list_files(&conn).unwrap();
+        let ids: Vec<i64> = files.iter().map(|f| f.id).collect();
+        let zip_path = base.join("pkg.zip");
+        export_package(
+            &conn,
+            &lib.root().join("files"),
+            &ids,
+            &zip_path,
+            false,
+            false,
+        )
+        .unwrap();
+        let lib2 = Library::new(base.join("library2"));
+        let mut conn2 = lib2.connect().unwrap();
+        let first =
+            import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false)
+                .unwrap();
+        assert!(first.failed.is_empty());
+        let target: i64 = conn2
+            .query_row(
+                "SELECT id FROM files GROUP BY sha256 HAVING COUNT(*) = 1 ORDER BY id LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let stored: String = conn2
+            .query_row(
+                "SELECT stored_name FROM files WHERE id = ?1",
+                params![target],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let path = lib2.root().join("files").join(&stored);
+        std::fs::remove_file(&path).unwrap();
+        conn2
+            .execute(
+                "UPDATE files SET available = 0 WHERE id = ?1",
+                params![target],
+            )
+            .unwrap();
+        let before: i64 = conn2
+            .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
+            .unwrap();
+        let second =
+            import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false)
+                .unwrap();
+        assert!(second.failed.is_empty(), "failed: {:?}", second.failed);
+        assert!(path.is_file());
+        let after: i64 = conn2
+            .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(before, after);
+        let available: i64 = conn2
+            .query_row(
+                "SELECT available FROM files WHERE id = ?1",
+                params![target],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(available, 1);
+        assert!(second.imported.iter().any(|s| s.file_id == target));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_package_skips_same_hash_placeholder_as_duplicate() {
+        let (base, _lib, _conn) = setup("pkgplaceholder");
+        let data = b"placeholder-body".to_vec();
+        let sha = sha256_hex(&data);
+        let zip_path = base.join("pkg.zip");
+        write_package_zip(
+            &zip_path,
+            &[("files/000001.txt".to_string(), data.clone())],
+            serde_json::json!([package_entry(
+                "note.txt",
+                "files/000001.txt",
+                &data,
+                None,
+                None
+            )]),
+        );
+        let lib2 = Library::new(base.join("library2"));
+        let mut conn2 = lib2.connect().unwrap();
+        conn2
+            .execute(
+                "INSERT INTO files(id, stored_name, original_name, name_norm, \
+                 size_bytes, sha256, imported_at, available) \
+                 VALUES (1, '', 'inflight.txt', 'inflight.txt', ?1, ?2, \
+                 '2026-01-01T00:00:00', 0)",
+                params![data.len() as i64, sha],
+            )
+            .unwrap();
+        std::fs::create_dir_all(lib2.root().join("files")).unwrap();
+        let report =
+            import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false)
+                .unwrap();
+        assert!(report.imported.is_empty());
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(report.skipped[0].duplicate_of, "inflight.txt");
+        let count: i64 = conn2
+            .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn verify_rejects_extreme_compression_ratio() {
+        let (base, _lib, _conn) = setup("ratio");
+        let zip_path = base.join("bomb.zip");
+        let out = std::fs::File::create(&zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(out);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let data = vec![0u8; RATIO_CHECK_MIN_BYTES as usize + 1024 * 1024];
+        writer.start_file("files/000001.txt", options).unwrap();
+        writer.write_all(&data).unwrap();
+        writer.finish().unwrap();
+        let report = verify_package(&zip_path);
+        assert!(!report.ok);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.contains("نسبت فشرده‌سازی")),
+            "problems: {:?}",
+            report.problems
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
