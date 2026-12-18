@@ -36,11 +36,11 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::core::db;
 use crate::core::library::{is_plain_stored_name, CommitGate, Library};
@@ -59,6 +59,11 @@ const MAX_PREAUTH_HANDLERS: usize = 4;
 const PREAUTH_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 const UPLOAD_BODY_DEADLINE: Duration = Duration::from_secs(600);
 const SYNC_META_BODY_DEADLINE: Duration = Duration::from_secs(60);
+/// Per-socket read/write timeout, so a peer that stops sending or
+/// stops reading cannot hold a handler thread past this window.
+const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CONNECTIONS: usize = 64;
+const MAX_REQUEST_HEAD_BYTES: usize = 64 * 1024;
 // Ten per-file caps per session: generous for a phone syncing a whole
 // batch, still a hard stop against filling the disk upload by upload.
 const SESSION_UPLOAD_CAP_BYTES: u64 = (MAX_UPLOAD as u64) * 10;
@@ -139,6 +144,9 @@ struct Inner {
     /// Upload bytes reserved by this session (see
     /// `reserve_upload_bytes`); reset on every start.
     upload_bytes: u64,
+    /// Open connection sockets of the running session, shut down on
+    /// stop or expiry so blocked reads and writes end immediately.
+    streams: Option<Arc<StreamRegistry>>,
     /// Small separate bound for handlers still proving the PIN:
     /// unauthenticated attempts queue here, never ahead of the
     /// authenticated handler slots.
@@ -159,6 +167,7 @@ impl Default for Inner {
             stop: None,
             generation: 0,
             upload_bytes: 0,
+            streams: None,
             preauth_gate: Arc::new(HandlerSemaphore::new(MAX_PREAUTH_HANDLERS)),
         }
     }
@@ -513,6 +522,9 @@ fn next_generation(current: u64) -> u64 {
 }
 
 fn expire_locked(g: &mut Inner) {
+    if let Some(streams) = g.streams.take() {
+        streams.shutdown_all();
+    }
     g.running = false;
     g.pin.clear();
     g.deadline = None;
@@ -737,39 +749,37 @@ pub fn start(shared: &LanShared, root: PathBuf, auto_stop: bool) -> Result<LanIn
     if g.running {
         return Ok(info_locked(&mut g));
     }
-    // Learn an ephemeral port from a throwaway std listener first
-    // (tiny_http does not expose its bound port). Another process
-    // may take the port between the probe and the real bind, so a
-    // failed bind retries with a fresh port a bounded number of
-    // times; the session only counts as running once a bind has
-    // actually succeeded. The server stays bound to all interfaces
-    // because phones reach it over the LAN; the advertised URLs
-    // list local addresses only, and the PIN plus the session
-    // deadline guard every endpoint.
-    let mut bound: Option<(Server, u16)> = None;
+    // Bind an ephemeral port on all interfaces, retrying a bounded
+    // number of times when another process takes the chosen port.
+    // The session only counts as running once a bind has actually
+    // succeeded. The server stays bound to all interfaces because
+    // phones reach it over the LAN; the advertised URLs list local
+    // addresses only, and the PIN plus the session deadline guard
+    // every endpoint.
+    let mut bound: Option<(TcpListener, u16)> = None;
     for _ in 0..8 {
-        let listener = std::net::TcpListener::bind(("0.0.0.0", 0))
-            .map_err(|e| format!("خطا در روشن کردن اشتراک‌گذاری: {e}"))?;
-        let port = listener
-            .local_addr()
-            .map(|a| a.port())
-            .map_err(|e| format!("خطا در روشن کردن اشتراک‌گذاری: {e}"))?;
-        drop(listener);
-        match Server::http(("0.0.0.0", port)) {
-            Ok(server) => {
-                bound = Some((server, port));
-                break;
-            }
+        let listener = match std::net::TcpListener::bind(("0.0.0.0", 0)) {
+            Ok(l) => l,
             Err(_) => continue,
+        };
+        let port = match listener.local_addr() {
+            Ok(addr) => addr.port(),
+            Err(_) => continue,
+        };
+        if listener.set_nonblocking(true).is_err() {
+            continue;
         }
+        bound = Some((listener, port));
+        break;
     }
-    let (server, port) = match bound {
+    let (listener, port) = match bound {
         Some(v) => v,
         None => {
             return Err("خطا در روشن کردن اشتراک‌گذاری: پورت آزاد پیدا نشد".to_string());
         }
     };
     let stop = Arc::new(AtomicBool::new(false));
+    let streams = Arc::new(StreamRegistry::default());
     g.generation = next_generation(g.generation);
     let generation = g.generation;
     g.running = true;
@@ -786,8 +796,9 @@ pub fn start(shared: &LanShared, root: PathBuf, auto_stop: bool) -> Result<LanIn
         None
     };
     g.stop = Some(stop.clone());
+    g.streams = Some(streams.clone());
     let inner = shared.inner.clone();
-    std::thread::spawn(move || serve_loop(server, inner, stop, generation));
+    std::thread::spawn(move || serve_loop(listener, inner, stop, generation, streams));
     Ok(info_locked(&mut g))
 }
 
@@ -799,6 +810,9 @@ pub fn stop(shared: &LanShared) -> LanInfo {
     let mut g = shared.inner.lock().unwrap();
     if let Some(flag) = &g.stop {
         flag.store(true, Ordering::SeqCst);
+    }
+    if let Some(streams) = g.streams.take() {
+        streams.shutdown_all();
     }
     g.running = false;
     g.pin.clear();
@@ -835,37 +849,453 @@ pub fn status(shared: &LanShared) -> LanInfo {
 }
 
 fn serve_loop(
-    server: Server,
+    listener: TcpListener,
     inner: Arc<Mutex<Inner>>,
     stop: Arc<AtomicBool>,
     generation: u64,
+    streams: Arc<StreamRegistry>,
 ) {
     let semaphore = Arc::new(HandlerSemaphore::new(MAX_HANDLERS));
+    let connections = Arc::new(HandlerSemaphore::new(MAX_CONNECTIONS));
     loop {
-        match server.recv_timeout(Duration::from_millis(200)) {
-            Ok(Some(req)) => {
+        if !session_live(&inner, &stop, generation) || stop.load(Ordering::SeqCst) {
+            break;
+        }
+        match listener.accept() {
+            Ok((stream, peer)) => {
                 if !session_live(&inner, &stop, generation) {
+                    let _ = stream.shutdown(Shutdown::Both);
                     break;
                 }
-                let Some(permit) = semaphore.acquire(&inner, &stop, generation) else {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
+                let Some(connection_permit) =
+                    connections.acquire(&inner, &stop, generation)
+                else {
+                    let _ = stream.shutdown(Shutdown::Both);
                     break;
+                };
+                let Some(stream_guard) = streams.register(&stream) else {
+                    let _ = stream.shutdown(Shutdown::Both);
+                    continue;
                 };
                 let inner2 = inner.clone();
                 let stop2 = stop.clone();
+                let handlers = semaphore.clone();
                 std::thread::spawn(move || {
-                    let _permit = permit;
-                    handle(req, inner2, stop2, generation);
+                    serve_connection(
+                        stream,
+                        peer,
+                        inner2,
+                        stop2,
+                        generation,
+                        handlers,
+                        stream_guard,
+                        connection_permit,
+                    );
                 });
             }
-            Ok(None) => {
-                if !session_live(&inner, &stop, generation) {
-                    break;
-                }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(20));
             }
-            Err(_) => break,
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
         }
-        if stop.load(Ordering::SeqCst) {
+    }
+}
+
+/// Live sockets of one sharing session. A stop or an expired deadline
+/// shuts every one down so handler threads stuck in a read or write
+/// return immediately instead of waiting out their socket timeout.
+#[derive(Default)]
+struct StreamRegistry {
+    next_id: AtomicU64,
+    streams: Mutex<HashMap<u64, TcpStream>>,
+}
+
+struct StreamGuard {
+    registry: Arc<StreamRegistry>,
+    id: u64,
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        if let Ok(mut streams) = self.registry.streams.lock() {
+            streams.remove(&self.id);
+        }
+    }
+}
+
+impl StreamRegistry {
+    fn register(self: &Arc<Self>, stream: &TcpStream) -> Option<StreamGuard> {
+        let clone = stream.try_clone().ok()?;
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        self.streams.lock().ok()?.insert(id, clone);
+        Some(StreamGuard {
+            registry: self.clone(),
+            id,
+        })
+    }
+
+    fn shutdown_all(&self) {
+        let taken: Vec<TcpStream> = match self.streams.lock() {
+            Ok(mut map) => map.drain().map(|(_, stream)| stream).collect(),
+            Err(_) => Vec::new(),
+        };
+        for stream in taken {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+fn serve_connection(
+    stream: TcpStream,
+    peer: SocketAddr,
+    inner: Arc<Mutex<Inner>>,
+    stop: Arc<AtomicBool>,
+    generation: u64,
+    handlers: Arc<HandlerSemaphore>,
+    _stream_guard: StreamGuard,
+    _connection_permit: HandlerPermit,
+) {
+    let mut stream = stream;
+    let mut pending: Vec<u8> = Vec::new();
+    loop {
+        if !session_live(&inner, &stop, generation) || stop.load(Ordering::SeqCst) {
             break;
+        }
+        let Some(head) = read_request_head(&mut stream, &mut pending) else {
+            break;
+        };
+        let Some(parsed) = parse_request_head(&head) else {
+            let _ = write_plain_error(&mut stream, 400, "Bad Request");
+            break;
+        };
+        let take = pending.len().min(parsed.body_len);
+        let body_prefix: Vec<u8> = pending.drain(..take).collect();
+        let Some(permit) = handlers.acquire(&inner, &stop, generation) else {
+            break;
+        };
+        let close_flag = Arc::new(AtomicBool::new(!parsed.keep_alive));
+        let req = Request {
+            method: parsed.method,
+            url: parsed.url,
+            headers: parsed.headers,
+            peer: Some(peer),
+            stream: match stream.try_clone() {
+                Ok(clone) => clone,
+                Err(_) => break,
+            },
+            buffer: body_prefix,
+            body_remaining: parsed.body_len.saturating_sub(take),
+            close_flag: close_flag.clone(),
+            responded: false,
+        };
+        handle(req, inner.clone(), stop.clone(), generation);
+        drop(permit);
+        if close_flag.load(Ordering::SeqCst) {
+            break;
+        }
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+fn find_header_end(bytes: &[u8]) -> Option<usize> {
+    bytes
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|pos| pos + 4)
+}
+
+fn read_request_head(stream: &mut TcpStream, pending: &mut Vec<u8>) -> Option<Vec<u8>> {
+    loop {
+        if let Some(end) = find_header_end(pending) {
+            let head = pending[..end].to_vec();
+            pending.drain(..end);
+            return Some(head);
+        }
+        if pending.len() > MAX_REQUEST_HEAD_BYTES {
+            return None;
+        }
+        let mut buf = [0u8; 4096];
+        match stream.read(&mut buf) {
+            Ok(0) => return None,
+            Ok(n) => pending.extend_from_slice(&buf[..n]),
+            Err(_) => return None,
+        }
+    }
+}
+
+struct ParsedHead {
+    method: Method,
+    url: String,
+    headers: Vec<Header>,
+    body_len: usize,
+    keep_alive: bool,
+}
+
+fn parse_request_head(head: &[u8]) -> Option<ParsedHead> {
+    let text = std::str::from_utf8(head).ok()?;
+    let mut lines = text.split("\r\n");
+    let request_line = lines.next()?;
+    let mut parts = request_line.split_whitespace();
+    let method_text = parts.next()?;
+    let target = parts.next()?;
+    let version = parts.next()?;
+    let method = match method_text {
+        "GET" => Method::Get,
+        "POST" => Method::Post,
+        _ => Method::Other,
+    };
+    let mut headers: Vec<Header> = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line.split_once(':')?;
+        let header = Header {
+            field: name.trim().to_string(),
+            value: value.trim().to_string(),
+        };
+        if header.field.is_empty()
+            || header.field.contains(['\r', '\n'])
+            || header.value.contains(['\r', '\n'])
+        {
+            return None;
+        }
+        headers.push(header);
+    }
+    let header_value = |name: &str| -> Option<String> {
+        headers
+            .iter()
+            .find(|h| h.field.eq_ignore_ascii_case(name))
+            .map(|h| h.value.clone())
+    };
+    let body_len = match header_value("Content-Length") {
+        Some(raw) => raw.trim().parse::<usize>().ok()?,
+        None => 0,
+    };
+    let connection = header_value("Connection")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let keep_alive = if version == "HTTP/1.1" {
+        !connection.split(',').any(|token| token.trim() == "close")
+    } else {
+        connection.split(',').any(|token| token.trim() == "keep-alive")
+    };
+    Some(ParsedHead {
+        method,
+        url: target.to_string(),
+        headers,
+        body_len,
+        keep_alive,
+    })
+}
+
+fn write_plain_error(stream: &mut TcpStream, status: u16, reason: &str) -> std::io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Method {
+    Get,
+    Post,
+    Other,
+}
+
+#[derive(Clone, Debug)]
+struct Header {
+    field: String,
+    value: String,
+}
+
+impl Header {
+    fn from_bytes(name: &[u8], value: &[u8]) -> Result<Header, ()> {
+        let field = std::str::from_utf8(name).map_err(|_| ())?.trim().to_string();
+        let value = std::str::from_utf8(value).map_err(|_| ())?.trim().to_string();
+        if field.is_empty()
+            || field.contains(['\r', '\n', ':'])
+            || value.contains(['\r', '\n'])
+        {
+            return Err(());
+        }
+        Ok(Header { field, value })
+    }
+}
+
+enum ResponseBody {
+    Bytes(Vec<u8>),
+    Reader(Box<dyn Read + Send>),
+}
+
+struct Response {
+    status_code: u16,
+    headers: Vec<Header>,
+    body: ResponseBody,
+    data_len: usize,
+}
+
+impl Response {
+    fn empty(status: u16) -> Response {
+        Response {
+            status_code: status,
+            headers: Vec::new(),
+            body: ResponseBody::Bytes(Vec::new()),
+            data_len: 0,
+        }
+    }
+
+    fn from_data(data: Vec<u8>) -> Response {
+        let len = data.len();
+        Response {
+            status_code: 200,
+            headers: Vec::new(),
+            body: ResponseBody::Bytes(data),
+            data_len: len,
+        }
+    }
+
+    fn with_status_code(mut self, code: u16) -> Response {
+        self.status_code = code;
+        self
+    }
+
+    fn with_header(mut self, header: Header) -> Response {
+        self.headers.push(header);
+        self
+    }
+
+    fn with_data<R: Read + Send + 'static>(mut self, reader: R, len: Option<usize>) -> Response {
+        self.data_len = len.unwrap_or(0);
+        self.body = ResponseBody::Reader(Box::new(reader));
+        self
+    }
+}
+
+fn status_reason(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        206 => "Partial Content",
+        400 => "Bad Request",
+        404 => "Not Found",
+        408 => "Request Timeout",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        507 => "Insufficient Storage",
+        _ => "OK",
+    }
+}
+
+struct Request {
+    method: Method,
+    url: String,
+    headers: Vec<Header>,
+    peer: Option<SocketAddr>,
+    stream: TcpStream,
+    buffer: Vec<u8>,
+    body_remaining: usize,
+    close_flag: Arc<AtomicBool>,
+    responded: bool,
+}
+
+impl Request {
+    fn url(&self) -> &str {
+        &self.url
+    }
+
+    fn method(&self) -> Method {
+        self.method
+    }
+
+    fn headers(&self) -> &[Header] {
+        &self.headers
+    }
+
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        self.peer
+    }
+
+    fn as_reader(&mut self) -> &mut dyn Read {
+        self
+    }
+
+    fn respond(mut self, resp: Response) -> std::io::Result<()> {
+        if self.body_remaining > 0 {
+            // Unread request body would make the next request on
+            // this connection unparseable: close after replying.
+            self.close_flag.store(true, Ordering::SeqCst);
+        }
+        let keep_alive = !self.close_flag.load(Ordering::SeqCst);
+        let has_length = resp
+            .headers
+            .iter()
+            .any(|h| h.field.eq_ignore_ascii_case("Content-Length"));
+        let mut head = format!(
+            "HTTP/1.1 {} {}\r\n",
+            resp.status_code,
+            status_reason(resp.status_code)
+        );
+        if !has_length {
+            head.push_str(&format!("Content-Length: {}\r\n", resp.data_len));
+        }
+        for header in &resp.headers {
+            head.push_str(&format!("{}: {}\r\n", header.field, header.value));
+        }
+        head.push_str(if keep_alive {
+            "Connection: keep-alive\r\n\r\n"
+        } else {
+            "Connection: close\r\n\r\n"
+        });
+        self.stream.write_all(head.as_bytes())?;
+        match resp.body {
+            ResponseBody::Bytes(bytes) => {
+                self.stream.write_all(&bytes)?;
+            }
+            ResponseBody::Reader(mut reader) => {
+                let mut limited = reader.by_ref().take(resp.data_len as u64);
+                std::io::copy(&mut limited, &mut self.stream)?;
+            }
+        }
+        self.stream.flush()?;
+        self.responded = true;
+        Ok(())
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        if !self.responded || self.body_remaining > 0 {
+            self.close_flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Read for Request {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.body_remaining == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let limit = buf.len().min(self.body_remaining);
+        if !self.buffer.is_empty() {
+            let take = self.buffer.len().min(limit);
+            buf[..take].copy_from_slice(&self.buffer[..take]);
+            self.buffer.drain(..take);
+            self.body_remaining -= take;
+            return Ok(take);
+        }
+        match self.stream.read(&mut buf[..limit]) {
+            Ok(0) => Ok(0),
+            Ok(n) => {
+                self.body_remaining -= n;
+                Ok(n)
+            }
+            Err(e) => Err(e),
         }
     }
 }
@@ -1543,7 +1973,7 @@ fn pct_encode_segment(text: &str) -> String {
     out
 }
 
-fn apply_headers<R: Read>(mut resp: Response<R>, headers: Vec<Header>) -> Response<R> {
+fn apply_headers(mut resp: Response, headers: Vec<Header>) -> Response {
     for h in headers {
         resp = resp.with_header(h);
     }
@@ -3530,4 +3960,39 @@ mod tests {
         assert_eq!(subject_id, None, "the overlong record stored nothing");
         let _ = std::fs::remove_dir_all(&base);
     }
+    #[test]
+    fn stopping_sharing_closes_a_stalled_connection() {
+        let base = std::env::temp_dir().join(format!(
+            "darspack-lanstall-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("library");
+        let shared = LanShared::default();
+        let info = start(&shared, root.clone(), true).unwrap();
+        // A peer that sends headers and part of a body then stalls
+        // must not keep its connection open after the session stops.
+        let mut stream = TcpStream::connect(("127.0.0.1", info.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let request = format!(
+            "POST /api/upload?pin={}&name=stall.txt HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n\r\npartial",
+            info.pin
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        let started = Instant::now();
+        let _ = stop(&shared);
+        let mut buf = [0u8; 64];
+        let _ = stream.read(&mut buf);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stop did not close the stalled connection: {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
 }

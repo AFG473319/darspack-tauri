@@ -189,7 +189,7 @@ syncing is reserved for the backup snapshot. Export, backup, and
 
 ### LAN sharing and phone sync
 
-`lan.rs` — a tiny_http server bound only while sharing is on,
+`lan.rs` — a small `std::net` HTTP server bound only while sharing is on,
 per-session 6-digit PIN (from the OS random source) with
 per-address and session-wide failure budgets, optional 30-minute
 auto-stop (armed by default, can be turned off for the session
