@@ -89,6 +89,8 @@ const MAX_EXPORT_FILE_IDS: usize = 100_000;
 const MAX_TAGS_PER_FILE: usize = 128;
 const MAX_IMPORT_SOURCE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_META_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_TRASH_HASH_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_DUPLICATE_NAME_CHARS: usize = 512;
 
 // --- small helpers -------------------------------------------------------------
 
@@ -343,8 +345,9 @@ fn path_is_symlink(path: &Path) -> bool {
 /// server use: a missing folder or catalog refuses, a symlinked
 /// catalog refuses, and the expected columns are validated.
 fn open_existing_catalog(root: &Path) -> Result<Connection, String> {
+    let has_catalog = root.join("catalog.db").is_file();
     let lib = Library::open_existing_readwrite_at(root).map_err(|e| {
-        if root.is_dir() {
+        if has_catalog && root.is_dir() {
             e
         } else {
             missing_library_error(root)
@@ -362,6 +365,10 @@ fn open_existing_catalog(root: &Path) -> Result<Connection, String> {
 /// Read a small text file with a hard byte cap. A file over the
 /// cap, or one that is not valid UTF-8 text, reads as absent.
 fn read_text_file_capped(path: &Path, cap: u64) -> Option<String> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
     let mut file = std::fs::File::open(path).ok()?;
     let mut text = String::new();
     if std::io::Read::by_ref(&mut file).take(cap + 1).read_to_string(&mut text).is_err() {
@@ -373,27 +380,54 @@ fn read_text_file_capped(path: &Path, cap: u64) -> Option<String> {
     Some(text)
 }
 
+fn dir_is_plain(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|md| md.is_dir() && !md.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn trash_meta_sha(value: &Value) -> Option<String> {
+    let sha = value
+        .get("sha256")
+        .and_then(|v| v.as_str())?
+        .trim()
+        .to_lowercase();
+    if sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(sha)
+    } else {
+        None
+    }
+}
+
 fn trash_entry_sha256(library_root: &Path, trash_name: &str) -> Option<String> {
     if !is_plain_stored_name(trash_name) {
         return None;
     }
-    let trash_path = library_root
-        .join("files")
-        .join(".trash")
-        .join(trash_name);
-    if let Ok(sha) = hash_file(&trash_path) {
-        return Some(sha);
+    let files_dir = library_root.join("files");
+    let meta_dir = files_dir.join(".trash_meta");
+    if dir_is_plain(&files_dir) && dir_is_plain(&meta_dir) {
+        let meta_path = meta_dir.join(format!("{trash_name}.json"));
+        if let Some(text) = read_text_file_capped(&meta_path, MAX_META_FILE_BYTES) {
+            if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                if let Some(sha) = trash_meta_sha(&value) {
+                    return Some(sha);
+                }
+            }
+        }
     }
-    let meta_path = library_root
-        .join("files")
-        .join(".trash_meta")
-        .join(format!("{trash_name}.json"));
-    let text = read_text_file_capped(&meta_path, MAX_META_FILE_BYTES)?;
-    let value: Value = serde_json::from_str(&text).ok()?;
-    value
-        .get("sha256")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_lowercase())
+    let trash_dir = files_dir.join(".trash");
+    if dir_is_plain(&files_dir) && dir_is_plain(&trash_dir) {
+        let trash_path = trash_dir.join(trash_name);
+        if let Ok(md) = std::fs::symlink_metadata(&trash_path) {
+            if md.is_file()
+                && !md.file_type().is_symlink()
+                && md.len() <= MAX_TRASH_HASH_BYTES
+            {
+                return hash_file(&trash_path).ok();
+            }
+        }
+    }
+    None
 }
 
 /// One owned path component, so a symbolic-link target can be
@@ -926,7 +960,10 @@ fn decode_capped_text(raw: &[u8], capped: bool) -> String {
 }
 
 fn extract_preview(path: &Path, max_chars: usize) -> String {
-    if !path.is_file() {
+    let regular = std::fs::symlink_metadata(path)
+        .map(|md| md.is_file() && !md.file_type().is_symlink())
+        .unwrap_or(false);
+    if !regular {
         return format!("[Error: File not found: {}]", path.display());
     }
     let suffix = path
@@ -1675,8 +1712,12 @@ impl McpServer {
         }
         let lib = self.lib();
         let entries = lib.list_trash();
-        let meta_dir = self.files_dir().join(".trash_meta");
-        let trash_dir = self.files_dir().join(".trash");
+        let files_dir = self.files_dir();
+        let meta_dir = files_dir.join(".trash_meta");
+        let trash_dir = files_dir.join(".trash");
+        let files_plain = dir_is_plain(&files_dir);
+        let meta_plain = files_plain && dir_is_plain(&meta_dir);
+        let trash_plain = files_plain && dir_is_plain(&trash_dir);
         let mut items: Vec<Value> = Vec::new();
         let mut truncated = false;
         for entry in &entries {
@@ -1688,21 +1729,36 @@ impl McpServer {
                 continue;
             }
             let meta_path = meta_dir.join(format!("{}.json", entry.trash_name));
-            let meta: Value = read_text_file_capped(&meta_path, MAX_META_FILE_BYTES)
-                .and_then(|t| serde_json::from_str(&t).ok())
-                .unwrap_or_else(|| json!({}));
-            let sha: Option<String> = trash_entry_sha256(&self.root, &entry.trash_name)
-                .or_else(|| meta.get("sha256").and_then(|s| s.as_str()).map(str::to_string));
+            let meta: Value = if meta_plain {
+                read_text_file_capped(&meta_path, MAX_META_FILE_BYTES)
+                    .and_then(|t| serde_json::from_str(&t).ok())
+                    .unwrap_or_else(|| json!({}))
+            } else {
+                json!({})
+            };
+            let sha: Option<String> = trash_meta_sha(&meta)
+                .or_else(|| trash_entry_sha256(&self.root, &entry.trash_name));
             let deleted_at = match &entry.deleted_at {
                 Some(d) if !d.is_empty() => d.clone(),
-                _ => std::fs::metadata(trash_dir.join(&entry.trash_name))
-                    .and_then(|m| m.modified())
-                    .map(|t| {
-                        chrono::DateTime::<chrono::Local>::from(t)
-                            .format("%Y-%m-%dT%H:%M:%S")
-                            .to_string()
-                    })
-                    .unwrap_or_default(),
+                _ => {
+                    let path = trash_dir.join(&entry.trash_name);
+                    let regular = trash_plain
+                        && std::fs::symlink_metadata(&path)
+                            .map(|md| md.is_file() && !md.file_type().is_symlink())
+                            .unwrap_or(false);
+                    if !regular {
+                        String::new()
+                    } else {
+                        std::fs::metadata(&path)
+                            .and_then(|m| m.modified())
+                            .map(|t| {
+                                chrono::DateTime::<chrono::Local>::from(t)
+                                    .format("%Y-%m-%dT%H:%M:%S")
+                                    .to_string()
+                            })
+                            .unwrap_or_default()
+                    }
+                }
             };
             let get_meta = |key: &str| meta.get(key).cloned().unwrap_or(Value::Null);
             items.push(json!({
@@ -1839,12 +1895,21 @@ impl McpServer {
 
     fn tool_check_duplicates(&mut self) -> Result<Value, String> {
         let conn = self.read_conn()?;
+        let clamp_name = |name: &str| -> String {
+            if name.chars().count() <= MAX_DUPLICATE_NAME_CHARS {
+                name.to_string()
+            } else {
+                let mut out: String = name.chars().take(MAX_DUPLICATE_NAME_CHARS).collect();
+                out.push('…');
+                out
+            }
+        };
         let serialize = |rows: &[(i64, String, i64, String, String)]| -> Vec<Value> {
             rows.iter()
                 .map(|(id, name, size, sha, imported)| {
                     json!({
                         "id": id,
-                        "original_name": name,
+                        "original_name": clamp_name(name),
                         "size_bytes": size,
                         "sha256": sha,
                         "imported_at": imported,
@@ -2015,10 +2080,24 @@ impl McpServer {
         if let Err(e) = check_destination_absent(&out_path) {
             return Ok(err_obj(&e));
         }
-        // Validate the library and open the catalog before creating any
-        // destination folder: a refused call must leave no directories.
+        // Validate the library and every requested id before creating
+        // any destination folder: a refused call leaves no directories.
         let files_dir = self.files_dir();
         let conn = self.conn()?;
+        for id in &file_ids {
+            let found: bool = conn
+                .query_row(
+                    "SELECT 1 FROM files WHERE id = ?1",
+                    params![id],
+                    |_| Ok(true),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+                .unwrap_or(false);
+            if !found {
+                return Ok(err_obj(&format!("File with id {id} not found")));
+            }
+        }
         if let Some(parent) = out_path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
