@@ -2376,12 +2376,12 @@ impl Library {
                 else {
                     failed.push(BatchFailure {
                         name: format!("#{id}"),
-                        message: "?????? ???? ???".to_string(),
+                        message: "فایل پیدا نشد".to_string(),
                     });
                     continue;
                 };
                 if !is_plain_stored_name(&stored_name) {
-                    return Err(format!("??? ????????? ??????? ???: {original_name}"));
+                    return Err(format!("نام ذخیره‌شده نامعتبر است: {original_name}"));
                 }
 
                 let src_path = files_dir.join(&stored_name);
@@ -2519,7 +2519,7 @@ impl Library {
                                     claim_move_no_overwrite(&item.trash_path, &item.src_path)
                                 {
                                     failure = Some(format!(
-                                        "{e}: ????????? ???? ?? ???????? ?????? ???: {back}"
+                                        "{e}: بازگردانی فایل به کتابخانه ممکن نشد: {back}"
                                     ));
                                 } else {
                                     failure = Some(e);
@@ -2534,7 +2534,7 @@ impl Library {
                         if e.kind() != std::io::ErrorKind::NotFound {
                             let previous = failure.take().unwrap_or_default();
                             failure = Some(format!(
-                                "{previous}: ??? ???? ???????? ????? ?????? ???: {}",
+                                "{previous}: حذف شناسنامه‌ی زباله ممکن نشد: {}",
                                 err_text(e)
                             ));
                         }
@@ -2591,7 +2591,7 @@ impl Library {
             })();
             let final_message = match result {
                 Ok(()) => message,
-                Err(e) => format!("{message}: ????????? ????? ?????? ?????? ???: {e}"),
+                Err(e) => format!("{message}: بازگردانی ردیف فایل ممکن نشد: {e}"),
             };
             failed.push(BatchFailure {
                 name: item.display_name,
@@ -2637,7 +2637,7 @@ impl Library {
             let Ok(text) = read_text_capped(&sidecar_path, MAX_SIDECAR_BYTES) else {
                 failed.push(BatchFailure {
                     name: name.clone(),
-                    message: "???? ???????? ????? ???? ??? ?? ??????? ???".to_string(),
+                    message: "فایل شناسنامه‌ی زباله پیدا نشد یا خوانده نشد".to_string(),
                 });
                 continue;
             };
@@ -2655,7 +2655,7 @@ impl Library {
             if !regular {
                 failed.push(BatchFailure {
                     name: name.clone(),
-                    message: "???? ????? ???? ???".to_string(),
+                    message: "فایل زباله پیدا نشد".to_string(),
                 });
                 continue;
             }
@@ -2864,7 +2864,7 @@ impl Library {
                 failed.push(BatchFailure {
                     name: item.trash_name.clone(),
                     message: match undo_msg {
-                        Some(m) => format!("{e}: ????????? ???? ?? ???????? ?????? ???: {m}"),
+                        Some(m) => format!("{e}: بازگردانی فایل به کتابخانه ممکن نشد: {m}"),
                         None => e,
                     },
                 });
