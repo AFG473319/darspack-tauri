@@ -38,7 +38,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Request, Response, Server};
 
@@ -270,13 +270,102 @@ impl LiveGate {
 /// session underneath a commit that is already landing, and a
 /// commit cannot land in a session that has already ended. Lock
 /// order is always this lock first, then the inner mutex.
-static COMMIT_LOCK: RwLock<()> = RwLock::new(());
+struct CommitLockState {
+    readers: usize,
+    writer: bool,
+}
 
-fn lock_commit_write() -> RwLockWriteGuard<'static, ()> {
-    match COMMIT_LOCK.write() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
+/// Small reader-preferring gate used to keep session commits and
+/// session end/start mutually exclusive. A read permit is `Send` and
+/// owns no borrow, so it can travel inside `CommitGate::hold`'s
+/// boxed guard across threads.
+struct CommitLock {
+    state: Mutex<CommitLockState>,
+    wake: Condvar,
+}
+
+impl CommitLock {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(CommitLockState {
+                readers: 0,
+                writer: false,
+            }),
+            wake: Condvar::new(),
+        }
     }
+
+    fn read(&self) -> CommitReadPermit {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while state.writer {
+            state = self
+                .wake
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        state.readers += 1;
+        CommitReadPermit
+    }
+
+    fn write(&self) -> CommitWritePermit {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while state.writer || state.readers > 0 {
+            state = self
+                .wake
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        state.writer = true;
+        CommitWritePermit
+    }
+
+    fn release_read(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.readers -= 1;
+        if state.readers == 0 {
+            self.wake.notify_all();
+        }
+    }
+
+    fn release_write(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.writer = false;
+        self.wake.notify_all();
+    }
+}
+
+struct CommitReadPermit;
+
+impl Drop for CommitReadPermit {
+    fn drop(&mut self) {
+        COMMIT_LOCK.release_read();
+    }
+}
+
+struct CommitWritePermit;
+
+impl Drop for CommitWritePermit {
+    fn drop(&mut self) {
+        COMMIT_LOCK.release_write();
+    }
+}
+
+static COMMIT_LOCK: CommitLock = CommitLock::new();
+
+fn lock_commit_write() -> CommitWritePermit {
+    COMMIT_LOCK.write()
 }
 
 impl CommitGate for LiveGate {
@@ -288,10 +377,7 @@ impl CommitGate for LiveGate {
     /// side until dropped, so the caller holds it across the
     /// commit it guards; `None` means nothing may commit.
     fn hold(&self) -> Option<Box<dyn Send + '_>> {
-        let read = match COMMIT_LOCK.read() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let read = COMMIT_LOCK.read();
         if self.stop.load(Ordering::SeqCst) {
             return None;
         }
@@ -2732,7 +2818,7 @@ mod tests {
         // concurrent listing would. The refresh below works from
         // the older snapshot (available) and must land on the same
         // cleared flag, not restore the stale one.
-        let mut other = lib.connect().unwrap();
+        let other = lib.connect().unwrap();
         other
             .execute(
                 "UPDATE files SET available = 0 WHERE id = ?1",
