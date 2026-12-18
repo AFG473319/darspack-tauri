@@ -203,7 +203,7 @@ pub fn connect(db_path: &Path) -> Result<Connection, String> {
     let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
     check_schema_version(&conn)?;
     conn.execute_batch(
-        "PRAGMA journal_mode=WAL;\nPRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;",
+        "PRAGMA journal_mode=WAL;\nPRAGMA synchronous=FULL;\nPRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;",
     )
     .map_err(|e| e.to_string())?;
     Ok(conn)
@@ -230,7 +230,9 @@ pub fn open_existing_readwrite(db_path: &Path) -> Result<Connection, String> {
     )
     .map_err(|e| e.to_string())?;
     check_schema_version(&conn)?;
-    conn.execute_batch("PRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;")
+    conn.execute_batch(
+        "PRAGMA synchronous=FULL;\nPRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;",
+    )
         .map_err(|e| e.to_string())?;
     Ok(conn)
 }

@@ -582,7 +582,14 @@ impl AppSettings {
         std::fs::rename(&tmp_path, config_dir.join("settings.json")).map_err(|e| {
             let _ = std::fs::remove_file(&tmp_path);
             format!("خطا در ذخیره تنظیمات: {e}")
-        })
+        }?;
+        // Flush the directory entry where directory handles can be
+        // synced; platforms that refuse them skip this step.
+        if let Ok(dir) = std::fs::File::open(config_dir) {
+            dir.sync_all()
+                .map_err(|e| format!("خطا در ذخیره تنطیمات: {e}"))?;
+        }
+        Ok(())
     }
 
     /// The folder the app should open: the user's override when set,

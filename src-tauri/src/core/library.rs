@@ -1031,7 +1031,7 @@ impl Library {
                 let tmp_path = import_temp_path(&files_dir);
                 created.push(tmp_path.clone());
                 std::fs::write(&tmp_path, spec.content).map_err(err_text)?;
-                let _ = sync_file_and_parent(&tmp_path);
+                sync_file_and_parent(&tmp_path)?;
                 let sha = sha256_hex(spec.content.as_bytes());
                 let size = spec.content.len() as i64;
 
@@ -1085,7 +1085,7 @@ impl Library {
                 // track it only once this attempt owns it.
                 claim_move_no_overwrite(&tmp_path, &dest_path)?;
                 created.push(dest_path.clone());
-                let _ = sync_file_and_parent(&dest_path);
+                sync_file_and_parent(&dest_path)?;
                 let updated = tx
                     .execute(
                         "UPDATE files SET stored_name = ?1 WHERE id = ?2 \
@@ -1164,8 +1164,14 @@ impl Library {
                     // Corrupt or unreadable sidecar: surface the
                     // entry from the file name alone.
                     let size_bytes = if is_plain_stored_name(&trash_name) {
-                        std::fs::metadata(trash_dir.join(&trash_name))
-                            .map(|md| md.len() as i64)
+                        std::fs::symlink_metadata(trash_dir.join(&trash_name))
+                            .map(|md| {
+                                if md.is_file() && !md.file_type().is_symlink() {
+                                    md.len() as i64
+                                } else {
+                                    0
+                                }
+                            })
                             .unwrap_or(0)
                     } else {
                         0
@@ -1192,8 +1198,10 @@ impl Library {
                     .and_then(|x| x.as_i64())
                     .unwrap_or(0);
                 if size_bytes == 0 && is_plain_stored_name(&trash_name) {
-                    if let Ok(md) = std::fs::metadata(trash_dir.join(&trash_name)) {
-                        size_bytes = md.len() as i64;
+                    if let Ok(md) = std::fs::symlink_metadata(trash_dir.join(&trash_name)) {
+                        if md.is_file() && !md.file_type().is_symlink() {
+                            size_bytes = md.len() as i64;
+                        }
                     }
                 }
                 entries.push(TrashEntry {
@@ -1222,14 +1230,13 @@ impl Library {
                 {
                     continue;
                 }
-                let is_file = item
-                    .file_type()
-                    .map(|ft| ft.is_file())
-                    .unwrap_or_else(|_| item.path().is_file());
+                let is_file = std::fs::symlink_metadata(item.path())
+                    .map(|md| md.is_file() && !md.file_type().is_symlink())
+                    .unwrap_or(false);
                 if !is_file {
                     continue;
                 }
-                let size_bytes = std::fs::metadata(item.path())
+                let size_bytes = std::fs::symlink_metadata(item.path())
                     .map(|md| md.len() as i64)
                     .unwrap_or(0);
                 entries.push(TrashEntry {
@@ -1422,11 +1429,20 @@ pub(crate) fn sync_file_and_parent(path: &Path) -> Result<(), String> {
         file.sync_all().map_err(err_text)?;
     }
     if let Some(parent) = path.parent() {
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
+        sync_dir(parent)?;
     }
     Ok(())
+}
+
+/// Flush a directory entry change where the platform lets a directory
+/// be opened as a file; platforms that refuse directory handles skip
+/// this step instead of failing an already completed operation.
+fn sync_dir(path: &Path) -> Result<(), String> {
+    match std::fs::File::open(path) {
+        Ok(dir) => dir.sync_all().map_err(err_text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Ok(()),
+    }
 }
 
 /// Move `src` to `dest` claiming the destination without ever
@@ -1469,12 +1485,18 @@ fn write_sidecar_atomic_claim(dest: &Path, text: &str) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err_text(e));
     }
-    let _ = sync_file_and_parent(&tmp_path);
+    if let Err(e) = sync_file_and_parent(&tmp_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
     match claim_move_no_overwrite(&tmp_path, dest) {
-        Ok(()) => {
-            let _ = sync_file_and_parent(dest);
-            Ok(())
-        }
+        Ok(()) => match sync_file_and_parent(dest) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(dest);
+                Err(e)
+            }
+        },
         Err(e) => {
             let _ = std::fs::remove_file(&tmp_path);
             Err(e)
@@ -2998,6 +3020,11 @@ impl Library {
                 &mut removed,
                 &mut failure,
             );
+            if failure.is_none() && removed {
+                if let Err(e) = sync_dir(&trash_dir).and_then(|_| sync_dir(&meta_dir)) {
+                    failure = Some(e);
+                }
+            }
             match failure {
                 Some(message) => outcome.failed.push(BatchFailure {
                     name: name.clone(),
@@ -3449,10 +3476,10 @@ fn copy_tree_files(
                 if src_len_after != src_len || tmp_len != src_len {
                     return Err("بررسی ناموفق بود: محتوای مبدأ هنگام جابه‌جایی تغییر کرد".to_string());
                 }
-                let _ = sync_file_and_parent(&tmp_path);
+                sync_file_and_parent(&tmp_path)?;
                 claim_move_no_overwrite(&tmp_path, &target)?;
                 created.push(target.clone());
-                let _ = sync_file_and_parent(&target);
+                sync_file_and_parent(&target)?;
                 *count += 1;
             }
         }
@@ -3675,7 +3702,10 @@ pub fn relocate_to(src: &Library, dest: &Path) -> Result<PathBuf, String> {
             cleanup_partial_dest(&dest_root, &created);
             return Err(err_text(e));
         }
-        let _ = sync_file_and_parent(&tmp_path);
+        if let Err(e) = sync_file_and_parent(&tmp_path) {
+            cleanup_partial_dest(&dest_root, &created);
+            return Err(e);
+        }
         let src_len_now = std::fs::metadata(&src_path).map(|m| m.len()).ok();
         let tmp_len_now = std::fs::metadata(&tmp_path).map(|m| m.len()).ok();
         let verified = hash_file(&tmp_path).ok().as_deref() == Some(expected_sha.as_str())
@@ -3691,7 +3721,10 @@ pub fn relocate_to(src: &Library, dest: &Path) -> Result<PathBuf, String> {
             return Err(e);
         }
         created.push(dst_path.clone());
-        let _ = sync_file_and_parent(&dst_path);
+        if let Err(e) = sync_file_and_parent(&dst_path) {
+            cleanup_partial_dest(&dest_root, &created);
+            return Err(e);
+        }
     }
 
     // The trash folders travel too, or deleted files would silently
@@ -3731,7 +3764,10 @@ pub fn relocate_to(src: &Library, dest: &Path) -> Result<PathBuf, String> {
                 cleanup_partial_dest(&dest_root, &created);
                 return Err(err_text(e));
             }
-            let _ = sync_file_and_parent(&tmp_path);
+            if let Err(e) = sync_file_and_parent(&tmp_path) {
+                cleanup_partial_dest(&dest_root, &created);
+                return Err(e);
+            }
             let verified = hash_file(&tmp_path).ok().as_deref()
                 == Some(src_hash_before.as_str())
                 && hash_file(&src_path).ok().as_deref()
@@ -3746,7 +3782,10 @@ pub fn relocate_to(src: &Library, dest: &Path) -> Result<PathBuf, String> {
                 return Err(e);
             }
             created.push(dst_path);
-            let _ = sync_file_and_parent(&dest_root.join(name));
+            if let Err(e) = sync_file_and_parent(&dest_root.join(name)) {
+                cleanup_partial_dest(&dest_root, &created);
+                return Err(e);
+            }
             feedback_sizes.push((name, size));
         }
     }
@@ -3761,7 +3800,10 @@ pub fn relocate_to(src: &Library, dest: &Path) -> Result<PathBuf, String> {
         return Err(e);
     }
     created.push(dest_catalog.clone());
-    let _ = sync_file_and_parent(&dest_catalog);
+    if let Err(e) = sync_file_and_parent(&dest_catalog) {
+        cleanup_partial_dest(&dest_root, &created);
+        return Err(e);
+    }
 
     // Verify the destination as an independent library: reopen it,
     // compare its rows with the snapshot's, hash every file again,
