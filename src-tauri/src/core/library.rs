@@ -4714,6 +4714,7 @@ mod tests {
         // sidecar write fail after its file move.
         use std::os::unix::fs::PermissionsExt;
         let meta_dir = dir.join("files/.trash_meta");
+        std::fs::create_dir_all(&meta_dir).unwrap();
         let original_mode = std::fs::metadata(&meta_dir).unwrap().permissions();
         std::fs::set_permissions(&meta_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
 
