@@ -38,12 +38,12 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::core::db;
-use crate::core::library::{is_plain_stored_name, Library};
+use crate::core::library::{is_plain_stored_name, CommitGate, Library};
 use crate::core::normalize::{latin_digits, match_key};
 use crate::core::search;
 use crate::core::sync::{self, SyncMeta};
@@ -78,7 +78,20 @@ const BLOCKED_UPLOAD_EXTS: &[&str] = &[
     ".msm", ".apk", ".appx", ".appxbundle", ".msix", ".msixbundle", ".gadget", ".jar", ".py",
     ".pyw", ".pyc", ".sh", ".bash", ".zsh", ".pl", ".rb", ".php", ".reg", ".inf", ".lnk",
     ".pif", ".application", ".scf", ".sct", ".html", ".htm", ".xhtml", ".svg", ".xml", ".swf",
+    ".url", ".webloc", ".desktop", ".msc", ".chm", ".jnlp", ".appref-ms",
 ];
+
+/// Longest sender name an upload may carry, matching the bound
+/// the catalog applies to stored original names.
+const MAX_UPLOAD_NAME_CHARS: usize = 500;
+
+/// Content policy for every response this server sends. The
+/// built-in page needs its inline script and style; nothing may
+/// load from elsewhere, embed, or navigate the top frame away.
+const LAN_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; \
+style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src 'self'; \
+font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; \
+frame-ancestors 'none'";
 
 // Extensions served inline (the phone browser shows them in place),
 // with a fixed Content-Type — never guessed from thelocal registry.
@@ -247,6 +260,96 @@ impl LiveGate {
 
     fn is_live(&self) -> bool {
         session_live(&self.inner, &self.stop, self.generation)
+    }
+}
+
+/// Serializes commit points against sharing start/stop. A handler
+/// that is about to commit holds the read side (through the
+/// commit permit below); `start` and `stop` take the write side
+/// before touching the shared state, so a stop cannot flip the
+/// session underneath a commit that is already landing, and a
+/// commit cannot land in a session that has already ended. Lock
+/// order is always this lock first, then the inner mutex.
+static COMMIT_LOCK: RwLock<()> = RwLock::new(());
+
+fn lock_commit_write() -> RwLockWriteGuard<'static, ()> {
+    match COMMIT_LOCK.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+impl CommitGate for LiveGate {
+    /// Take the read side of the commit lock, then verify under
+    /// the inner mutex that this gate's own sharing session is
+    /// still running, current, and inside its deadline (ending
+    /// it in place when the deadline has passed, exactly as the
+    /// liveness check does). The returned permit keeps the read
+    /// side until dropped, so the caller holds it across the
+    /// commit it guards; `None` means nothing may commit.
+    fn hold(&self) -> Option<Box<dyn Send + '_>> {
+        let read = match COMMIT_LOCK.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if self.stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        let mut g = self.inner.lock().unwrap();
+        if !g.running || g.generation != self.generation {
+            return None;
+        }
+        if expire_if_passed(&mut g) {
+            return None;
+        }
+        Some(Box::new(read))
+    }
+}
+
+/// Everything one accepted request may use from the sharing
+/// state, captured in a single lock acquisition at accept time:
+/// the PIN it must prove, the library root it serves, the
+/// generation it belongs to, and the shared bookkeeping handles.
+/// A handler therefore keeps addressing its own session even if
+/// sharing stops and starts again on the same port meanwhile —
+/// and refuses to validate at all once its generation is stale.
+struct HandlerSnapshot {
+    pin: String,
+    root: PathBuf,
+    generation: u64,
+    inner: Arc<Mutex<Inner>>,
+    preauth_gate: Arc<HandlerSemaphore>,
+}
+
+fn handler_snapshot(gate: &LiveGate) -> Option<HandlerSnapshot> {
+    if gate.stop.load(Ordering::SeqCst) {
+        return None;
+    }
+    let mut g = gate.inner.lock().unwrap();
+    if !g.running || g.generation != gate.generation {
+        return None;
+    }
+    if expire_if_passed(&mut g) {
+        return None;
+    }
+    Some(HandlerSnapshot {
+        pin: g.pin.clone(),
+        root: g.root.clone(),
+        generation: g.generation,
+        inner: gate.inner.clone(),
+        preauth_gate: g.preauth_gate.clone(),
+    })
+}
+
+#[cfg(test)]
+fn test_snapshot(inner: &Arc<Mutex<Inner>>) -> HandlerSnapshot {
+    let g = inner.lock().unwrap();
+    HandlerSnapshot {
+        pin: g.pin.clone(),
+        root: g.root.clone(),
+        generation: g.generation,
+        inner: inner.clone(),
+        preauth_gate: g.preauth_gate.clone(),
     }
 }
 
@@ -539,6 +642,10 @@ fn info_locked(g: &mut Inner) -> LanInfo {
 /// session stops by itself after 30 minutes; when false it stays
 /// on until [`stop`] is called.
 pub fn start(shared: &LanShared, root: PathBuf, auto_stop: bool) -> Result<LanInfo, String> {
+    // The write side is taken before the shared state is touched
+    // and held across the whole start, so no commit permit from
+    // an earlier session can land while the new one is set up.
+    let _commit_guard = lock_commit_write();
     let mut g = shared.inner.lock().unwrap();
     expire_if_passed(&mut g);
     if g.running {
@@ -599,6 +706,10 @@ pub fn start(shared: &LanShared, root: PathBuf, auto_stop: bool) -> Result<LanIn
 }
 
 pub fn stop(shared: &LanShared) -> LanInfo {
+    // Wait for in-flight commit permits to land, then flip the
+    // session off under the write side so no new permit for the
+    // ending session can be taken afterwards.
+    let _commit_guard = lock_commit_write();
     let mut g = shared.inner.lock().unwrap();
     if let Some(flag) = &g.stop {
         flag.store(true, Ordering::SeqCst);
@@ -789,6 +900,12 @@ fn send_bytes(
             resp = resp.with_header(h);
         }
     }
+    if let Ok(h) = Header::from_bytes(&b"X-Content-Type-Options"[..], &b"nosniff"[..]) {
+        resp = resp.with_header(h);
+    }
+    if let Ok(h) = Header::from_bytes(&b"Content-Security-Policy"[..], LAN_CSP.as_bytes()) {
+        resp = resp.with_header(h);
+    }
     let _ = req.respond(resp);
 }
 
@@ -818,15 +935,33 @@ enum PinVerdict {
     Locked,
 }
 
-fn check_pin(inner: &Arc<Mutex<Inner>>, ip: &str, given: &str) -> PinVerdict {
+fn check_pin(snapshot: &HandlerSnapshot, ip: &str, given: &str) -> PinVerdict {
     // The verdict is decided under the lock; an added delay (see
     // below) is applied after the lock is released, so one delayed
-    // attempt never blocks the bookkeeping for the others.
+    // attempt never blocks the bookkeeping for the others. The
+    // comparison is against the PIN captured at accept time, and
+    // only while that generation is still the running one: a
+    // handler from an ended session records nothing and proves
+    // nothing against a newer session's PIN.
     let (verdict, delay) = {
-        let mut g = inner.lock().unwrap();
+        let mut g = snapshot.inner.lock().unwrap();
+        if !g.running || g.generation != snapshot.generation {
+            return PinVerdict::Wrong;
+        }
+        if expire_if_passed(&mut g) {
+            return PinVerdict::Wrong;
+        }
         let now = Instant::now();
         g.global_failures
             .retain(|t| now.duration_since(*t) < LOCKOUT);
+        // Bound the per-address bookkeeping: an address whose
+        // failures have all aged out loses its entry outright,
+        // so rotating source addresses cannot grow the map for
+        // the whole session.
+        g.failures.retain(|_, fails| {
+            fails.retain(|t| now.duration_since(*t) < LOCKOUT);
+            !fails.is_empty()
+        });
         // A burst of wrong attempts across addresses arms a fixed
         // cooldown. During it, wrong attempts are refused without
         // being recorded (so the cooldown is never extended), and a
@@ -849,9 +984,10 @@ fn check_pin(inner: &Arc<Mutex<Inner>>, ip: &str, given: &str) -> PinVerdict {
         if per_ip_locked {
             return PinVerdict::Locked;
         }
-        // Compare as bytes: any percent-decoded oddity is simply a wrong PIN.
-        let given_bytes: Vec<u8> = given.bytes().filter(|b| b.is_ascii()).collect();
-        if constant_time_eq(&given_bytes, g.pin.as_bytes()) {
+        // Compare the given bytes exactly: any suffix, prefix, or
+        // decoding oddity is simply a wrong PIN.
+        let given_bytes: Vec<u8> = given.bytes().collect();
+        if constant_time_eq(&given_bytes, snapshot.pin.as_bytes()) {
             g.failures.remove(ip);
             (
                 PinVerdict::Ok,
@@ -900,17 +1036,14 @@ fn check_pin(inner: &Arc<Mutex<Inner>>, ip: &str, given: &str) -> PinVerdict {
 fn pin_gate(
     req: Request,
     gate: &LiveGate,
-    inner: &Arc<Mutex<Inner>>,
+    snapshot: &HandlerSnapshot,
     params: &HashMap<String, Vec<String>>,
 ) -> Option<Request> {
     if !gate.is_live() {
         return None;
     }
-    let preauth_gate = {
-        let g = inner.lock().unwrap();
-        g.preauth_gate.clone()
-    };
-    let Some(_preauth_permit) = preauth_gate.acquire_timeout(gate, PREAUTH_ACQUIRE_TIMEOUT)
+    let Some(_preauth_permit) =
+        snapshot.preauth_gate.acquire_timeout(gate, PREAUTH_ACQUIRE_TIMEOUT)
     else {
         send_error(req, gate, 503, "busy");
         return None;
@@ -922,7 +1055,7 @@ fn pin_gate(
     let given = header(&req, "X-DarsPack-Pin")
         .or_else(|| param(params, "pin"))
         .unwrap_or_default();
-    match check_pin(inner, &ip, &given) {
+    match check_pin(snapshot, &ip, &given) {
         PinVerdict::Ok => Some(req),
         PinVerdict::Wrong => {
             send_error(req, gate, 403, "pin");
@@ -935,34 +1068,27 @@ fn pin_gate(
     }
 }
 
-fn root_of(inner: &Arc<Mutex<Inner>>) -> PathBuf {
-    inner.lock().unwrap().root.clone()
-}
-
 fn open_lib(root: &Path) -> Result<(Library, rusqlite::Connection), String> {
-    let lib = Library::new(root.to_path_buf());
     // Serving paths open an existing catalog only: a folder without
     // one errors instead of gaining a fresh empty library. The
-    // existence check runs before any open, because opening a
-    // database path would itself create the file, and nothing on
-    // these paths creates the `files` folder either: a vanished
-    // library stays vanished instead of being resurrected. The
-    // schema is then validated before the usual idempotent
-    // schema-ensuring open, so an existing but incomplete catalog
-    // is refused rather than quietly repaired into shape.
-    // Opening alone does not refresh availability flags; endpoints
-    // that report them refresh explicitly (the sync manifest) or
-    // for their own result rows (search).
-    let db_path = lib.db_path();
+    // symbolic-link and existence refusal runs before any open,
+    // and the library open itself creates nothing — no catalog,
+    // no schema, no `files` folder — so a vanished or incomplete
+    // library is refused as-is instead of being resurrected or
+    // quietly repaired into shape. Opening alone does not refresh
+    // availability flags; endpoints that report them refresh
+    // explicitly (the sync manifest) or for their own result rows
+    // (search).
+    let db_path = root.join("catalog.db");
     if path_is_symlink(&db_path) || !db_path.is_file() {
         return Err(
             "کتابخانه در این پوشه پیدا نشد؛ پوشه‌ی کتابخانه وجود ندارد یا هنوز ساخته نشده است."
                 .to_string(),
         );
     }
-    let mut conn = db::connect(&db_path)?;
+    let lib = Library::open_existing_readwrite_at(root)?;
+    let conn = db::open_existing_readwrite(&lib.db_path())?;
     db::validate_expected_columns(&conn)?;
-    db::init_schema(&mut conn)?;
     Ok((lib, conn))
 }
 
@@ -1032,9 +1158,12 @@ fn refresh_search_availability(
             params![if *present { 1 } else { 0 }, id, if *expected { 1 } else { 0 }],
         );
     }
-    if !gate.is_live() {
+    // The commit permit is held across the commit itself: a stop
+    // or expiry landing by then rolls the transaction back as it
+    // drops and writes nothing.
+    let Some(_permit) = gate.hold() else {
         return;
-    }
+    };
     let _ = tx.commit();
 }
 
@@ -1048,6 +1177,12 @@ fn handle(
     if !gate.is_live() {
         return;
     }
+    // One snapshot at accept: everything this request does from
+    // here on addresses this session's PIN and root, never a
+    // later session's.
+    let Some(snapshot) = handler_snapshot(&gate) else {
+        return;
+    };
     let url = req.url().to_string();
     let (path, query_str) = match url.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
@@ -1056,8 +1191,8 @@ fn handle(
     let params = parse_query(&query_str);
 
     match req.method() {
-        Method::Get => handle_get(req, &path, &params, &inner, &gate),
-        Method::Post => handle_post(req, &path, &params, &inner, &gate),
+        Method::Get => handle_get(req, &path, &params, &gate, &snapshot),
+        Method::Post => handle_post(req, &path, &params, &gate, &snapshot),
         _ => send_text(req, &gate, 404, "not found"),
     }
 }
@@ -1066,8 +1201,8 @@ fn handle_get(
     req: Request,
     path: &str,
     params: &HashMap<String, Vec<String>>,
-    inner: &Arc<Mutex<Inner>>,
     gate: &LiveGate,
+    snapshot: &HandlerSnapshot,
 ) {
     match path {
         "/" | "/index.html" => {
@@ -1094,34 +1229,41 @@ fn handle_get(
             );
         }
         "/api/manifest" => {
-            let Some(req) = pin_gate(req, gate, inner, params) else {
+            let Some(req) = pin_gate(req, gate, snapshot, params) else {
                 return;
             };
-            let root = root_of(inner);
+            let root = snapshot.root.clone();
             match open_lib(&root) {
-                Ok((_, conn)) => match sync::catalog_manifest(&conn) {
-                    Ok(v) => send_json(req, gate, 200, &v),
-                    Err(_) => send_error(req, gate, 500, "db"),
-                },
+                Ok((_, conn)) => {
+                    if gate.hold().is_none() {
+                        return;
+                    }
+                    match sync::catalog_manifest(&conn) {
+                        Ok(v) => send_json(req, gate, 200, &v),
+                        Err(_) => send_error(req, gate, 500, "db"),
+                    }
+                }
                 Err(_) => send_error(req, gate, 500, "db"),
             }
         }
         "/api/sync-manifest" => {
-            let Some(req) = pin_gate(req, gate, inner, params) else {
+            let Some(req) = pin_gate(req, gate, snapshot, params) else {
                 return;
             };
-            let root = root_of(inner);
+            let root = snapshot.root.clone();
             match open_lib(&root) {
                 Ok((lib, conn)) => {
-                    if !gate.is_live() {
+                    if gate.hold().is_none() {
                         return;
                     }
                     // This endpoint reports availability for every
                     // row and stats every stored file in any case,
                     // so refresh the flags explicitly here instead
-                    // of paying for the pass on every open.
+                    // of paying for the pass on every open. The
+                    // refresh commits only while this session's
+                    // commit permit is live.
                     match lib
-                        .reconcile_available(&conn)
+                        .reconcile_available_gated(&conn, Some(gate))
                         .and_then(|()| sync::sync_manifest(&conn, &lib))
                     {
                         Ok(v) => send_json(req, gate, 200, &v),
@@ -1132,12 +1274,15 @@ fn handle_get(
             }
         }
         "/api/subjects" => {
-            let Some(req) = pin_gate(req, gate, inner, params) else {
+            let Some(req) = pin_gate(req, gate, snapshot, params) else {
                 return;
             };
-            let root = root_of(inner);
+            let root = snapshot.root.clone();
             match open_lib(&root) {
                 Ok((_, conn)) => {
+                    if gate.hold().is_none() {
+                        return;
+                    }
                     let rows = conn
                         .prepare(
                             "SELECT s.id, s.name, COUNT(f.id) FROM subjects s \
@@ -1179,12 +1324,15 @@ fn handle_get(
             }
         }
         "/api/search" => {
-            let Some(req) = pin_gate(req, gate, inner, params) else {
+            let Some(req) = pin_gate(req, gate, snapshot, params) else {
                 return;
             };
-            let root = root_of(inner);
+            let root = snapshot.root.clone();
             match open_lib(&root) {
                 Ok((lib, mut conn)) => {
+                    if gate.hold().is_none() {
+                        return;
+                    }
                     let q = param(params, "q").unwrap_or_default();
                     let subject_id = int_param(params, "subject_id");
                     let kind = param(params, "kind").filter(|k| !k.is_empty());
@@ -1244,10 +1392,10 @@ fn handle_get(
             }
         }
         _ if path.starts_with("/api/file/") => {
-            let Some(req) = pin_gate(req, gate, inner, params) else {
+            let Some(req) = pin_gate(req, gate, snapshot, params) else {
                 return;
             };
-            let root = root_of(inner);
+            let root = snapshot.root.clone();
             let file_id = path.rsplit('/').next().unwrap_or("");
             serve_file(req, &root, file_id, params, gate);
         }
@@ -1332,6 +1480,9 @@ fn serve_file(
     let Ok((lib, conn)) = open_lib(root) else {
         return send_error(req, gate, 500, "db");
     };
+    if gate.hold().is_none() {
+        return;
+    }
     let row = conn
         .query_row(
             "SELECT stored_name, original_name FROM files WHERE id = ?1",
@@ -1381,6 +1532,16 @@ fn serve_file(
                 if let Ok(h) = Header::from_bytes(&b"Content-Length"[..], &b"0"[..]) {
                     resp = resp.with_header(h);
                 }
+                if let Ok(h) =
+                    Header::from_bytes(&b"X-Content-Type-Options"[..], &b"nosniff"[..])
+                {
+                    resp = resp.with_header(h);
+                }
+                if let Ok(h) =
+                    Header::from_bytes(&b"Content-Security-Policy"[..], LAN_CSP.as_bytes())
+                {
+                    resp = resp.with_header(h);
+                }
                 let _ = req.respond(resp);
                 return;
             }
@@ -1388,12 +1549,7 @@ fn serve_file(
     }
     let length: u64 = if size == 0 { 0 } else { end - start + 1 };
 
-    let ext = original_name
-        .rsplit('.')
-        .next()
-        .filter(|_| original_name.contains('.'))
-        .map(|e| format!(".{}", e.to_lowercase()))
-        .unwrap_or_default();
+    let ext = extension_of(&original_name);
     let active_content = ACTIVE_CONTENT_EXTS.contains(&ext.as_str());
     let ctype = if active_content {
         "application/octet-stream"
@@ -1466,29 +1622,29 @@ fn handle_post(
     req: Request,
     path: &str,
     params: &HashMap<String, Vec<String>>,
-    inner: &Arc<Mutex<Inner>>,
     gate: &LiveGate,
+    snapshot: &HandlerSnapshot,
 ) {
     match path {
         "/api/upload" => {
-            let Some(req) = pin_gate(req, gate, inner, params) else {
+            let Some(req) = pin_gate(req, gate, snapshot, params) else {
                 return;
             };
-            let root = root_of(inner);
+            let root = snapshot.root.clone();
             handle_browser_upload(req, &root, params, gate);
         }
         "/api/sync-upload" => {
-            let Some(req) = pin_gate(req, gate, inner, params) else {
+            let Some(req) = pin_gate(req, gate, snapshot, params) else {
                 return;
             };
-            let root = root_of(inner);
+            let root = snapshot.root.clone();
             handle_sync_upload(req, &root, params, gate);
         }
         "/api/sync-meta" => {
-            let Some(req) = pin_gate(req, gate, inner, params) else {
+            let Some(req) = pin_gate(req, gate, snapshot, params) else {
                 return;
             };
-            let root = root_of(inner);
+            let root = snapshot.root.clone();
             handle_sync_meta(req, &root, gate);
         }
         _ => send_text(req, gate, 404, "not found"),
@@ -1535,13 +1691,44 @@ fn staging_file_name(name: &str) -> String {
     }
 }
 
-/// Unique staging path for one upload: a fresh directory per upload
-/// holding the file under its (filesystem-safe) sender name, so the
-/// import sees the real name — not a generated temp name.
-fn staging_path(name: &str, unique: u64) -> PathBuf {
-    std::env::temp_dir()
-        .join(format!("darspack-upload-{}-{unique}", std::process::id()))
-        .join(staging_file_name(name))
+/// Unique staging directory for one upload: created fresh (never
+/// `create_dir_all`, so a pre-planted link at a guessed path is
+/// refused rather than followed) with owner-only permissions
+/// where the platform supports them. A collision rolls a new
+/// suffix and retries, bounded.
+fn make_staging_dir(counter: u64) -> std::io::Result<PathBuf> {
+    for attempt in 0..16u32 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "darspack-upload-{}-{counter}-{nanos}-{attempt}",
+            std::process::id()
+        ));
+        let created = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = std::fs::DirBuilder::new();
+                builder.mode(0o700);
+                builder.create(&dir)
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::create_dir(&dir)
+            }
+        };
+        match created {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no unique staging directory",
+    ))
 }
 
 /// Remove a staged upload file and its staging directory.
@@ -1570,8 +1757,12 @@ fn set_original_name(conn: &rusqlite::Connection, file_id: i64, name: &str) {
 }
 
 fn extension_of(name: &str) -> String {
-    match name.rfind('.') {
-        Some(dot) if dot > 0 => name[dot..].to_lowercase(),
+    // Trailing dots and spaces are stripped by some filesystems
+    // when the name is later used, so the extension is judged on
+    // the trimmed name: the suffix a later open would act on.
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    match trimmed.rfind('.') {
+        Some(dot) if dot > 0 => trimmed[dot..].to_lowercase(),
         _ => String::new(),
     }
 }
@@ -1585,10 +1776,9 @@ fn stage_upload(
     use std::sync::atomic::AtomicU64;
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let tmp = staging_path(name, n);
-    if let Some(dir) = tmp.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
+    let tmp = make_staging_dir(n)
+        .map_err(|e| e.to_string())?
+        .join(staging_file_name(name));
     // create_new: a pre-existing entry at the staging path (for
     // example a planted link) is refused instead of written through.
     let mut out = match std::fs::OpenOptions::new()
@@ -1698,6 +1888,9 @@ fn handle_browser_upload(
     gate: &LiveGate,
 ) {
     let name = upload_basename(&param(params, "name").unwrap_or_default());
+    if name.chars().count() > MAX_UPLOAD_NAME_CHARS {
+        return send_error(req, gate, 400, "name");
+    }
     if BLOCKED_UPLOAD_EXTS.contains(&extension_of(&name).as_str()) {
         return send_error(req, gate, 415, BLOCKED_TYPE_MESSAGE);
     }
@@ -1745,12 +1938,13 @@ fn handle_browser_upload(
             return send_error(req, gate, 500, "db");
         }
     };
-    let report = lib.import_paths(
+    let report = lib.import_paths_gated(
         &mut conn,
         &[tmp_path.to_string_lossy().into_owned()],
         None,
         false,
         false,
+        Some(gate),
     );
     remove_stage(&tmp_path);
     let report = match report {
@@ -1758,9 +1952,12 @@ fn handle_browser_upload(
         Err(_) => return send_error(req, gate, 500, "import"),
     };
 
-    if !gate.is_live() {
+    // Hold a commit permit across the metadata writes and the
+    // log line below, so the session cannot end underneath them
+    // between the liveness check and the writes landing.
+    let Some(_permit) = gate.hold() else {
         return;
-    }
+    };
     let (status, message) = if let Some(imported) = report.imported.first() {
         set_original_name(&conn, imported.file_id, &name);
         if let Some(kind) = &resolved_kind {
@@ -1785,10 +1982,8 @@ fn handle_browser_upload(
         return send_error(req, gate, 500, "import");
     };
 
-    if !gate.is_live() {
-        return;
-    }
     let _ = db::log(&conn, "web_upload", &name);
+    drop(_permit);
     let mut reply = serde_json::json!({ "status": status, "message": message });
     if let Some(subject) = &subject_hint {
         reply["prefill"] = serde_json::json!({ "subject": subject, "tags": [] });
@@ -1803,6 +1998,9 @@ fn handle_sync_upload(
     gate: &LiveGate,
 ) {
     let name = upload_basename(&param(params, "name").unwrap_or_default());
+    if name.chars().count() > MAX_UPLOAD_NAME_CHARS {
+        return send_error(req, gate, 400, "name");
+    }
     if BLOCKED_UPLOAD_EXTS.contains(&extension_of(&name).as_str()) {
         return send_error(req, gate, 415, BLOCKED_TYPE_MESSAGE);
     }
@@ -1879,26 +2077,33 @@ fn handle_sync_upload(
         .unwrap_or(0);
 
     let (status, message, applied, conflicts, rows) = if existing_count == 0 {
-        let report = lib.import_paths(
+        let report = lib.import_paths_gated(
             &mut conn,
             &[tmp_path.to_string_lossy().into_owned()],
             None,
             false,
             false,
+            Some(gate),
         );
         remove_stage(&tmp_path);
         match report {
             Ok(r) if !r.imported.is_empty() => {
-                if !gate.is_live() {
-                    return send_error(req, gate, 500, "db");
-                }
                 let file_id = r.imported[0].file_id;
-                set_original_name(&conn, file_id, &name);
+                // The name write lands only under a live commit
+                // permit; a session that ended right after the
+                // gated import committed keeps the staged name
+                // and the merge below reports nothing applied.
+                {
+                    let _permit = gate.hold();
+                    if _permit.is_some() {
+                        set_original_name(&conn, file_id, &name);
+                    }
+                }
                 // Same fill-blanks merge as the duplicate path: the
                 // fresh row is blank, so the merge decides which
                 // fields land, and only a successful merge reports
                 // any of them as applied.
-                match sync::apply_meta_fill_blanks_if_live(&mut conn, &computed_sha, &meta, &|| gate.is_live()) {
+                match sync::apply_meta_fill_blanks_if_live(&mut conn, &computed_sha, &meta, Some(gate)) {
                     Ok((_merged_rows, applied_fields, conflicts)) => (
                         "imported",
                         format!("«{name}» افزوده شد"),
@@ -1918,7 +2123,7 @@ fn handle_sync_upload(
             Ok(r) if !r.skipped.is_empty() => {
                 // Raced with a concurrent import of the same content.
                 let dup = r.skipped[0].duplicate_of.clone();
-                match sync::apply_meta_fill_blanks_if_live(&mut conn, &computed_sha, &meta, &|| gate.is_live()) {
+                match sync::apply_meta_fill_blanks_if_live(&mut conn, &computed_sha, &meta, Some(gate)) {
                     Ok((rows, applied, conflicts)) => {
                         ("duplicate", duplicate_message(&name, &dup), applied, conflicts, rows)
                     }
@@ -1936,7 +2141,7 @@ fn handle_sync_upload(
                 |r| r.get(0),
             )
             .unwrap_or_default();
-        match sync::apply_meta_fill_blanks_if_live(&mut conn, &computed_sha, &meta, &|| gate.is_live()) {
+        match sync::apply_meta_fill_blanks_if_live(&mut conn, &computed_sha, &meta, Some(gate)) {
             Ok((rows, applied, conflicts)) => (
                 "duplicate",
                 duplicate_message(&name, &existing_name),
@@ -2057,7 +2262,7 @@ fn handle_sync_meta(mut req: Request, root: &Path, gate: &LiveGate) {
         Ok(v) => v,
         Err(_) => return send_error(req, gate, 500, "db"),
     };
-    match sync::apply_meta_fill_blanks_if_live(&mut conn, &sha, &meta, &|| gate.is_live()) {
+    match sync::apply_meta_fill_blanks_if_live(&mut conn, &sha, &meta, Some(gate)) {
         Ok((rows, applied, conflicts)) => send_json(
             req,
             gate,
@@ -2678,9 +2883,14 @@ mod tests {
         assert_eq!(upload_basename("a\u{0007}b.txt"), "ab.txt");
         assert_eq!(staging_file_name("a:b*c?.txt"), "a_b_c_.txt");
         assert_eq!(staging_file_name("x/y.txt "), "y.txt");
-        // Each upload stages into its own directory.
-        assert_ne!(staging_path("a.txt", 1), staging_path("a.txt", 2));
-        assert_ne!(staging_path("a.txt", 1), staging_path("b.txt", 1));
+        // Each upload stages into its own freshly created
+        // directory, and a second creation never lands on the
+        // first one's path.
+        let first = make_staging_dir(1).unwrap();
+        let second = make_staging_dir(1).unwrap();
+        assert_ne!(first, second);
+        let _ = std::fs::remove_dir(&first);
+        let _ = std::fs::remove_dir(&second);
     }
 
     #[test]
@@ -2768,7 +2978,7 @@ mod tests {
             ..Default::default()
         }));
         for i in 0..MAX_GLOBAL_FAILS {
-            let verdict = check_pin(&inner, &format!("10.0.0.{i}"), "000000");
+            let verdict = check_pin(&test_snapshot(&inner), &format!("10.0.0.{i}"), "000000");
             if i + 1 < MAX_GLOBAL_FAILS {
                 assert!(
                     matches!(verdict, PinVerdict::Wrong),
@@ -2780,12 +2990,12 @@ mod tests {
         }
         // Wrong attempts during the cooldown stay refused, without
         // extending it.
-        let verdict = check_pin(&inner, "10.9.9.8", "000000");
+        let verdict = check_pin(&test_snapshot(&inner), "10.9.9.8", "000000");
         assert!(matches!(verdict, PinVerdict::Locked));
         // The right PIN from a fresh address still gets in (after
         // the added delay): the burst slows guessing, it does not
         // lock out the correct PIN.
-        let verdict = check_pin(&inner, "10.9.9.9", "123456");
+        let verdict = check_pin(&test_snapshot(&inner), "10.9.9.9", "123456");
         assert!(matches!(verdict, PinVerdict::Ok));
     }
 
@@ -2797,22 +3007,22 @@ mod tests {
         }));
         for _ in 0..MAX_FAILS - 1 {
             assert!(matches!(
-                check_pin(&inner, "10.1.1.1", "000000"),
+                check_pin(&test_snapshot(&inner), "10.1.1.1", "000000"),
                 PinVerdict::Wrong
             ));
         }
         assert!(matches!(
-            check_pin(&inner, "10.1.1.1", "000000"),
+            check_pin(&test_snapshot(&inner), "10.1.1.1", "000000"),
             PinVerdict::Locked
         ));
         // That address stays locked even with the right PIN...
         assert!(matches!(
-            check_pin(&inner, "10.1.1.1", "123456"),
+            check_pin(&test_snapshot(&inner), "10.1.1.1", "123456"),
             PinVerdict::Locked
         ));
         // ...while a fresh address is unaffected.
         assert!(matches!(
-            check_pin(&inner, "10.2.2.2", "123456"),
+            check_pin(&test_snapshot(&inner), "10.2.2.2", "123456"),
             PinVerdict::Ok
         ));
     }
@@ -2882,6 +3092,78 @@ mod tests {
             &new_gate,
             SESSION_UPLOAD_CAP_BYTES + 1
         ));
+    }
+
+    #[test]
+    fn commit_permit_holds_stop_until_it_is_dropped() {
+        let shared = Arc::new(LanShared::default());
+        let gate = {
+            let mut g = shared.inner.lock().unwrap();
+            g.running = true;
+            g.pin = "123456".to_string();
+            LiveGate::new(
+                shared.inner.clone(),
+                Arc::new(AtomicBool::new(false)),
+                g.generation,
+            )
+        };
+        let permit = gate.hold().expect("a live gate holds a permit");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stopper = {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(stop(&shared).running);
+            })
+        };
+        // While the permit is held the stop cannot land, however
+        // the threads are scheduled.
+        assert!(rx.recv_timeout(Duration::from_millis(250)).is_err());
+        drop(permit);
+        let was_running = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stop completes once the permit drops");
+        assert!(!was_running);
+        let _ = stopper.join();
+        assert!(
+            gate.hold().is_none(),
+            "no permit is issued after the session ended"
+        );
+    }
+
+    #[test]
+    fn snapshot_keeps_addressing_the_session_that_accepted_it() {
+        let inner = Arc::new(Mutex::new(Inner {
+            running: true,
+            pin: "111111".to_string(),
+            root: PathBuf::from("root-a"),
+            generation: 3,
+            ..Default::default()
+        }));
+        let gate = LiveGate::new(inner.clone(), Arc::new(AtomicBool::new(false)), 3);
+        let snapshot = handler_snapshot(&gate).expect("a live gate snapshots");
+        assert_eq!(snapshot.root, PathBuf::from("root-a"));
+        assert_eq!(snapshot.pin, "111111");
+
+        // Sharing stops and starts again on a different root.
+        {
+            let mut g = inner.lock().unwrap();
+            g.generation = next_generation(g.generation);
+            g.pin = "222222".to_string();
+            g.root = PathBuf::from("root-b");
+        }
+        assert!(
+            handler_snapshot(&gate).is_none(),
+            "the ended session snapshots nothing further"
+        );
+        assert!(gate.hold().is_none(), "the ended session commits nothing");
+        assert!(
+            matches!(
+                check_pin(&snapshot, "10.9.9.9", "111111"),
+                PinVerdict::Wrong
+            ),
+            "the old PIN proves nothing against the new session"
+        );
+        assert_eq!(snapshot.root, PathBuf::from("root-a"));
     }
 
     #[test]
