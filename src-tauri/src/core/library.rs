@@ -157,6 +157,10 @@ const MAX_CHAPTER_OR_LESSON: i64 = 40;
 const MAX_ORIGINAL_NAME_CHARS: usize = 500;
 const MAX_STORED_NAME_CHARS: usize = 255;
 const MAX_IMPORTED_AT_CHARS: usize = 64;
+/// Age past which an interrupted attempt's leftovers (a
+/// placeholder row, an unreferenced stored file, a temp file)
+/// count as abandoned rather than still in flight.
+const STALE_GRACE_SECS: i64 = 300;
 
 pub struct Library {
     root: PathBuf,
@@ -272,6 +276,11 @@ impl Library {
             // name by an interrupted import are a different matter:
             // stale ones are swept here (see the sweep's grace rule).
             let _ = self.sweep_stale_placeholders(&conn);
+            // Files an interrupted attempt left behind in the
+            // files folder follow the same grace rule: aged
+            // unreferenced stored files are quarantined and
+            // aged temp files reaped. Desktop open only.
+            let _ = self.quarantine_orphans_and_reap_temps(&conn, SystemTime::now());
             Ok(conn)
         } else {
             // An existing folder only: never create the catalog, the
@@ -304,7 +313,6 @@ impl Library {
         &self,
         conn: &Connection,
     ) -> Result<usize, String> {
-        const GRACE_SECS: i64 = 300;
         let mut stmt = conn
             .prepare("SELECT id, imported_at FROM files WHERE stored_name = ''")
             .map_err(err_text)?;
@@ -324,7 +332,7 @@ impl Library {
                     imported_at,
                     "%Y-%m-%dT%H:%M:%S",
                 ) {
-                    Ok(stamp) => (now - stamp).num_seconds() > GRACE_SECS,
+                    Ok(stamp) => (now - stamp).num_seconds() > STALE_GRACE_SECS,
                     Err(_) => false,
                 }
             })
@@ -348,6 +356,135 @@ impl Library {
             }
             Ok(removed)
         })
+    }
+
+    /// Clean up what an interrupted attempt can leave behind in
+    /// the files folder, judged against `now` with the same
+    /// grace the placeholder sweep uses. Two kinds of leftover:
+    ///
+    /// - A regular file with a generated stored name that no
+    ///   catalog row references, older than the grace, is moved
+    ///   (never deleted) into `files/.orphans/`, keeping its
+    ///   content reachable for inspection. Younger files and
+    ///   referenced files are never touched, and non-numeric
+    ///   names are left alone entirely.
+    /// - Temp files older than the grace are removed: import
+    ///   temps (`.imp_tmp_…`, `.imp_pkg_tmp_…`) in `files/`,
+    ///   catalog snapshot files (`.catalog-snapshot-…`) at the
+    ///   library root, and empty snapshot folders
+    ///   (`.darspack-snapshot-…`) at the root. A snapshot folder
+    ///   that still holds anything is left exactly as it is.
+    ///
+    /// Only regular files are ever moved or removed. Returns
+    /// how many entries were handled. Runs on the desktop open
+    /// path only, after the placeholder sweep.
+    pub(crate) fn quarantine_orphans_and_reap_temps(
+        &self,
+        conn: &Connection,
+        now: SystemTime,
+    ) -> Result<usize, String> {
+        fn is_stale(metadata: &std::fs::Metadata, now: SystemTime) -> bool {
+            metadata
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .map(|age| age.as_secs() > STALE_GRACE_SECS as u64)
+                .unwrap_or(false)
+        }
+        let files_dir = self.root.join("files");
+        if !dir_is_plain(&files_dir) {
+            return Ok(0);
+        }
+        let mut stmt = conn
+            .prepare("SELECT stored_name FROM files WHERE stored_name <> ''")
+            .map_err(err_text)?;
+        let referenced: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(err_text)?
+            .collect::<Result<HashSet<_>, _>>()
+            .map_err(err_text)?;
+        drop(stmt);
+
+        let mut handled = 0usize;
+        let orphans_dir = files_dir.join(".orphans");
+        let mut orphans_ready = false;
+        let entries: Vec<PathBuf> = std::fs::read_dir(&files_dir)
+            .map(|read| read.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        for path in &entries {
+            let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned())
+            else {
+                continue;
+            };
+            let Ok(md) = std::fs::symlink_metadata(path) else {
+                continue;
+            };
+            if !md.is_file() {
+                continue;
+            }
+            if name.starts_with(".imp_tmp_") || name.starts_with(".imp_pkg_tmp_") {
+                if is_stale(&md, now) && std::fs::remove_file(path).is_ok() {
+                    handled += 1;
+                }
+                continue;
+            }
+            if referenced.contains(&name)
+                || !is_plain_stored_name(&name)
+                || numeric_file_prefix(&name).is_none()
+                || !is_stale(&md, now)
+            {
+                continue;
+            }
+            if !orphans_ready {
+                ensure_dir_not_symlink(&orphans_dir)?;
+                std::fs::create_dir_all(&orphans_dir).map_err(err_text)?;
+                ensure_dir_not_symlink(&orphans_dir)?;
+                orphans_ready = true;
+            }
+            let (stem, ext) = match name.rfind('.') {
+                Some(dot) if dot > 0 => (name[..dot].to_string(), name[dot..].to_string()),
+                _ => (name.clone(), String::new()),
+            };
+            let mut candidate = name.clone();
+            let mut n = 1;
+            while dir_entry_occupied(&orphans_dir, &candidate) {
+                candidate = format!("{stem}~{n}{ext}");
+                n += 1;
+            }
+            claim_move_no_overwrite(path, &orphans_dir.join(&candidate))?;
+            handled += 1;
+        }
+
+        if dir_is_plain(&self.root) {
+            let root_entries: Vec<PathBuf> = std::fs::read_dir(&self.root)
+                .map(|read| read.flatten().map(|e| e.path()).collect())
+                .unwrap_or_default();
+            for path in &root_entries {
+                let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned())
+                else {
+                    continue;
+                };
+                let Ok(md) = std::fs::symlink_metadata(path) else {
+                    continue;
+                };
+                if name.starts_with(".catalog-snapshot-") && md.is_file() {
+                    if is_stale(&md, now) && std::fs::remove_file(path).is_ok() {
+                        handled += 1;
+                    }
+                } else if name.starts_with(".darspack-snapshot-")
+                    && md.is_dir()
+                    && !md.file_type().is_symlink()
+                    && is_stale(&md, now)
+                    && std::fs::read_dir(path)
+                        .map(|mut read| read.next().is_none())
+                        .unwrap_or(false)
+                    && std::fs::remove_dir(path).is_ok()
+                {
+                    handled += 1;
+                }
+            }
+        }
+        Ok(handled)
     }
 
     /// One stat pass over the catalogued files: clear a row whose
@@ -5288,6 +5425,70 @@ mod tests {
             )
             .unwrap();
         assert_eq!(left, 2, "the fresh and unparseable placeholders remain");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_quarantines_aged_orphans_and_reaps_aged_temps() {
+        let dir = std::env::temp_dir().join(format!(
+            "darspack-orphans-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = Library::new(dir.clone());
+        let mut conn = lib.connect().unwrap();
+        lib.seed_sample(&mut conn).unwrap();
+        let files_dir = dir.join("files");
+        let referenced: String = conn
+            .query_row(
+                "SELECT stored_name FROM files WHERE stored_name <> '' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let aged = SystemTime::now() - std::time::Duration::from_secs(3600);
+        let write_aged = |name: &str| {
+            let path = files_dir.join(name);
+            std::fs::write(&path, b"x").unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(aged))
+                .unwrap();
+        };
+        write_aged("000777.txt");
+        write_aged(".imp_tmp_old");
+        write_aged("notes.txt");
+        std::fs::write(files_dir.join("000888.txt"), b"y").unwrap();
+        std::fs::write(files_dir.join(".imp_tmp_fresh"), b"z").unwrap();
+        drop(conn);
+
+        // The next desktop open quarantines aged unreferenced
+        // stored files and reaps aged temps, nothing else.
+        let _conn = lib.connect().unwrap();
+        assert!(
+            files_dir.join(".orphans").join("000777.txt").exists(),
+            "aged orphan is quarantined, content kept"
+        );
+        assert!(!files_dir.join("000777.txt").exists());
+        assert!(
+            files_dir.join("000888.txt").exists(),
+            "a fresh orphan is untouched"
+        );
+        assert!(
+            files_dir.join(&referenced).exists(),
+            "a referenced file is untouched"
+        );
+        assert!(
+            !files_dir.join(".imp_tmp_old").exists(),
+            "an aged temp is reaped"
+        );
+        assert!(
+            files_dir.join(".imp_tmp_fresh").exists(),
+            "a fresh temp is kept"
+        );
+        assert!(
+            files_dir.join("notes.txt").exists(),
+            "a non-generated name is left alone"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
