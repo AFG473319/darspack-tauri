@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { duplicateSelectionIds } from './selection';
+import {
+  checkedAfterBatch,
+  checkedPresent,
+  duplicateSelectionIds,
+} from './selection';
 
 describe('duplicateSelectionIds', () => {
   it('keeps one copy in each identical-content group unselected', () => {
@@ -20,5 +24,19 @@ describe('duplicateSelectionIds', () => {
       { id: 2, sha256: 'b' },
     ];
     expect(duplicateSelectionIds(files)).toEqual([]);
+  });
+});
+
+describe('trash selection pruning', () => {
+  it('keeps only checked names still present in the list', () => {
+    expect(checkedPresent(['a', 'b', 'c'], ['b', 'c', 'd'])).toEqual(['b', 'c']);
+  });
+
+  it('keeps only failed names checked after a partial batch', () => {
+    expect(checkedAfterBatch(['a', 'b', 'c'], ['b'])).toEqual(['b']);
+  });
+
+  it('clears every checked name when nothing failed', () => {
+    expect(checkedAfterBatch(['a', 'b'], [])).toEqual([]);
   });
 });

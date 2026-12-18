@@ -81,6 +81,7 @@ export default function ImportReviewModal({
   skipped,
   skippedPaths,
   failed,
+  missingNotice = '',
   subjects,
   onClose,
   onSaveAll,
@@ -90,6 +91,7 @@ export default function ImportReviewModal({
   skipped: SkippedDuplicate[];
   skippedPaths: string[];
   failed: string[];
+  missingNotice?: string;
   subjects: SubjectCount[];
   onClose: () => void;
   onSaveAll: (payloads: UpdateFileMetaPayload[]) => Promise<SaveFailure[]>;
@@ -221,6 +223,15 @@ export default function ImportReviewModal({
 
         <div className="modal-body">
           <fieldset disabled={saving}>
+          {missingNotice && (
+            <div className="flag-box flag-box-warn" style={{ marginTop: 0 }} role="status">
+              <div className="flag-box-title">
+                <Icon name="triangle-alert" size={15} />
+                {t.failedTitle}
+              </div>
+              <p>{missingNotice}</p>
+            </div>
+          )}
           {skipped.length > 0 && (
             <div className="flag-box flag-box-dup" style={{ marginTop: 0 }}>
               <div className="flag-box-title">
@@ -356,17 +367,25 @@ export default function ImportReviewModal({
         </div>
 
         <div className="modal-foot">
-          <button type="button" className="btn btn-ghost" onClick={requestClose} disabled={saving}>
-            {t.later}
-          </button>
-          <motion.button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => void handleSaveAll()}
-            disabled={saving}
-          >
-            {saving ? t.saving : t.saveAll}
-          </motion.button>
+          {items.length === 0 ? (
+            <button type="button" className="btn btn-primary" onClick={requestClose} disabled={saving}>
+              {t.close}
+            </button>
+          ) : (
+            <>
+              <button type="button" className="btn btn-ghost" onClick={requestClose} disabled={saving}>
+                {t.later}
+              </button>
+              <motion.button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void handleSaveAll()}
+                disabled={saving}
+              >
+                {saving ? t.saving : t.saveAll}
+              </motion.button>
+            </>
+          )}
         </div>
     </Modal>
   );

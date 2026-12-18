@@ -8,8 +8,9 @@ import { AnimatePresence, motion } from 'motion/react';
 import Icon from './Icon';
 import { KindBadge } from './ui';
 import { formatSize, formatDateJalali, formatCount } from '../lib/format';
+import { checkedAfterBatch, checkedPresent } from '../lib/selection';
 import type { Strings } from '../i18n';
-import type { TrashEntry } from '../lib/types';
+import type { BatchOutcome, TrashEntry } from '../lib/types';
 
 const PAGE_SIZE = 100;
 
@@ -29,9 +30,10 @@ export default function TrashScreen({
   entries: TrashEntry[] | null;
   loadError?: string;
   onRetry?: () => void;
-  onRestore: (trashNames: string[]) => Promise<boolean>;
-  onPurge: (trashNames: string[]) => Promise<boolean>;
-  onEmpty: () => Promise<boolean>;
+  /** Batch outcome with the failed trash names, or null when refused. */
+  onRestore: (trashNames: string[]) => Promise<BatchOutcome | null>;
+  onPurge: (trashNames: string[]) => Promise<BatchOutcome | null>;
+  onEmpty: () => Promise<BatchOutcome | null>;
   /** A shell-level operation is running; mutating controls stay off. */
   operationBusy?: boolean;
 }) {
@@ -71,6 +73,20 @@ export default function TrashScreen({
     resetConfirmations();
   }, [checked, entries, resetConfirmations]);
 
+  // Checked names always refer to the entries on screen: a name that
+  // left the trash is dropped, so a later return of the same name is
+  // not checked invisibly.
+  useEffect(() => {
+    setChecked((prev) => {
+      if (!entries || prev.size === 0) return prev;
+      const names = checkedPresent(
+        prev,
+        entries.map((entry) => entry.trashName),
+      );
+      return names.length === prev.size ? prev : new Set(names);
+    });
+  }, [entries]);
+
   const armPurge = (): void => {
     if (purgeTimer.current) window.clearTimeout(purgeTimer.current);
     setConfirmPurge(true);
@@ -105,12 +121,22 @@ export default function TrashScreen({
     });
   };
 
-  const runBusy = async (fn: () => Promise<boolean>): Promise<void> => {
+  // After a batch, keep only the names that failed checked, so a retry
+  // sends exactly those instead of repeating work that already
+  // succeeded; a run with no failures clears the selection.
+  const runBusy = async (fn: () => Promise<BatchOutcome | null>): Promise<void> => {
     setLocalBusy(true);
     try {
-      const ok = await fn();
-      if (ok) {
+      const outcome = await fn();
+      if (!outcome) return;
+      if (outcome.failed.length === 0) {
         setChecked(new Set());
+        resetConfirmations();
+      } else {
+        setChecked(
+          (prev) =>
+            new Set(checkedAfterBatch(prev, outcome.failed.map((failure) => failure.name))),
+        );
         resetConfirmations();
       }
     } finally {

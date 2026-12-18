@@ -686,8 +686,10 @@ export default function App() {
     return failures;
   };
 
-  const handleRestoreTrash = async (names: string[]): Promise<boolean> => {
-    if (!beginOperation()) return false;
+  const handleRestoreTrash = async (
+    names: string[],
+  ): Promise<BatchOutcome | null> => {
+    if (!beginOperation()) return null;
     let ok = true;
     let outcome: BatchOutcome | null = null;
     try {
@@ -709,14 +711,16 @@ export default function App() {
       if (ok) pushToast(t.restoredFromTrash);
       else if (outcome && outcome.failed.length > 0)
         pushToast(summarizeBatchFailures(outcome.failed, t.failedTitle, fa), 'error');
-      return ok;
+      return outcome;
     } finally {
       endOperation();
     }
   };
 
-  const handlePurgeTrash = async (names: string[]): Promise<boolean> => {
-    if (!beginOperation()) return false;
+  const handlePurgeTrash = async (
+    names: string[],
+  ): Promise<BatchOutcome | null> => {
+    if (!beginOperation()) return null;
     let ok = true;
     let outcome: BatchOutcome | null = null;
     try {
@@ -731,14 +735,14 @@ export default function App() {
       if (ok) pushToast(t.purgedFromTrash);
       else if (outcome && outcome.failed.length > 0)
         pushToast(summarizeBatchFailures(outcome.failed, t.failedTitle, fa), 'error');
-      return ok;
+      return outcome;
     } finally {
       endOperation();
     }
   };
 
-  const handleEmptyTrash = async (): Promise<boolean> => {
-    if (!beginOperation()) return false;
+  const handleEmptyTrash = async (): Promise<BatchOutcome | null> => {
+    if (!beginOperation()) return null;
     let ok = true;
     let outcome: BatchOutcome | null = null;
     try {
@@ -753,7 +757,7 @@ export default function App() {
       if (ok) pushToast(t.trashEmptied);
       else if (outcome && outcome.failed.length > 0)
         pushToast(summarizeBatchFailures(outcome.failed, t.failedTitle, fa), 'error');
-      return ok;
+      return outcome;
     } finally {
       endOperation();
     }
@@ -1276,6 +1280,11 @@ export default function App() {
                 skipped={importState.skipped}
                 skippedPaths={importState.skippedPaths}
                 failed={importState.failed}
+                missingNotice={
+                  importState.missingCount > 0
+                    ? `${formatCount(importState.missingCount, fa)} ${t.importedNotShown}`
+                    : ''
+                }
                 subjects={summary?.subjects ?? []}
                 onClose={() => setImportState(null)}
                 onSaveAll={handleSaveAllImport}

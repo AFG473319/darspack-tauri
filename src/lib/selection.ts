@@ -20,3 +20,24 @@ export function duplicateSelectionIds(
     .filter((f) => f.sha256 && (groups.get(f.sha256)?.length ?? 0) > 1 && !keepOne.has(f.id))
     .map((f) => f.id);
 }
+
+/** Checked names still present in the current list. */
+export function checkedPresent(
+  checked: Iterable<string>,
+  present: Iterable<string>,
+): string[] {
+  const shown = new Set(present);
+  return [...checked].filter((name) => shown.has(name));
+}
+
+/**
+ * Checked names left after a batch: only the ones that failed, so a
+ * retry sends just those. No failures clears the selection.
+ */
+export function checkedAfterBatch(
+  checked: Iterable<string>,
+  failedNames: Iterable<string>,
+): string[] {
+  const failed = new Set(failedNames);
+  return [...checked].filter((name) => failed.has(name));
+}
