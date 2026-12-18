@@ -441,9 +441,8 @@ fn catalog_member_problems(
             )
             .map_err(|e| e.to_string())?;
         if mistyped > 0 {
-            problems.push(
-                "catalog.db در بسته معتبر نیست: نوع ستون‌های فایل‌ها معتبر نیست".to_string(),
-            );
+            problems
+                .push("catalog.db در بسته معتبر نیست: نوع ستون‌های فایل‌ها معتبر نیست".to_string());
         }
         let out_of_bounds: i64 = conn
             .query_row(
@@ -492,9 +491,7 @@ fn catalog_member_problems(
             )
             .map_err(|e| e.to_string())?;
         if dangling > 0 {
-            problems.push(
-                "catalog.db در بسته معتبر نیست: ارجاع به ردیف ناموجود دارد".to_string(),
-            );
+            problems.push("catalog.db در بسته معتبر نیست: ارجاع به ردیف ناموجود دارد".to_string());
         }
         let mut stmt = conn
             .prepare("SELECT stored_name, size_bytes, sha256, available FROM files ORDER BY id")

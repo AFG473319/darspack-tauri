@@ -278,8 +278,7 @@ fn resolve_library_with_mode_at(
 /// gate also keeps bursts of read-only commands from starting an
 /// unbounded number of catalog connections and blocking threads.
 const MAX_BLOCKING_JOBS: usize = 8;
-static BLOCKING_GATE: tokio::sync::Semaphore =
-    tokio::sync::Semaphore::const_new(MAX_BLOCKING_JOBS);
+static BLOCKING_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_BLOCKING_JOBS);
 
 /// Run blocking library work off the UI thread and flatten the
 /// join result into the command error type.
@@ -288,10 +287,7 @@ where
     F: FnOnce() -> Result<T, String> + Send + 'static,
     T: Send + 'static,
 {
-    let _permit = BLOCKING_GATE
-        .acquire()
-        .await
-        .map_err(|e| e.to_string())?;
+    let _permit = BLOCKING_GATE.acquire().await.map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(work)
         .await
         .map_err(|e| e.to_string())?
