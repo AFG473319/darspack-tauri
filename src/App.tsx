@@ -308,6 +308,25 @@ export default function App() {
     return list;
   }, []);
 
+  /**
+   * Drop every value tied to the current library folder. Statistics,
+   * history, the search text and the open detail record all belong
+   * to the folder being left.
+   */
+  const clearLibraryScopedState = useCallback((): void => {
+    setSummary(null);
+    setFiles([]);
+    setStats(null);
+    setStatsError('');
+    setHistory(null);
+    setHistoryError('');
+    setQuery('');
+    setDetailId(null);
+    setTrashEntries(null);
+    setTrashError('');
+    setError('');
+  }, []);
+
   // Persist preferences.
   useEffect(() => savePref('dp-lang', lang), [lang]);
   useEffect(() => savePref('dp-family', family), [family]);
@@ -817,6 +836,9 @@ export default function App() {
     try {
       const summary = await api.restoreBackup();
       if (summary) {
+        // The restored library is a different folder: drop every value
+        // that described the library being replaced before loading.
+        clearLibraryScopedState();
         const refreshed = await tryRefresh(refreshData);
         if (!refreshed.ok) pushToast(refreshed.message, 'error');
         setTrashTick((n) => n + 1);
@@ -1168,7 +1190,7 @@ export default function App() {
                         if (!beginOperation()) return false;
                         try {
                           const path = await api.relocateLibrary(dest);
-                          setDetailId(null);
+                          clearLibraryScopedState();
                           await boot();
                           await loadExtras();
                           pushToast(path ? t.relocationDone : t.relocationSame);
@@ -1184,7 +1206,7 @@ export default function App() {
                         if (!beginOperation()) return false;
                         try {
                           await api.switchLibrary(dest);
-                          setDetailId(null);
+                          clearLibraryScopedState();
                           await boot();
                           await loadExtras();
                           pushToast(t.switchDone);
