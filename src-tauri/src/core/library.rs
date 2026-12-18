@@ -657,7 +657,7 @@ impl Library {
                  ORDER BY f.imported_at DESC, f.id DESC",
             )
             .map_err(err_text)?;
-        let mut rows = stmt
+        let rows = stmt
             .query_map([], |r| {
                 Ok(FileRow {
                     id: r.get(0)?,
@@ -3240,7 +3240,7 @@ const MAX_SIDECAR_BYTES: usize = 256 * 1024;
 /// error, so callers never load unbounded sidecar text.
 fn read_text_capped(path: &Path, cap: usize) -> Result<String, std::io::Error> {
     use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
+    let file = std::fs::File::open(path)?;
     let mut buf = Vec::new();
     file.take(cap as u64 + 1).read_to_end(&mut buf)?;
     if buf.len() > cap {
@@ -5406,7 +5406,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::new(dir.clone());
-        let mut conn = lib.connect().unwrap();
+        let conn = lib.connect().unwrap();
         let placeholder = |conn: &Connection, original: &str, stamp: String| {
             conn.execute(
                 "INSERT INTO files(stored_name, original_name, name_norm, size_bytes, \
@@ -5837,7 +5837,7 @@ mod tests {
         // the refused open creates neither catalog nor files/.
         assert!(Library::open_existing_readwrite_at(&dir).is_err());
         assert!(!dir.join("catalog.db").exists());
-        let mut conn = lib.connect().unwrap();
+        let conn = lib.connect().unwrap();
         conn.execute(
             "INSERT INTO files(stored_name, original_name, name_norm, size_bytes, \
              sha256, imported_at, available) \

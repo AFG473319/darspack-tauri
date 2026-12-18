@@ -1157,7 +1157,7 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
 
 /// Verification over an already open archive, so a caller that
 /// extracts afterwards reads the same bytes it checked.
-fn verify_archive(archive: &mut zip::ZipArchive<std::fs::File>) -> VerifyReport {
+fn verify_archive(mut archive: &mut zip::ZipArchive<std::fs::File>) -> VerifyReport {
     let (names, member_sizes) = match checked_member_names(archive) {
         Ok(v) => v,
         Err(p) => {
@@ -1303,7 +1303,7 @@ fn verify_archive(archive: &mut zip::ZipArchive<std::fs::File>) -> VerifyReport 
         }
 
         let digest_result = (|| -> Result<String, String> {
-            let mut member = archive
+            let member = archive
                 .by_name(arc)
                 .map_err(|e| e.to_string())?;
             let mut hasher = Sha256::new();
@@ -3618,7 +3618,7 @@ mod tests {
         std::fs::write(&tracked_file, b"mine").unwrap();
         let foreign = dir.join("foreign.txt");
         std::fs::write(&foreign, b"keep").unwrap();
-        let created = vec![dir.clone(), sub.clone(), tracked_file];
+        let created = vec![dir.clone(), sub.clone(), tracked_file.clone()];
         cleanup_tracked(&created);
         assert!(!tracked_file.exists());
         assert!(!sub.exists());

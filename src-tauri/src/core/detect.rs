@@ -129,7 +129,7 @@ fn sample_text_inner(path: &Path, suffix: &str) -> String {
 
 /// First characters of a plain-text file (UTF-8 tolerant, then Latin-1).
 fn read_text_file(path: &Path) -> String {
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let Ok(file) = std::fs::File::open(path) else {
         return String::new();
     };
     let mut raw: Vec<u8> = Vec::new();
@@ -209,7 +209,7 @@ fn read_office_sample(path: &Path, parts: &[&str]) -> String {
     };
     let mut pieces: Vec<String> = Vec::new();
     for part in parts {
-        let Ok(mut entry) = archive.by_name(part) else {
+        let Ok(entry) = archive.by_name(part) else {
             continue;
         };
         let mut raw: Vec<u8> = Vec::new();
@@ -255,7 +255,7 @@ fn read_office_sample(path: &Path, parts: &[&str]) -> String {
 }
 
 fn read_pdf_sample(path: &Path) -> String {
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let Ok(file) = std::fs::File::open(path) else {
         return String::new();
     };
     let mut data: Vec<u8> = Vec::new();

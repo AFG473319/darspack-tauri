@@ -99,7 +99,7 @@ fn tokenize(key: &str) -> Vec<Token> {
     let mut seg_start = 0usize;
     let mut scan = 0usize;
 
-    let mut add_plain = |out: &mut Vec<Token>, text: &str| {
+    let add_plain = |out: &mut Vec<Token>, text: &str| {
         for word in text.split_whitespace() {
             out.push(Token {
                 text: word.chars().take(MAX_TOKEN_LEN).collect(),

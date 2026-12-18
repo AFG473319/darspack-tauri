@@ -192,7 +192,7 @@ enum CappedText {
 /// Read a whole file only up to `cap` bytes: past the cap the
 /// result is `Oversize` and the rest of the file is never loaded.
 fn read_text_capped(path: &Path, cap: u64) -> Result<CappedText, String> {
-    let mut file = match std::fs::File::open(path) {
+    let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(CappedText::Missing),
         Err(e) => return Err(e.to_string()),
