@@ -1000,21 +1000,29 @@ impl Library {
     /// and one same-name conflict pair so flagging can be seen working.
     pub fn seed_sample(&self, conn: &mut Connection) -> Result<usize, String> {
         let files_dir = self.root.join("files");
-        // Every file written while the seed transaction is open is
-        // tracked: if any step fails, the transaction rolls the
-        // rows back and the tracked files are removed here, so a
-        // failed seed leaves neither rows nor files behind and a
+        // Every file written while the seed runs is tracked: a
+        // failure removes the temps and the files this attempt
+        // moved, and the transaction rollback removes the rows, so
+        // a failed seed leaves neither rows nor files behind and a
         // retry starts clean. Temp names are the importer's unique
-        // ones, so a concurrent seed attempt cannot collide. A
-        // destination is tracked only after this attempt's move
-        // claims it, so cleanup can never remove a file another
-        // attempt created.
+        // ones, so a concurrent seed attempt cannot collide.
         let mut created: Vec<PathBuf> = Vec::new();
         let seeded = (|| -> Result<(), String> {
-            // The IMMEDIATE transaction is held from the emptiness
-            // check on: a second seed attempt waits for the first
-            // to commit, then sees a non-empty catalog and refuses
+            // Write and flush the sample contents before taking the
+            // write lock; slow file writes never hold other writers
+            // out of the catalog. The IMMEDIATE transaction below
+            // spans the emptiness check and the quick moves and row
+            // inserts: a second seed attempt waits for the first to
+            // commit, then sees a non-empty catalog and refuses
             // before writing anything.
+            let mut prepared: Vec<(PathBuf, &SampleSpec)> = Vec::new();
+            for spec in SAMPLE.iter() {
+                let tmp_path = import_temp_path(&files_dir);
+                created.push(tmp_path.clone());
+                std::fs::write(&tmp_path, spec.content).map_err(err_text)?;
+                sync_file_and_parent(&tmp_path)?;
+                prepared.push((tmp_path, spec));
+            }
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(err_text)?;
@@ -1027,11 +1035,7 @@ impl Library {
                         .to_string(),
                 );
             }
-            for spec in SAMPLE.iter() {
-                let tmp_path = import_temp_path(&files_dir);
-                created.push(tmp_path.clone());
-                std::fs::write(&tmp_path, spec.content).map_err(err_text)?;
-                sync_file_and_parent(&tmp_path)?;
+            for (tmp_path, spec) in &prepared {
                 let sha = sha256_hex(spec.content.as_bytes());
                 let size = spec.content.len() as i64;
 
@@ -1073,17 +1077,17 @@ impl Library {
                     .unwrap_or("txt");
                 let stored_name = format!("{id:06}.{ext}");
                 let dest_path = files_dir.join(&stored_name);
-                if dest_path.exists() {
-                    // Never overwrite whatever is already at the
-                    // target (an orphan file, a blocking folder).
-                    // The target is not tracked for cleanup, so
-                    // the failure path below cannot remove it;
-                    // only files this seed attempt created are.
+                // Never overwrite whatever is already at the target
+                // (an orphan file, a blocking folder or link). The
+                // target is not tracked for cleanup before the claim,
+                // so the failure path below cannot remove it; only
+                // files this seed attempt created are.
+                if std::fs::symlink_metadata(&dest_path).is_ok() {
                     return Err("نام ذخیره‌شده‌ی مقصد از قبل وجود دارد".to_string());
                 }
                 // Claim the destination without overwriting, and
                 // track it only once this attempt owns it.
-                claim_move_no_overwrite(&tmp_path, &dest_path)?;
+                claim_move_no_overwrite(tmp_path, &dest_path)?;
                 created.push(dest_path.clone());
                 sync_file_and_parent(&dest_path)?;
                 let updated = tx
@@ -3640,6 +3644,7 @@ pub fn relocate_to(src: &Library, dest: &Path) -> Result<PathBuf, String> {
     // unavailable in the destination catalog, and counted in
     // the relocation log line.
     let mut missing_stored: HashSet<String> = HashSet::new();
+    let mut seen_stored: HashSet<String> = HashSet::new();
     for (stored_name, _sha, original_name) in &rows {
         if stored_name.is_empty() {
             // A placeholder row: an import or restore into the
@@ -3655,6 +3660,12 @@ pub fn relocate_to(src: &Library, dest: &Path) -> Result<PathBuf, String> {
             cleanup_partial_dest(&dest_root, &created);
             return Err(format!(
                 "نام ذخیره‌شده‌ی نامعتبر در کاتالوگ: {original_name}"
+            ));
+        }
+        if !seen_stored.insert(stored_name.clone()) {
+            cleanup_partial_dest(&dest_root, &created);
+            return Err(format!(
+                "نام ذخیره‌شده‌ی تکراری در کاتالوگ: {original_name}"
             ));
         }
         if checked_stored_path(&src_files, stored_name).is_err() {

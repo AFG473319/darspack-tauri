@@ -1438,12 +1438,18 @@ impl McpServer {
         }
 
         // Fetch first: never create the subject for a missing file.
+        // The IMMEDIATE transaction spans the reference lookup, the
+        // read of the row's current fields, and every write below,
+        // so a concurrent edit cannot slip between read and update.
         let conn = self.conn()?;
-        let fid = match resolve_file_id(conn, &reference)? {
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let fid = match resolve_file_id(&tx, &reference)? {
             Some(id) => id,
             None => return Ok(err_obj(&describe_file_ref(&reference))),
         };
-        let current = conn
+        let current = tx
             .query_row(
                 "SELECT original_name, chapter, lesson, kind, school_year, note \
                  FROM files WHERE id = ?1",
@@ -1465,8 +1471,6 @@ impl McpServer {
         else {
             return Ok(err_obj(&format!("File with id {fid} not found")));
         };
-
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
         let subject_id = db::get_or_create(&tx, "subjects", &subject)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "could not create subject".to_string())?;

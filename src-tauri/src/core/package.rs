@@ -391,8 +391,16 @@ fn catalog_member_problems(
         let mistyped: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM files WHERE typeof(stored_name) <> 'text' \
+                 OR typeof(original_name) <> 'text' OR typeof(name_norm) <> 'text' \
                  OR typeof(size_bytes) <> 'integer' OR typeof(sha256) <> 'text' \
-                 OR typeof(available) <> 'integer'",
+                 OR typeof(imported_at) <> 'text' OR typeof(available) <> 'integer' \
+                 OR (subject_id IS NOT NULL AND typeof(subject_id) <> 'integer') \
+                 OR (teacher_id IS NOT NULL AND typeof(teacher_id) <> 'integer') \
+                 OR (chapter IS NOT NULL AND typeof(chapter) <> 'integer') \
+                 OR (lesson IS NOT NULL AND typeof(lesson) <> 'integer') \
+                 OR (school_year IS NOT NULL AND typeof(school_year) <> 'text') \
+                 OR (kind IS NOT NULL AND typeof(kind) <> 'text') \
+                 OR (note IS NOT NULL AND typeof(note) <> 'text')",
                 [],
                 |r| r.get(0),
             )
@@ -400,6 +408,57 @@ fn catalog_member_problems(
         if mistyped > 0 {
             problems.push(
                 "catalog.db در بسته معتبر نیست: نوع ستون‌های فایل‌ها معتبر نیست".to_string(),
+            );
+        }
+        let out_of_bounds: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE length(stored_name) > 255 \
+                 OR length(original_name) > 500 OR length(name_norm) > 1000 \
+                 OR length(sha256) > 128 OR length(imported_at) > 64 \
+                 OR (school_year IS NOT NULL AND length(school_year) > 32) \
+                 OR length(COALESCE(note, '')) > 5000 \
+                 OR (kind IS NOT NULL AND length(kind) > 64) \
+                 OR (chapter IS NOT NULL AND (chapter < 1 OR chapter > 40)) \
+                 OR (lesson IS NOT NULL AND (lesson < 1 OR lesson > 40))",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let bad_names: i64 = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM subjects \
+                         WHERE typeof(name) <> 'text' OR length(name) > 120) \
+                 + (SELECT COUNT(*) FROM teachers \
+                         WHERE typeof(name) <> 'text' OR length(name) > 120) \
+                 + (SELECT COUNT(*) FROM tags \
+                         WHERE typeof(name) <> 'text' OR length(name) > 100)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if out_of_bounds > 0 || bad_names > 0 {
+            problems.push(
+                "catalog.db در بسته معتبر نیست: متن یا مقدار یک ردیف از محدوده‌ی مجاز خارج است"
+                    .to_string(),
+            );
+        }
+        let dangling: i64 = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM files \
+                         WHERE (subject_id IS NOT NULL AND NOT EXISTS \
+                                 (SELECT 1 FROM subjects WHERE id = files.subject_id)) \
+                            OR (teacher_id IS NOT NULL AND NOT EXISTS \
+                                 (SELECT 1 FROM teachers WHERE id = files.teacher_id))) \
+                 + (SELECT COUNT(*) FROM file_tags \
+                         WHERE NOT EXISTS (SELECT 1 FROM files WHERE id = file_tags.file_id) \
+                            OR NOT EXISTS (SELECT 1 FROM tags WHERE id = file_tags.tag_id))",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if dangling > 0 {
+            problems.push(
+                "catalog.db در بسته معتبر نیست: ارجاع به ردیف ناموجود دارد".to_string(),
             );
         }
         let mut stmt = conn
@@ -3224,6 +3283,62 @@ mod tests {
         let dest = base.join("restored");
         assert!(restore_backup(&zip_path, &dest).is_err());
         assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn verify_rejects_bad_catalog_references_and_bounds() {
+        let (base, lib, _conn) = setup("badcatalogrefs");
+        let zip_path = base.join("backup.zip");
+        backup_library(&lib, &zip_path).unwrap();
+        assert!(verify_package(&zip_path).ok);
+
+        let tampered_db = base.join("tampered.db");
+        std::fs::copy(lib.root().join("catalog.db"), &tampered_db).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&tampered_db).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+            conn.execute(
+                "UPDATE files SET subject_id = 999999, note = ?1 \
+                 WHERE id = (SELECT MIN(id) FROM files)",
+                params!["x".repeat(6000)],
+            )
+            .unwrap();
+        }
+        let catalog_bytes = std::fs::read(&tampered_db).unwrap();
+        let tampered_zip = base.join("tampered-catalog.zip");
+        {
+            let src = std::fs::File::open(&zip_path).unwrap();
+            let mut archive = zip::ZipArchive::new(src).unwrap();
+            let out = std::fs::File::create(&tampered_zip).unwrap();
+            let mut writer = zip::ZipWriter::new(out);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i).unwrap();
+                let name = entry.name().to_string();
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).unwrap();
+                if name == "catalog.db" {
+                    data = catalog_bytes.clone();
+                }
+                writer.start_file(&name, options).unwrap();
+                writer.write_all(&data).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let report = verify_package(&tampered_zip);
+        assert!(!report.ok);
+        assert!(
+            report.problems.iter().any(|p| p.contains("ارجاع")),
+            "problems: {:?}",
+            report.problems
+        );
+        assert!(
+            report.problems.iter().any(|p| p.contains("محدوده")),
+            "problems: {:?}",
+            report.problems
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
