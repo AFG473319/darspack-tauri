@@ -987,7 +987,7 @@ fn serve_connection(
                 Err(_) => break,
             },
             buffer: body_prefix,
-            body_remaining: parsed.body_len.saturating_sub(take),
+            body_remaining: parsed.body_len,
             close_flag: close_flag.clone(),
             responded: false,
         };
