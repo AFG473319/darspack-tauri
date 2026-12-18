@@ -4694,6 +4694,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn delete_failure_mid_batch_keeps_rows_and_files_consistent() {
         let dir = std::env::temp_dir().join(format!(
@@ -4709,14 +4710,15 @@ mod tests {
         let bad = files[1].clone();
         let total_before = lib.summary(&conn).unwrap().total;
 
-        // A directory where the sidecar file belongs makes the
-        // second move fail after its rename step.
-        let blocked_sidecar = dir
-            .join("files/.trash_meta")
-            .join(format!("{}.json", bad.stored_name));
-        std::fs::create_dir_all(&blocked_sidecar).unwrap();
+        // A read-only sidecar folder makes the second item's
+        // sidecar write fail after its file move.
+        use std::os::unix::fs::PermissionsExt;
+        let meta_dir = dir.join("files/.trash_meta");
+        let original_mode = std::fs::metadata(&meta_dir).unwrap().permissions();
+        std::fs::set_permissions(&meta_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
 
         let outcome = lib.delete_files(&mut conn, &[good.id, bad.id]).unwrap();
+        std::fs::set_permissions(&meta_dir, original_mode).unwrap();
         assert_eq!(outcome.done, 1);
         assert_eq!(outcome.failed.len(), 1);
         assert_eq!(outcome.failed[0].name, bad.original_name);

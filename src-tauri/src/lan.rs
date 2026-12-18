@@ -3060,6 +3060,7 @@ mod tests {
     #[test]
     fn global_pin_budget_trips_across_addresses() {
         let inner = Arc::new(Mutex::new(Inner {
+            running: true,
             pin: "123456".to_string(),
             ..Default::default()
         }));
@@ -3088,6 +3089,7 @@ mod tests {
     #[test]
     fn per_address_pin_lockout_blocks_only_that_address() {
         let inner = Arc::new(Mutex::new(Inner {
+            running: true,
             pin: "123456".to_string(),
             ..Default::default()
         }));
