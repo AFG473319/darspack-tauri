@@ -15,8 +15,8 @@ use std::path::Path;
 use super::normalize::match_key;
 use super::pdftext;
 use super::suggest::{
-    active_subjects, count_phrase, find_phrase_positions, parse_number, KIND_HINTS,
-    NUMBER_WORDS, SUBJECT_ALIASES,
+    active_subjects, count_phrase, find_phrase_positions, parse_number, KIND_HINTS, NUMBER_WORDS,
+    SUBJECT_ALIASES,
 };
 
 pub const SAMPLE_CHARS: usize = 4000;
@@ -77,8 +77,7 @@ pub fn confidence_band(score: f64) -> &'static str {
 }
 
 fn readable(text: &str) -> bool {
-    !text.is_empty()
-        && text.chars().filter(|c| c.is_alphabetic()).count() >= MIN_LETTERS
+    !text.is_empty() && text.chars().filter(|c| c.is_alphabetic()).count() >= MIN_LETTERS
 }
 
 fn truncate_chars(text: &str, max: usize) -> String {
@@ -133,7 +132,11 @@ fn read_text_file(path: &Path) -> String {
         return String::new();
     };
     let mut raw: Vec<u8> = Vec::new();
-    if file.take(TEXT_SAMPLE_BYTES as u64).read_to_end(&mut raw).is_err() {
+    if file
+        .take(TEXT_SAMPLE_BYTES as u64)
+        .read_to_end(&mut raw)
+        .is_err()
+    {
         return String::new();
     }
     let capped = raw.len() == TEXT_SAMPLE_BYTES;
@@ -213,7 +216,11 @@ fn read_office_sample(path: &Path, parts: &[&str]) -> String {
             continue;
         };
         let mut raw: Vec<u8> = Vec::new();
-        if entry.take(OFFICE_PART_BYTES as u64).read_to_end(&mut raw).is_err() {
+        if entry
+            .take(OFFICE_PART_BYTES as u64)
+            .read_to_end(&mut raw)
+            .is_err()
+        {
             continue;
         }
         let raw_text = String::from_utf8_lossy(&raw).into_owned();
@@ -251,7 +258,14 @@ fn read_office_sample(path: &Path, parts: &[&str]) -> String {
             break;
         }
     }
-    truncate_chars(&pieces.join(" ").split_whitespace().collect::<Vec<_>>().join(" "), SAMPLE_CHARS)
+    truncate_chars(
+        &pieces
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+        SAMPLE_CHARS,
+    )
 }
 
 fn read_pdf_sample(path: &Path) -> String {
@@ -259,7 +273,11 @@ fn read_pdf_sample(path: &Path) -> String {
         return String::new();
     };
     let mut data: Vec<u8> = Vec::new();
-    if file.take(PDF_SAMPLE_BYTES as u64).read_to_end(&mut data).is_err() {
+    if file
+        .take(PDF_SAMPLE_BYTES as u64)
+        .read_to_end(&mut data)
+        .is_err()
+    {
         return String::new();
     }
     // /Title first so it lands in the title zone; the body follows.
@@ -311,9 +329,9 @@ fn subject_scores(
         if in_text > 0 {
             score += W_SUBJECT_TEXT;
             score += (W_SUBJECT_REPEAT * (in_text - 1) as f64).min(W_SUBJECT_REPEAT_CAP);
-            let first_pos_chars = text_key.find(key.as_str()).map(|byte_idx| {
-                text_key[..byte_idx].chars().count()
-            });
+            let first_pos_chars = text_key
+                .find(key.as_str())
+                .map(|byte_idx| text_key[..byte_idx].chars().count());
             if let Some(pos) = first_pos_chars {
                 if pos < TITLE_ZONE_CHARS {
                     score += W_SUBJECT_TITLE;
@@ -350,7 +368,9 @@ fn digit_hits(text_key: &str, label: &str) -> Vec<(usize, i64)> {
     let mut out = Vec::new();
     let mut from = 0;
     while from < text_key.len() {
-        let Some(rel) = text_key[from..].find(label) else { break };
+        let Some(rel) = text_key[from..].find(label) else {
+            break;
+        };
         let pos = from + rel;
         let before_ok = text_key[..pos]
             .chars()
@@ -374,11 +394,7 @@ fn digit_hits(text_key: &str, label: &str) -> Vec<(usize, i64)> {
 
 /// The «فصل N» a page is ABOUT: most frequent number wins; ties go to
 /// the filename's number when tied, else the earliest occurrence.
-fn majority_number(
-    text_key: &str,
-    label: &str,
-    name_hint: Option<i64>,
-) -> Option<i64> {
+fn majority_number(text_key: &str, label: &str, name_hint: Option<i64>) -> Option<i64> {
     if text_key.is_empty() {
         return None;
     }
@@ -466,8 +482,10 @@ pub fn detect(sample: &str, filename_stem: &str, subjects: &[String]) -> Detecti
     if tied {
         out.ambiguous.push("subject".to_string());
     } else if let Some(name) = name {
-        used_text = used_text || (!text_key.is_empty() && count_phrase(text_key, &match_key(&name)) > 0);
-        out.field_confidence.insert("subject".to_string(), (score * 100.0).round() / 100.0);
+        used_text =
+            used_text || (!text_key.is_empty() && count_phrase(text_key, &match_key(&name)) > 0);
+        out.field_confidence
+            .insert("subject".to_string(), (score * 100.0).round() / 100.0);
         out.subject = Some(name);
     }
 
@@ -481,7 +499,8 @@ pub fn detect(sample: &str, filename_stem: &str, subjects: &[String]) -> Detecti
                 } else {
                     out.lesson = Some(from_text);
                 }
-                out.field_confidence.insert(field.to_string(), W_TEXT_NUMBER);
+                out.field_confidence
+                    .insert(field.to_string(), W_TEXT_NUMBER);
                 used_text = true;
             }
             None => {
@@ -491,7 +510,8 @@ pub fn detect(sample: &str, filename_stem: &str, subjects: &[String]) -> Detecti
                     } else {
                         out.lesson = Some(from_name);
                     }
-                    out.field_confidence.insert(field.to_string(), W_NAME_NUMBER);
+                    out.field_confidence
+                        .insert(field.to_string(), W_NAME_NUMBER);
                 }
             }
         }
@@ -566,10 +586,8 @@ mod tests {
         pdf.extend_from_slice("%PDF-1.4\n/Title (علوم تجربی)\nstream\n".as_bytes());
         pdf.extend_from_slice(&compressed);
         pdf.extend_from_slice(b"\nendstream\n");
-        let tmp = std::env::temp_dir().join(format!(
-            "darspack-detecttest-{}.pdf",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("darspack-detecttest-{}.pdf", std::process::id()));
         std::fs::write(&tmp, &pdf).unwrap();
         let sample = sample_text(&tmp);
         let _ = std::fs::remove_file(&tmp);
@@ -585,10 +603,7 @@ mod tests {
         // An importer temp copy has no extension of its own; the
         // sample is still read from that copy, formatted by the
         // original name.
-        let tmp = std::env::temp_dir().join(format!(
-            "darspack-detectnamed-{}",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("darspack-detectnamed-{}", std::process::id()));
         std::fs::write(&tmp, "علوم تجربی فصل ۲ — متن نمونه برای تشخیص").unwrap();
         let sample = sample_text_named(&tmp, "جزوه علوم.txt");
         let _ = std::fs::remove_file(&tmp);
@@ -599,10 +614,8 @@ mod tests {
 
     #[test]
     fn office_sample_reads_title_and_body() {
-        let tmp = std::env::temp_dir().join(format!(
-            "darspack-detecttest-{}.docx",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("darspack-detecttest-{}.docx", std::process::id()));
         {
             let file = std::fs::File::create(&tmp).unwrap();
             let mut zip = zip::ZipWriter::new(file);

@@ -197,8 +197,8 @@ fn write_text_atomic(path: &Path, text: &str) -> Result<(), String> {
 }
 
 fn write_pending_entries(path: &Path, entries: &[Value]) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(&Value::Array(entries.to_vec()))
-        .map_err(|e| e.to_string())?;
+    let text =
+        serde_json::to_string_pretty(&Value::Array(entries.to_vec())).map_err(|e| e.to_string())?;
     write_text_atomic(path, &text)
 }
 
@@ -232,8 +232,7 @@ fn quarantine_pending(path: &Path) -> Result<PathBuf, String> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     for _ in 0..100 {
-        let candidate =
-            path.with_file_name(format!("{file_name}.corrupt-{}", unique_suffix()));
+        let candidate = path.with_file_name(format!("{file_name}.corrupt-{}", unique_suffix()));
         if candidate.exists() {
             continue;
         }
@@ -265,9 +264,7 @@ fn read_text_capped(path: &Path, cap: u64) -> Result<CappedText, String> {
     };
     let mut bytes: Vec<u8> = Vec::new();
     let mut limited = file.take(cap + 1);
-    limited
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
+    limited.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > cap {
         return Ok(CappedText::Oversize);
     }
@@ -453,9 +450,7 @@ fn read_json(path: &Path, default: Value) -> Value {
         return default;
     }
     match read_text_capped(path, MAX_DRAFT_BYTES) {
-        Ok(CappedText::Text(text)) => {
-            serde_json::from_str(&text).unwrap_or(default)
-        }
+        Ok(CappedText::Text(text)) => serde_json::from_str(&text).unwrap_or(default),
         _ => default,
     }
 }
@@ -614,7 +609,10 @@ async fn post_json(endpoint: &str, payload: &Value) -> bool {
     match client
         .post(endpoint)
         .json(payload)
-        .header("User-Agent", format!("DarsPack/{}", env!("CARGO_PKG_VERSION")))
+        .header(
+            "User-Agent",
+            format!("DarsPack/{}", env!("CARGO_PKG_VERSION")),
+        )
         .send()
         .await
     {
@@ -690,7 +688,11 @@ mod tests {
 
     fn pending_entries(root: &Path) -> Vec<Value> {
         let text = std::fs::read_to_string(root.join("feedback_pending.json")).unwrap();
-        serde_json::from_str::<Value>(&text).unwrap().as_array().unwrap().clone()
+        serde_json::from_str::<Value>(&text)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone()
     }
 
     fn quarantined_contents(root: &Path) -> Vec<String> {
@@ -701,7 +703,10 @@ mod tests {
             if name.starts_with("feedback_pending.json.corrupt-") {
                 contents.push(std::fs::read_to_string(entry.path()).unwrap());
             }
-            assert!(!name.contains(".tmp-"), "temp queue file left behind: {name}");
+            assert!(
+                !name.contains(".tmp-"),
+                "temp queue file left behind: {name}"
+            );
         }
         contents.sort();
         contents
@@ -747,10 +752,8 @@ mod tests {
 
     #[test]
     fn feedback_saves_locally_without_a_network() {
-        let base: PathBuf = std::env::temp_dir().join(format!(
-            "darspack-feedbacktest-{}",
-            std::process::id()
-        ));
+        let base: PathBuf =
+            std::env::temp_dir().join(format!("darspack-feedbacktest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let lib = Library::new(base.join("library"));
         // ensure the library folder exists (as the app does on boot)
@@ -766,7 +769,10 @@ mod tests {
             sent_at: "2026-12-12T00:00:00".to_string(),
         };
         // No endpoint configured for this temp app config → local-only.
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let result = rt
             .block_on(submit_feedback(&lib, &payload, Some(String::new()), None))
             .unwrap();
@@ -790,7 +796,10 @@ mod tests {
         assert!(result.queued);
         assert!(!result.posted);
         // The broken bytes survive in a quarantine sibling file.
-        assert_eq!(quarantined_contents(&root), vec!["{ broken json".to_string()]);
+        assert_eq!(
+            quarantined_contents(&root),
+            vec!["{ broken json".to_string()]
+        );
         // The live queue holds a valid array with the new entry.
         let entries = pending_entries(&root);
         assert_eq!(entries.len(), 1);
@@ -805,8 +814,14 @@ mod tests {
     fn corrupt_pending_file_is_quarantined_intact_on_flush() {
         let (base, lib) = temp_library("corrupt-flush");
         let root = lib.root().to_path_buf();
-        std::fs::write(root.join("feedback_pending.json"), "{\"not\": \"an array\"}").unwrap();
-        let result = runtime().block_on(flush_pending_feedback(&root, None)).unwrap();
+        std::fs::write(
+            root.join("feedback_pending.json"),
+            "{\"not\": \"an array\"}",
+        )
+        .unwrap();
+        let result = runtime()
+            .block_on(flush_pending_feedback(&root, None))
+            .unwrap();
         assert_eq!(result.attempted, 0);
         assert_eq!(result.posted, 0);
         assert_eq!(result.remaining, 0);
@@ -905,8 +920,7 @@ mod tests {
         std::fs::write(&root_file, "x").unwrap();
         let lib = Library::new(root_file);
         let payload = sample_payload("گم نشود");
-        let result =
-            runtime().block_on(submit_feedback(&lib, &payload, Some(String::new()), None));
+        let result = runtime().block_on(submit_feedback(&lib, &payload, Some(String::new()), None));
         assert!(result.is_err(), "expected an error, got: {result:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -966,7 +980,9 @@ mod tests {
         let root = lib.root().to_path_buf();
         let big = "x".repeat(MAX_PENDING_BYTES as usize + 1);
         std::fs::write(root.join("feedback_pending.json"), &big).unwrap();
-        let result = runtime().block_on(flush_pending_feedback(&root, None)).unwrap();
+        let result = runtime()
+            .block_on(flush_pending_feedback(&root, None))
+            .unwrap();
         assert_eq!(result.attempted, 0);
         assert_eq!(result.posted, 0);
         assert_eq!(result.remaining, 0);
@@ -979,8 +995,7 @@ mod tests {
         let (base, lib) = temp_library("oversize-submit");
         let root = lib.root().to_path_buf();
         let payload = sample_payload(&"x".repeat(MAX_MESSAGE_CHARS + 1));
-        let result =
-            runtime().block_on(submit_feedback(&lib, &payload, Some(String::new()), None));
+        let result = runtime().block_on(submit_feedback(&lib, &payload, Some(String::new()), None));
         assert!(result.is_err(), "expected an error, got: {result:?}");
         assert!(!root.join("feedback.jsonl").exists());
         assert!(!root.join("feedback_pending.json").exists());

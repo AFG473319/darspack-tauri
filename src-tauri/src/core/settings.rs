@@ -148,9 +148,7 @@ mod windows_lock {
         // SAFETY: same handle and range discipline as `try_lock`;
         // releasing a range this handle does not hold simply
         // fails, which the caller ignores.
-        let _ = unsafe {
-            UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut overlapped)
-        };
+        let _ = unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut overlapped) };
     }
 }
 
@@ -267,14 +265,12 @@ fn acquire_settings_file_lock_with_wait(
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     let stale = std::fs::metadata(&path)
                         .and_then(|md| md.modified())
-                        .map(|modified| {
-                            settings_lock_is_stale(modified, SystemTime::now())
-                        })
+                        .map(|modified| settings_lock_is_stale(modified, SystemTime::now()))
                         .unwrap_or(false);
                     if stale {
                         let token_before = std::fs::read_to_string(&path).ok();
-                        let aside = config_dir
-                            .join(format!(".settings.lock.stale-{}", temp_suffix()));
+                        let aside =
+                            config_dir.join(format!(".settings.lock.stale-{}", temp_suffix()));
                         if std::fs::rename(&path, &aside).is_ok() {
                             let token_after = std::fs::read_to_string(&aside).ok();
                             if token_after == token_before {
@@ -392,9 +388,7 @@ pub fn platform_config_dir() -> PathBuf {
         }
         if let Some(home) = std::env::var_os("HOME") {
             if !home.is_empty() {
-                return PathBuf::from(home)
-                    .join(".config")
-                    .join(APP_IDENTIFIER);
+                return PathBuf::from(home).join(".config").join(APP_IDENTIFIER);
             }
         }
     }
@@ -518,8 +512,7 @@ impl AppSettings {
         let mut settings = Self::load_unlocked(config_dir);
         mutate(&mut settings);
         if let Some(stored) = settings.library_path.clone() {
-            settings.library_path =
-                Some(normalize_stored_library_path(config_dir, &stored));
+            settings.library_path = Some(normalize_stored_library_path(config_dir, &stored));
         }
         settings.save_unlocked(config_dir)?;
         Ok(settings)
@@ -538,15 +531,14 @@ impl AppSettings {
     }
 
     fn save_unlocked(&self, config_dir: &Path) -> Result<(), String> {
-        std::fs::create_dir_all(config_dir)
-            .map_err(|e| format!("خطا در ذخیره تنظیمات: {e}"))?;
+        std::fs::create_dir_all(config_dir).map_err(|e| format!("خطا در ذخیره تنظیمات: {e}"))?;
         let target = config_dir.join("settings.json");
         // Carry over keys this build does not know, read from the
         // file being replaced, so a round trip through older or
         // newer settings data keeps them intact.
         let text = {
-            let mut value = serde_json::to_value(self)
-                .map_err(|e| format!("خطا در ذخیره تنظیمات: {e}"))?;
+            let mut value =
+                serde_json::to_value(self).map_err(|e| format!("خطا در ذخیره تنظیمات: {e}"))?;
             if let Value::Object(obj) = &mut value {
                 if let Ok(existing_text) = std::fs::read_to_string(&target) {
                     if let Ok(Value::Object(existing)) =
@@ -561,8 +553,7 @@ impl AppSettings {
             serde_json::to_string_pretty(&value)
                 .map_err(|e| format!("خطا در ذخیره تنظیمات: {e}"))?
         };
-        let tmp_path =
-            config_dir.join(format!(".settings.json.tmp-{}", temp_suffix()));
+        let tmp_path = config_dir.join(format!(".settings.json.tmp-{}", temp_suffix()));
         let write_result = (|| -> Result<(), String> {
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
@@ -689,8 +680,7 @@ mod tests {
         let loaded = AppSettings::load(&dir);
         assert_eq!(loaded.library_path, settings.library_path);
         assert!(loaded.detect_from_content);
-        let tmp =
-            dir.join(format!(".settings.json.tmp-{}", std::process::id()));
+        let tmp = dir.join(format!(".settings.json.tmp-{}", std::process::id()));
         assert!(!tmp.exists(), "temp settings file left behind");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -707,7 +697,10 @@ mod tests {
         .unwrap();
         std::fs::write(dir.join("settings.json"), text).unwrap();
         let loaded = AppSettings::load(&dir);
-        assert_eq!(loaded.library_path.as_deref(), Some("C:\\somewhere\\library"));
+        assert_eq!(
+            loaded.library_path.as_deref(),
+            Some("C:\\somewhere\\library")
+        );
         assert!(!loaded.detect_from_content);
         assert_eq!(
             loaded.feedback_endpoint.as_deref(),
@@ -815,7 +808,10 @@ mod tests {
         assert!(library.contains("lib-"), "unexpected value: {library}");
         for entry in std::fs::read_dir(&dir).unwrap() {
             let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-            assert!(!name.contains(".tmp-"), "temp settings file left behind: {name}");
+            assert!(
+                !name.contains(".tmp-"),
+                "temp settings file left behind: {name}"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -823,8 +819,11 @@ mod tests {
     #[test]
     fn load_resolves_a_relative_stored_path_against_the_config_dir() {
         let dir = temp_dir("relative-stored");
-        std::fs::write(dir.join("settings.json"), "{\"libraryPath\": \"my-library\"}")
-            .unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            "{\"libraryPath\": \"my-library\"}",
+        )
+        .unwrap();
         let loaded = AppSettings::load(&dir);
         let expected = dir.join("my-library");
         assert_eq!(
@@ -859,7 +858,10 @@ mod tests {
         })
         .unwrap();
         let expected = dir.join("some").join("relative-library");
-        assert_eq!(updated.library_path, Some(expected.to_string_lossy().into_owned()));
+        assert_eq!(
+            updated.library_path,
+            Some(expected.to_string_lossy().into_owned())
+        );
         let loaded = AppSettings::load(&dir);
         assert_eq!(loaded.library_path, updated.library_path);
         // The lock file itself may stay behind; what matters is
@@ -875,12 +877,10 @@ mod tests {
         let guard = acquire_settings_file_lock(&dir).unwrap();
         // A second handle cannot take the lock while it is held,
         // even with a short wait.
-        assert!(acquire_settings_file_lock_with_wait(&dir, Duration::from_millis(60))
-            .is_err());
+        assert!(acquire_settings_file_lock_with_wait(&dir, Duration::from_millis(60)).is_err());
         drop(guard);
         // After release the next handle takes it at once.
-        let guard = acquire_settings_file_lock_with_wait(&dir, Duration::from_millis(500))
-            .unwrap();
+        let guard = acquire_settings_file_lock_with_wait(&dir, Duration::from_millis(500)).unwrap();
         drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -901,17 +901,8 @@ mod tests {
     #[test]
     fn stale_lock_detection_uses_the_age_bound() {
         let now = SystemTime::now();
-        assert!(settings_lock_is_stale(
-            now - Duration::from_secs(300),
-            now
-        ));
-        assert!(!settings_lock_is_stale(
-            now - Duration::from_secs(1),
-            now
-        ));
-        assert!(!settings_lock_is_stale(
-            now + Duration::from_secs(30),
-            now
-        ));
+        assert!(settings_lock_is_stale(now - Duration::from_secs(300), now));
+        assert!(!settings_lock_is_stale(now - Duration::from_secs(1), now));
+        assert!(!settings_lock_is_stale(now + Duration::from_secs(30), now));
     }
 }

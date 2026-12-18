@@ -11,9 +11,7 @@ fn startup_pending_root() -> Option<std::path::PathBuf> {
     let root = core::library::Library::configured(&config_dir)
         .root()
         .to_path_buf();
-    root.join("feedback_pending.json")
-        .is_file()
-        .then_some(root)
+    root.join("feedback_pending.json").is_file().then_some(root)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

@@ -11,13 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
 /// Keep in lockstep with the CHECK constraint on `files.kind`.
-pub const ALLOWED_KINDS: [&str; 5] = [
-    "جزوه",
-    "نمونه\u{200C}سوال",
-    "کاربرگ",
-    "تکلیف",
-    "سایر",
-];
+pub const ALLOWED_KINDS: [&str; 5] = ["جزوه", "نمونه\u{200C}سوال", "کاربرگ", "تکلیف", "سایر"];
 
 pub const SCHEMA_VERSION: i64 = 2;
 
@@ -224,16 +218,13 @@ pub fn open_existing(db_path: &Path) -> Result<Connection, rusqlite::Error> {
 /// error here, so a vanished file can never be silently recreated
 /// by opening it. Callers validate the expected columns next.
 pub fn open_existing_readwrite(db_path: &Path) -> Result<Connection, String> {
-    let conn = Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-    )
-    .map_err(|e| e.to_string())?;
+    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(|e| e.to_string())?;
     check_schema_version(&conn)?;
     conn.execute_batch(
         "PRAGMA synchronous=FULL;\nPRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;",
     )
-        .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())?;
     Ok(conn)
 }
 
@@ -289,9 +280,7 @@ fn migrate(conn: &mut Connection) -> Result<(), String> {
     }
     for target in (version + 1)..=SCHEMA_VERSION {
         let tx = conn.transaction().map_err(|e| e.to_string())?;
-        if target == 1
-            && !has_column(&tx, "files", "lesson").map_err(|e| e.to_string())?
-        {
+        if target == 1 && !has_column(&tx, "files", "lesson").map_err(|e| e.to_string())? {
             tx.execute("ALTER TABLE files ADD COLUMN lesson INTEGER", [])
                 .map_err(|e| e.to_string())?;
         }
@@ -418,11 +407,8 @@ mod tests {
     use std::path::PathBuf;
 
     fn temp_db(label: &str) -> (PathBuf, Connection) {
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-dbtest-{}-{}",
-            std::process::id(),
-            label
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("darspack-dbtest-{}-{}", std::process::id(), label));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("catalog.db");
@@ -431,7 +417,8 @@ mod tests {
     }
 
     fn user_version(conn: &Connection) -> i64 {
-        conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap()
+        conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap()
     }
 
     #[test]
@@ -471,7 +458,9 @@ mod tests {
         let a = get_or_create(&conn, "subjects", "ریاضی").unwrap().unwrap();
         let b = get_or_create(&conn, "subjects", "رياضي").unwrap().unwrap(); // Arabic ي
         assert_eq!(a, b);
-        let c = get_or_create(&conn, "subjects", "علوم تجربی").unwrap().unwrap();
+        let c = get_or_create(&conn, "subjects", "علوم تجربی")
+            .unwrap()
+            .unwrap();
         assert_ne!(a, c);
         assert_eq!(get_or_create(&conn, "subjects", "   ").unwrap(), None);
         assert_eq!(get_or_create(&conn, "files", "x").unwrap(), None); // not whitelisted
@@ -525,7 +514,8 @@ mod tests {
         // Build an old (v0) catalog shape by hand: schema without `lesson`,
         // user_version left at 0, one legacy hint rule.
         conn.execute_batch(SCHEMA).unwrap();
-        conn.execute("ALTER TABLE files DROP COLUMN lesson", []).unwrap();
+        conn.execute("ALTER TABLE files DROP COLUMN lesson", [])
+            .unwrap();
         let subject = get_or_create(&conn, "subjects", "ریاضی").unwrap().unwrap();
         conn.execute(
             "INSERT INTO hint_rules(token, subject_id, hits, last_used) \
@@ -618,7 +608,10 @@ mod tests {
         let drifted_id = conn.last_insert_rowid();
 
         let found = get_or_create(&conn, "subjects", "ریاضی").unwrap().unwrap();
-        assert_eq!(found, drifted_id, "the drifted row is repaired, not duplicated");
+        assert_eq!(
+            found, drifted_id,
+            "the drifted row is repaired, not duplicated"
+        );
         let stored_key: String = conn
             .query_row(
                 "SELECT normalized FROM subjects WHERE id = ?1",

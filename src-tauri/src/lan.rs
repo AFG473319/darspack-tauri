@@ -78,12 +78,65 @@ const BLOCKED_TYPE_MESSAGE: &str = "این نوع فایل پذیرفته نمی
 const ACTIVE_CONTENT_EXTS: &[&str] = &[".html", ".htm", ".xhtml", ".svg", ".xml", ".swf"];
 
 const BLOCKED_UPLOAD_EXTS: &[&str] = &[
-    ".exe", ".dll", ".sys", ".drv", ".com", ".scr", ".cpl", ".ocx", ".bat", ".cmd", ".ps1",
-    ".psm1", ".psd1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".msi", ".msp",
-    ".msm", ".apk", ".appx", ".appxbundle", ".msix", ".msixbundle", ".gadget", ".jar", ".py",
-    ".pyw", ".pyc", ".sh", ".bash", ".zsh", ".pl", ".rb", ".php", ".reg", ".inf", ".lnk",
-    ".pif", ".application", ".scf", ".sct", ".html", ".htm", ".xhtml", ".svg", ".xml", ".swf",
-    ".url", ".webloc", ".desktop", ".msc", ".chm", ".jnlp", ".appref-ms",
+    ".exe",
+    ".dll",
+    ".sys",
+    ".drv",
+    ".com",
+    ".scr",
+    ".cpl",
+    ".ocx",
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".psm1",
+    ".psd1",
+    ".vbs",
+    ".vbe",
+    ".js",
+    ".jse",
+    ".wsf",
+    ".wsh",
+    ".hta",
+    ".msi",
+    ".msp",
+    ".msm",
+    ".apk",
+    ".appx",
+    ".appxbundle",
+    ".msix",
+    ".msixbundle",
+    ".gadget",
+    ".jar",
+    ".py",
+    ".pyw",
+    ".pyc",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".pl",
+    ".rb",
+    ".php",
+    ".reg",
+    ".inf",
+    ".lnk",
+    ".pif",
+    ".application",
+    ".scf",
+    ".sct",
+    ".html",
+    ".htm",
+    ".xhtml",
+    ".svg",
+    ".xml",
+    ".swf",
+    ".url",
+    ".webloc",
+    ".desktop",
+    ".msc",
+    ".chm",
+    ".jnlp",
+    ".appref-ms",
 ];
 
 /// Longest sender name an upload may carry, matching the bound
@@ -190,9 +243,8 @@ fn fallback_random_u64() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0x9E37_79B9_7F4A_7C15);
-    let mut x = nanos
-        ^ ((std::process::id() as u64) << 32)
-        ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut x =
+        nanos ^ ((std::process::id() as u64) << 32) ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     x ^= x >> 30;
     x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x ^= x >> 27;
@@ -616,9 +668,7 @@ impl HandlerSemaphore {
             let mut active = self.active.lock().unwrap();
             if *active < self.max {
                 *active += 1;
-                return Some(HandlerPermit {
-                    sem: self.clone(),
-                });
+                return Some(HandlerPermit { sem: self.clone() });
             }
             let _ = self
                 .freed
@@ -643,9 +693,7 @@ impl HandlerSemaphore {
             let mut active = self.active.lock().unwrap();
             if *active < self.max {
                 *active += 1;
-                return Some(HandlerPermit {
-                    sem: self.clone(),
-                });
+                return Some(HandlerPermit { sem: self.clone() });
             }
             let now = Instant::now();
             if now >= end {
@@ -696,7 +744,11 @@ fn make_qr(url: &str) -> String {
 
 fn info_locked(g: &mut Inner) -> LanInfo {
     expire_if_passed(g);
-    let urls = if g.running { urls_for(g.port) } else { Vec::new() };
+    let urls = if g.running {
+        urls_for(g.port)
+    } else {
+        Vec::new()
+    };
     let qr_svg = if g.running {
         urls.first().map(|u| make_qr(u)).unwrap_or_default()
     } else {
@@ -704,10 +756,7 @@ fn info_locked(g: &mut Inner) -> LanInfo {
     };
     let expires_at = if g.running {
         g.deadline.and_then(|deadline| {
-            let now_unix = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .ok()?
-                .as_secs();
+            let now_unix = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
             let now = Instant::now();
             let remaining = if deadline > now {
                 deadline.duration_since(now).as_secs()
@@ -870,9 +919,7 @@ fn serve_loop(
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
                 let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
-                let Some(connection_permit) =
-                    connections.acquire(&inner, &stop, generation)
-                else {
+                let Some(connection_permit) = connections.acquire(&inner, &stop, generation) else {
                     let _ = stream.shutdown(Shutdown::Both);
                     break;
                 };
@@ -1081,7 +1128,9 @@ fn parse_request_head(head: &[u8]) -> Option<ParsedHead> {
     let keep_alive = if version == "HTTP/1.1" {
         !connection.split(',').any(|token| token.trim() == "close")
     } else {
-        connection.split(',').any(|token| token.trim() == "keep-alive")
+        connection
+            .split(',')
+            .any(|token| token.trim() == "keep-alive")
     };
     Some(ParsedHead {
         method,
@@ -1093,9 +1142,8 @@ fn parse_request_head(head: &[u8]) -> Option<ParsedHead> {
 }
 
 fn write_plain_error(stream: &mut TcpStream, status: u16, reason: &str) -> std::io::Result<()> {
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-    );
+    let head =
+        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     stream.write_all(head.as_bytes())
 }
 
@@ -1114,12 +1162,15 @@ struct Header {
 
 impl Header {
     fn from_bytes(name: &[u8], value: &[u8]) -> Result<Header, ()> {
-        let field = std::str::from_utf8(name).map_err(|_| ())?.trim().to_string();
-        let value = std::str::from_utf8(value).map_err(|_| ())?.trim().to_string();
-        if field.is_empty()
-            || field.contains(['\r', '\n', ':'])
-            || value.contains(['\r', '\n'])
-        {
+        let field = std::str::from_utf8(name)
+            .map_err(|_| ())?
+            .trim()
+            .to_string();
+        let value = std::str::from_utf8(value)
+            .map_err(|_| ())?
+            .trim()
+            .to_string();
+        if field.is_empty() || field.contains(['\r', '\n', ':']) || value.contains(['\r', '\n']) {
             return Err(());
         }
         Ok(Header { field, value })
@@ -1426,11 +1477,20 @@ fn send_bytes(
 }
 
 fn send_text(req: Request, gate: &LiveGate, code: u16, text: &str) {
-    send_bytes(req, gate, code, text.as_bytes().to_vec(), "text/plain", None);
+    send_bytes(
+        req,
+        gate,
+        code,
+        text.as_bytes().to_vec(),
+        "text/plain",
+        None,
+    );
 }
 
 fn send_json(req: Request, gate: &LiveGate, code: u16, value: &serde_json::Value) {
-    let body = serde_json::to_string(value).unwrap_or_default().into_bytes();
+    let body = serde_json::to_string(value)
+        .unwrap_or_default()
+        .into_bytes();
     send_bytes(
         req,
         gate,
@@ -1558,8 +1618,9 @@ fn pin_gate(
     if !gate.is_live() {
         return None;
     }
-    let Some(_preauth_permit) =
-        snapshot.preauth_gate.acquire_timeout(gate, PREAUTH_ACQUIRE_TIMEOUT)
+    let Some(_preauth_permit) = snapshot
+        .preauth_gate
+        .acquire_timeout(gate, PREAUTH_ACQUIRE_TIMEOUT)
     else {
         send_error(req, gate, 503, "busy");
         return None;
@@ -1671,7 +1732,11 @@ fn refresh_search_availability(
     for (id, present, expected) in &updates {
         let _ = tx.execute(
             "UPDATE files SET available = ?1 WHERE id = ?2 AND available <> ?3",
-            params![if *present { 1 } else { 0 }, id, if *expected { 1 } else { 0 }],
+            params![
+                if *present { 1 } else { 0 },
+                id,
+                if *expected { 1 } else { 0 }
+            ],
         );
     }
     // The commit permit is held across the commit itself: a stop
@@ -1683,12 +1748,7 @@ fn refresh_search_availability(
     let _ = tx.commit();
 }
 
-fn handle(
-    req: Request,
-    inner: Arc<Mutex<Inner>>,
-    stop: Arc<AtomicBool>,
-    generation: u64,
-) {
+fn handle(req: Request, inner: Arc<Mutex<Inner>>, stop: Arc<AtomicBool>, generation: u64) {
     let gate = LiveGate::new(inner.clone(), stop, generation);
     if !gate.is_live() {
         return;
@@ -1732,7 +1792,14 @@ fn handle_get(
             );
         }
         "/favicon.ico" => {
-            send_bytes(req, gate, 200, FAVICON_SVG.as_bytes().to_vec(), "image/svg+xml", None);
+            send_bytes(
+                req,
+                gate,
+                200,
+                FAVICON_SVG.as_bytes().to_vec(),
+                "image/svg+xml",
+                None,
+            );
         }
         "/manifest.webmanifest" => {
             send_bytes(
@@ -1865,13 +1932,8 @@ fn handle_get(
                         refresh_search_availability(&lib, &mut conn, &mut found, gate);
                         found
                     });
-                    let total = search::search_total(
-                        &conn,
-                        &q,
-                        subject_id,
-                        kind.as_deref(),
-                        unclassified,
-                    );
+                    let total =
+                        search::search_total(&conn, &q, subject_id, kind.as_deref(), unclassified);
                     match (rows, total) {
                         (Ok(rows), Ok(total)) => {
                             let truncated = total > rows.len() as i64;
@@ -2039,18 +2101,15 @@ fn serve_file(
                     return;
                 }
                 let mut resp = Response::empty(416);
-                if let Ok(h) = Header::from_bytes(
-                    &b"Content-Range"[..],
-                    format!("bytes */{size}").as_bytes(),
-                ) {
+                if let Ok(h) =
+                    Header::from_bytes(&b"Content-Range"[..], format!("bytes */{size}").as_bytes())
+                {
                     resp = resp.with_header(h);
                 }
                 if let Ok(h) = Header::from_bytes(&b"Content-Length"[..], &b"0"[..]) {
                     resp = resp.with_header(h);
                 }
-                if let Ok(h) =
-                    Header::from_bytes(&b"X-Content-Type-Options"[..], &b"nosniff"[..])
-                {
+                if let Ok(h) = Header::from_bytes(&b"X-Content-Type-Options"[..], &b"nosniff"[..]) {
                     resp = resp.with_header(h);
                 }
                 if let Ok(h) =
@@ -2104,12 +2163,11 @@ fn serve_file(
     // Never let the browser second-guess the fixed type above into
     // something executable.
     push_header(&b"X-Content-Type-Options"[..], &b"nosniff"[..]);
-    let disposition_value =
-        format!("{disposition}; filename*=UTF-8''{}", pct_encode_segment(&original_name));
-    push_header(
-        &b"Content-Disposition"[..],
-        disposition_value.as_bytes(),
+    let disposition_value = format!(
+        "{disposition}; filename*=UTF-8''{}",
+        pct_encode_segment(&original_name)
     );
+    push_header(&b"Content-Disposition"[..], disposition_value.as_bytes());
     push_header(&b"Accept-Ranges"[..], &b"bytes"[..]);
     if status == 206 {
         let range_value = format!("bytes {start}-{end}/{size}");
@@ -2127,10 +2185,7 @@ fn serve_file(
         gate: gate.clone(),
     };
     let data_len = Some(usize::try_from(length).unwrap_or(usize::MAX));
-    let resp = apply_headers(
-        Response::empty(status).with_data(reader, data_len),
-        headers,
-    );
+    let resp = apply_headers(Response::empty(status).with_data(reader, data_len), headers);
     let _ = req.respond(resp);
 }
 
@@ -2379,11 +2434,7 @@ fn sync_meta_fields_bounded(meta: &SyncMeta) -> bool {
             .map(|s| s.chars().count() <= max)
             .unwrap_or(true)
     };
-    let number_ok = |value: Option<i64>| {
-        value
-            .map(|n| (1..=40).contains(&n))
-            .unwrap_or(true)
-    };
+    let number_ok = |value: Option<i64>| value.map(|n| (1..=40).contains(&n)).unwrap_or(true);
     within(&meta.subject, 120)
         && within(&meta.school_year, 32)
         && within(&meta.note, 5000)
@@ -2391,10 +2442,7 @@ fn sync_meta_fields_bounded(meta: &SyncMeta) -> bool {
         && number_ok(meta.chapter)
         && number_ok(meta.lesson)
         && meta.tags.len() <= 64
-        && meta
-            .tags
-            .iter()
-            .all(|t| t.chars().count() <= 100)
+        && meta.tags.iter().all(|t| t.chars().count() <= 100)
 }
 
 fn handle_browser_upload(
@@ -2425,8 +2473,8 @@ fn handle_browser_upload(
         None => None,
     };
     let lesson_hint = int_param(params, "lesson").filter(|n| (1..=40).contains(n));
-    let subject_hint = param(params, "subject")
-        .filter(|s| !s.is_empty() && s.chars().count() <= 120);
+    let subject_hint =
+        param(params, "subject").filter(|s| !s.is_empty() && s.chars().count() <= 120);
 
     if !reserve_upload_bytes(gate, length as u64) {
         return send_error(req, gate, 413, "size");
@@ -2490,10 +2538,7 @@ fn handle_browser_upload(
         }
         ("imported", format!("«{name}» افزوده شد"))
     } else if let Some(skipped) = report.skipped.first() {
-        (
-            "duplicate",
-            duplicate_message(&name, &skipped.duplicate_of),
-        )
+        ("duplicate", duplicate_message(&name, &skipped.duplicate_of))
     } else {
         return send_error(req, gate, 500, "import");
     };
@@ -2529,10 +2574,7 @@ fn handle_sync_upload(
     let expected_sha = param(params, "sha256")
         .map(|s| s.trim().to_lowercase())
         .unwrap_or_default();
-    let sha_valid = expected_sha.len() == 64
-        && expected_sha
-            .chars()
-            .all(|c| c.is_ascii_hexdigit());
+    let sha_valid = expected_sha.len() == 64 && expected_sha.chars().all(|c| c.is_ascii_hexdigit());
     if !sha_valid {
         return send_error(req, gate, 400, "sha");
     }
@@ -2619,7 +2661,12 @@ fn handle_sync_upload(
                 // fresh row is blank, so the merge decides which
                 // fields land, and only a successful merge reports
                 // any of them as applied.
-                match sync::apply_meta_fill_blanks_if_live(&mut conn, &computed_sha, &meta, Some(gate)) {
+                match sync::apply_meta_fill_blanks_if_live(
+                    &mut conn,
+                    &computed_sha,
+                    &meta,
+                    Some(gate),
+                ) {
                     Ok((_merged_rows, applied_fields, conflicts)) => (
                         "imported",
                         format!("«{name}» افزوده شد"),
@@ -2639,10 +2686,19 @@ fn handle_sync_upload(
             Ok(r) if !r.skipped.is_empty() => {
                 // Raced with a concurrent import of the same content.
                 let dup = r.skipped[0].duplicate_of.clone();
-                match sync::apply_meta_fill_blanks_if_live(&mut conn, &computed_sha, &meta, Some(gate)) {
-                    Ok((rows, applied, conflicts)) => {
-                        ("duplicate", duplicate_message(&name, &dup), applied, conflicts, rows)
-                    }
+                match sync::apply_meta_fill_blanks_if_live(
+                    &mut conn,
+                    &computed_sha,
+                    &meta,
+                    Some(gate),
+                ) {
+                    Ok((rows, applied, conflicts)) => (
+                        "duplicate",
+                        duplicate_message(&name, &dup),
+                        applied,
+                        conflicts,
+                        rows,
+                    ),
                     Err(_) => return send_error(req, gate, 500, "db"),
                 }
             }
@@ -2749,15 +2805,24 @@ fn handle_sync_meta(mut req: Request, root: &Path, gate: &LiveGate) {
         return send_error(req, gate, 400, "meta");
     }
     let meta = SyncMeta {
-        subject: value.get("subject").and_then(|s| s.as_str()).map(str::to_string),
+        subject: value
+            .get("subject")
+            .and_then(|s| s.as_str())
+            .map(str::to_string),
         chapter: value.get("chapter").and_then(|s| s.as_i64()),
         lesson: value.get("lesson").and_then(|s| s.as_i64()),
-        kind: value.get("kind").and_then(|s| s.as_str()).map(str::to_string),
+        kind: value
+            .get("kind")
+            .and_then(|s| s.as_str())
+            .map(str::to_string),
         school_year: value
             .get("school_year")
             .and_then(|s| s.as_str())
             .map(str::to_string),
-        note: value.get("note").and_then(|s| s.as_str()).map(str::to_string),
+        note: value
+            .get("note")
+            .and_then(|s| s.as_str())
+            .map(str::to_string),
         tags: value
             .get("tags")
             .and_then(|t| t.as_array())
@@ -3052,10 +3117,7 @@ mod tests {
 
     #[test]
     fn lan_pin_gate_and_sync_endpoints() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-lantest-{}",
-            std::process::id()
-        ));
+        let base = std::env::temp_dir().join(format!("darspack-lantest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let lib = Library::new(base.join("library"));
         {
@@ -3149,10 +3211,8 @@ mod tests {
 
     #[test]
     fn search_availability_refresh_only_touches_given_rows() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-lansearchrefresh-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("darspack-lansearchrefresh-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let lib = Library::new(base.join("library"));
         {
@@ -3161,15 +3221,8 @@ mod tests {
         }
         let mut conn = lib.connect().unwrap();
         let gate = test_gate();
-        let mut rows = crate::core::search::search(
-            &conn,
-            "",
-            None,
-            None,
-            false,
-            SEARCH_LIMIT,
-        )
-        .unwrap();
+        let mut rows =
+            crate::core::search::search(&conn, "", None, None, false, SEARCH_LIMIT).unwrap();
         assert!(rows.len() >= 2);
         assert!(rows.iter().all(|r| r.available));
 
@@ -3213,10 +3266,8 @@ mod tests {
 
     #[test]
     fn search_refresh_keeps_a_concurrent_connections_repair() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-lansearchrace-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("darspack-lansearchrace-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let lib = Library::new(base.join("library"));
         {
@@ -3225,15 +3276,8 @@ mod tests {
         }
         let mut conn = lib.connect().unwrap();
         let gate = test_gate();
-        let mut rows = crate::core::search::search(
-            &conn,
-            "",
-            None,
-            None,
-            false,
-            SEARCH_LIMIT,
-        )
-        .unwrap();
+        let mut rows =
+            crate::core::search::search(&conn, "", None, None, false, SEARCH_LIMIT).unwrap();
         let first_id = rows[0].id;
         let stored_name: String = conn
             .query_row(
@@ -3272,10 +3316,8 @@ mod tests {
 
     #[test]
     fn sync_manifest_reports_a_file_that_came_back_available() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-lansyncback-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("darspack-lansyncback-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let lib = Library::new(base.join("library"));
         {
@@ -3300,9 +3342,7 @@ mod tests {
         {
             let conn = lib.connect().unwrap();
             let rows = lib.list_files(&conn).unwrap();
-            assert!(
-                !rows.iter().find(|f| f.id == victim_id).unwrap().available
-            );
+            assert!(!rows.iter().find(|f| f.id == victim_id).unwrap().available);
         }
         std::fs::write(&stored_path, "back again\n").unwrap();
 
@@ -3336,10 +3376,7 @@ mod tests {
 
     #[test]
     fn auto_stop_can_be_turned_off_and_on_without_restarting() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-lanauto-{}",
-            std::process::id()
-        ));
+        let base = std::env::temp_dir().join(format!("darspack-lanauto-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let lib = Library::new(base.join("library"));
         {
@@ -3390,10 +3427,7 @@ mod tests {
 
     #[test]
     fn upload_name_helpers() {
-        assert_eq!(
-            upload_basename("C:\\dir\\جزوه ریاضی.pdf"),
-            "جزوه ریاضی.pdf"
-        );
+        assert_eq!(upload_basename("C:\\dir\\جزوه ریاضی.pdf"), "جزوه ریاضی.pdf");
         assert_eq!(upload_basename("a/b/c.txt"), "c.txt");
         assert_eq!(upload_basename(""), "upload.bin");
         assert_eq!(upload_basename("a\u{0007}b.txt"), "ab.txt");
@@ -3411,10 +3445,7 @@ mod tests {
 
     #[test]
     fn uploads_keep_the_senders_original_name() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-lannames-{}",
-            std::process::id()
-        ));
+        let base = std::env::temp_dir().join(format!("darspack-lannames-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let lib = Library::new(base.join("library"));
         {
@@ -3686,10 +3717,7 @@ mod tests {
 
     #[test]
     fn expired_session_reports_stopped_and_stays_stopped() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-lanexpired-{}",
-            std::process::id()
-        ));
+        let base = std::env::temp_dir().join(format!("darspack-lanexpired-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let lib = Library::new(base.join("library"));
         {
@@ -3743,10 +3771,8 @@ mod tests {
     #[test]
     fn gated_reader_streams_a_slice_then_stops() {
         use std::io::{Seek, SeekFrom};
-        let path = std::env::temp_dir().join(format!(
-            "darspack-rangetest-{}.txt",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("darspack-rangetest-{}.txt", std::process::id()));
         std::fs::write(&path, b"abcdefghij").unwrap();
         let inner = Arc::new(Mutex::new(Inner {
             running: true,
@@ -3773,10 +3799,8 @@ mod tests {
 
     #[test]
     fn sync_meta_body_over_the_cap_is_rejected() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-lansyncmeta-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("darspack-lansyncmeta-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let lib = Library::new(base.join("library"));
         {
@@ -3803,10 +3827,7 @@ mod tests {
 
     #[test]
     fn lan_paths_on_a_missing_catalog_create_nothing() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-lanmissing-{}",
-            std::process::id()
-        ));
+        let base = std::env::temp_dir().join(format!("darspack-lanmissing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         // The library folder itself is never created.
         let root = base.join("library");
@@ -3846,10 +3867,7 @@ mod tests {
 
     #[test]
     fn active_content_uploads_are_refused() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-lanactive-{}",
-            std::process::id()
-        ));
+        let base = std::env::temp_dir().join(format!("darspack-lanactive-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let lib = Library::new(base.join("library"));
         {
@@ -3859,7 +3877,13 @@ mod tests {
         let shared = LanShared::default();
         let info = start(&shared, root, true).unwrap();
 
-        for name in ["page.html", "PAGE.HTML", "icon.svg", "page.xhtml", "data.xml"] {
+        for name in [
+            "page.html",
+            "PAGE.HTML",
+            "icon.svg",
+            "page.xhtml",
+            "data.xml",
+        ] {
             let body = "<html>body</html>";
             let resp = raw_http(
                 info.port,
@@ -3910,10 +3934,8 @@ mod tests {
 
     #[test]
     fn sync_meta_overlong_fields_are_rejected() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-lanmetabounds-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("darspack-lanmetabounds-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let lib = Library::new(base.join("library"));
         {
@@ -3934,9 +3956,7 @@ mod tests {
         let info = start(&shared, root, true).unwrap();
 
         let long_subject = "x".repeat(121);
-        let body = format!(
-            "{{\"sha256\":\"{sha}\",\"subject\":\"{long_subject}\"}}"
-        );
+        let body = format!("{{\"sha256\":\"{sha}\",\"subject\":\"{long_subject}\"}}");
         let resp = raw_http(
             info.port,
             &format!(
@@ -3962,10 +3982,7 @@ mod tests {
     }
     #[test]
     fn stopping_sharing_closes_a_stalled_connection() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-lanstall-{}",
-            std::process::id()
-        ));
+        let base = std::env::temp_dir().join(format!("darspack-lanstall-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let root = base.join("library");
         let shared = LanShared::default();
@@ -3994,5 +4011,4 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&base);
     }
-
 }

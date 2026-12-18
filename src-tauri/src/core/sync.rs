@@ -89,10 +89,7 @@ pub fn catalog_manifest(conn: &Connection) -> Result<serde_json::Value, String> 
         .map_err(err_text)?;
     let mut map = serde_json::Map::new();
     for (sha, name, size) in rows {
-        map.insert(
-            sha,
-            serde_json::json!({ "name": name, "size": size }),
-        );
+        map.insert(sha, serde_json::json!({ "name": name, "size": size }));
     }
     Ok(serde_json::Value::Object(map))
 }
@@ -180,9 +177,7 @@ pub fn sync_manifest(conn: &Connection, lib: &Library) -> Result<serde_json::Val
             )
             .map_err(err_text)?;
         let tag_rows = stmt
-            .query_map([], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
             .map_err(err_text)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(err_text)?;
@@ -255,8 +250,7 @@ pub fn sync_manifest(conn: &Connection, lib: &Library) -> Result<serde_json::Val
             continue;
         }
         let (mtime_secs, mtime_ns) = mtime_key(&metadata);
-        let Some(sha) = cached_trash_hash(&trash_path, metadata.len(), mtime_secs, mtime_ns)
-        else {
+        let Some(sha) = cached_trash_hash(&trash_path, metadata.len(), mtime_secs, mtime_ns) else {
             continue;
         };
         trashed.push(serde_json::json!({
@@ -322,10 +316,7 @@ fn valid_chapter_lesson(value: Option<i64>) -> Option<i64> {
 }
 
 fn stored_text_is_blank(value: &Option<String>) -> bool {
-    value
-        .as_ref()
-        .map(|s| s.trim().is_empty())
-        .unwrap_or(true)
+    value.as_ref().map(|s| s.trim().is_empty()).unwrap_or(true)
 }
 
 /// Apply one device's metadata record to every local row with this hash,
@@ -516,15 +507,10 @@ pub fn apply_meta_fill_blanks_if_live(
         }
         if !clean_tags.is_empty() {
             if current_tags.is_empty() {
-                tx.execute(
-                    "DELETE FROM file_tags WHERE file_id = ?1",
-                    params![id],
-                )
-                .map_err(err_text)?;
+                tx.execute("DELETE FROM file_tags WHERE file_id = ?1", params![id])
+                    .map_err(err_text)?;
                 for tag in &clean_tags {
-                    if let Some(tag_id) =
-                        db::get_or_create(&tx, "tags", tag).map_err(err_text)?
-                    {
+                    if let Some(tag_id) = db::get_or_create(&tx, "tags", tag).map_err(err_text)? {
                         tx.execute(
                             "INSERT OR IGNORE INTO file_tags(file_id, tag_id) VALUES (?1, ?2)",
                             params![id, tag_id],
@@ -565,12 +551,7 @@ pub fn apply_meta_fill_blanks_if_live(
     }
 
     if changed_rows > 0 {
-        db::log(
-            &tx,
-            "sync_meta",
-            &format!("{}…", &sha[..sha.len().min(12)]),
-        )
-        .map_err(err_text)?;
+        db::log(&tx, "sync_meta", &format!("{}…", &sha[..sha.len().min(12)])).map_err(err_text)?;
     }
     // Hold the gate permit across the commit itself: when the
     // carrying session is gone, the transaction rolls back as it
@@ -601,10 +582,8 @@ mod tests {
     use std::path::PathBuf;
 
     fn setup(label: &str) -> (PathBuf, Library, rusqlite::Connection) {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-synctest-{label}-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("darspack-synctest-{label}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let lib = Library::new(base.join("library"));
         let mut conn = lib.connect().unwrap();
@@ -618,7 +597,9 @@ mod tests {
         let manifest = sync_manifest(&conn, &lib).unwrap();
         let files = manifest["files"].as_array().unwrap();
         assert_eq!(files.len(), 9);
-        assert!(files.iter().all(|f| f["sha256"].as_str().unwrap().len() == 64));
+        assert!(files
+            .iter()
+            .all(|f| f["sha256"].as_str().unwrap().len() == 64));
         assert!(manifest["trashed"].as_array().unwrap().is_empty());
 
         let basic = catalog_manifest(&conn).unwrap();
@@ -684,9 +665,11 @@ mod tests {
     fn manifest_does_not_claim_a_missing_file_available() {
         let (base, lib, conn) = setup("missingfile");
         let (id, stored_name): (i64, String) = conn
-            .query_row("SELECT id, stored_name FROM files ORDER BY id LIMIT 1", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row(
+                "SELECT id, stored_name FROM files ORDER BY id LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .unwrap();
         let path = lib.root().join("files").join(&stored_name);
         assert!(path.is_file());
@@ -714,7 +697,10 @@ mod tests {
         let first = cached_trash_hash(&path, meta.len(), secs, ns).unwrap();
         assert_eq!(first, hash_file(&path).unwrap());
         // A matching key reuses the cached hash.
-        assert_eq!(cached_trash_hash(&path, meta.len(), secs, ns).unwrap(), first);
+        assert_eq!(
+            cached_trash_hash(&path, meta.len(), secs, ns).unwrap(),
+            first
+        );
 
         std::fs::write(&path, b"bbbb").unwrap();
         assert_ne!(hash_file(&path).unwrap(), first);
@@ -740,11 +726,7 @@ mod tests {
 
     impl CommitGate for FirstHoldOnlyGateSync {
         fn hold(&self) -> Option<Box<dyn Send + '_>> {
-            if self
-                .calls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                == 0
-            {
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                 Some(Box::new(()))
             } else {
                 None
@@ -803,11 +785,8 @@ mod tests {
             )
             .unwrap();
         // A whitespace-only stored note counts as blank.
-        conn.execute(
-            "UPDATE files SET note = '   ' WHERE id = ?1",
-            params![id],
-        )
-        .unwrap();
+        conn.execute("UPDATE files SET note = '   ' WHERE id = ?1", params![id])
+            .unwrap();
 
         let mut tags: Vec<String> = (0..70).map(|i| format!("tag{i}")).collect();
         tags.push("x".repeat(101));

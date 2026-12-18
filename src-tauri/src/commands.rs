@@ -96,8 +96,7 @@ fn paths_equal_lexical(a: &Path, b: &Path) -> bool {
 fn path_within_or_equal(child: &Path, parent: &Path) -> bool {
     let child_key = component_keys(child);
     let parent_key = component_keys(parent);
-    child_key.len() >= parent_key.len()
-        && child_key[..parent_key.len()] == parent_key[..]
+    child_key.len() >= parent_key.len() && child_key[..parent_key.len()] == parent_key[..]
 }
 
 /// Resolve as much of `path` as already exists and append the
@@ -216,11 +215,7 @@ enum CatalogOpenMode {
 /// still becomes a library on first open, as before. Resolution
 /// itself creates nothing.
 fn resolve_library_to_open(config_dir: &Path) -> Result<Library, String> {
-    Ok(resolve_library_with_mode_at(
-        config_dir,
-        &crate::core::library::default_library_path(),
-    )?
-    .0)
+    Ok(resolve_library_with_mode_at(config_dir, &crate::core::library::default_library_path())?.0)
 }
 
 /// `resolve_library_to_open` with the default folder supplied by
@@ -309,10 +304,8 @@ fn resolved_for_command(
     app: &tauri::AppHandle,
 ) -> Result<(Library, PathBuf, PathBuf, CatalogOpenMode), String> {
     let dir = config_dir(app)?;
-    let (lib, mode) = resolve_library_with_mode_at(
-        &dir,
-        &crate::core::library::default_library_path(),
-    )?;
+    let (lib, mode) =
+        resolve_library_with_mode_at(&dir, &crate::core::library::default_library_path())?;
     let root = lib.root().to_path_buf();
     Ok((lib, dir, root, mode))
 }
@@ -326,8 +319,7 @@ fn ensure_library_unchanged(config_dir: &Path, expected_root: &Path) -> Result<(
     if paths_equal_lexical(current.root(), expected_root) {
         Ok(())
     } else {
-        Err("کتابخانه در حین انجام عملیات تغییر کرد؛ عملیات انجام نشد. دوباره تلاش کن."
-            .to_string())
+        Err("کتابخانه در حین انجام عملیات تغییر کرد؛ عملیات انجام نشد. دوباره تلاش کن.".to_string())
     }
 }
 
@@ -366,17 +358,12 @@ where
 /// table that already exists with the wrong shape; the column
 /// check names those gaps instead of failing later with a raw
 /// SQL error.
-fn connect_validated(
-    lib: &Library,
-    mode: CatalogOpenMode,
-) -> Result<rusqlite::Connection, String> {
+fn connect_validated(lib: &Library, mode: CatalogOpenMode) -> Result<rusqlite::Connection, String> {
     let conn = match mode {
         CatalogOpenMode::Create => lib.connect()?,
         CatalogOpenMode::Existing => {
             if stored_file_is_symlink(&lib.db_path()) {
-                return Err(
-                    "کاتالوگ کتابخانه یک پیوند نمادین است و باز نشد.".to_string(),
-                );
+                return Err("کاتالوگ کتابخانه یک پیوند نمادین است و باز نشد.".to_string());
             }
             lib.connect_existing()?
         }
@@ -438,9 +425,7 @@ impl LibraryOpGuard {
             Err(std::sync::TryLockError::WouldBlock) => {
                 return Err(SWITCH_IN_PROGRESS_ERROR.to_string())
             }
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                Some(poisoned.into_inner())
-            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
         };
         Ok(LibraryOpGuard {
             _file: None,
@@ -455,9 +440,7 @@ impl LibraryOpGuard {
             Err(std::sync::TryLockError::WouldBlock) => {
                 return Err(SWITCH_IN_PROGRESS_ERROR.to_string())
             }
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                Some(poisoned.into_inner())
-            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
         };
         Ok(LibraryOpGuard {
             _file: None,
@@ -703,10 +686,7 @@ fn cleanup_restored_destination(dest: &Path) {
 /// folder while the app itself moved on. Refuse until sharing stops.
 fn ensure_lan_stopped(state: &LanShared) -> Result<(), String> {
     if lan::status(state).running {
-        return Err(
-            "اشتراک‌گذاری شبکه روشن است؛ پیش از تغییر کتابخانه آن را خاموش کن."
-                .to_string(),
-        );
+        return Err("اشتراک‌گذاری شبکه روشن است؛ پیش از تغییر کتابخانه آن را خاموش کن.".to_string());
     }
     Ok(())
 }
@@ -780,9 +760,9 @@ pub async fn mcp_setup_info(app: tauri::AppHandle) -> Result<McpSetupInfo, Strin
             claude_add_line: launch.claude_add_line(),
             prompt: mcp_launch::build_agent_prompt(&launch),
             mcp_config_json: mcp_launch::config_json(&mcp_launch::build_mcp_config(&launch)),
-            opencode_config_json: mcp_launch::config_json(
-                &mcp_launch::build_opencode_config(&launch),
-            ),
+            opencode_config_json: mcp_launch::config_json(&mcp_launch::build_opencode_config(
+                &launch,
+            )),
         })
     })
     .await
@@ -813,12 +793,59 @@ pub async fn list_files(app: tauri::AppHandle) -> Result<Vec<FileRow>, String> {
 /// confirmation before the OS viewer is handed the file. Mirrors
 /// the blocklist applied to LAN uploads.
 const BLOCKED_OPEN_EXTS: &[&str] = &[
-    ".exe", ".dll", ".sys", ".drv", ".com", ".scr", ".cpl", ".ocx", ".bat", ".cmd", ".ps1",
-    ".psm1", ".psd1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".msi", ".msp",
-    ".msm", ".apk", ".appx", ".appxbundle", ".msix", ".msixbundle", ".gadget", ".jar", ".py",
-    ".pyw", ".pyc", ".sh", ".bash", ".zsh", ".pl", ".rb", ".php", ".reg", ".inf", ".lnk",
-    ".pif", ".application", ".scf", ".sct", ".url", ".webloc", ".desktop", ".msc", ".chm",
-    ".jnlp", ".appref-ms",
+    ".exe",
+    ".dll",
+    ".sys",
+    ".drv",
+    ".com",
+    ".scr",
+    ".cpl",
+    ".ocx",
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".psm1",
+    ".psd1",
+    ".vbs",
+    ".vbe",
+    ".js",
+    ".jse",
+    ".wsf",
+    ".wsh",
+    ".hta",
+    ".msi",
+    ".msp",
+    ".msm",
+    ".apk",
+    ".appx",
+    ".appxbundle",
+    ".msix",
+    ".msixbundle",
+    ".gadget",
+    ".jar",
+    ".py",
+    ".pyw",
+    ".pyc",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".pl",
+    ".rb",
+    ".php",
+    ".reg",
+    ".inf",
+    ".lnk",
+    ".pif",
+    ".application",
+    ".scf",
+    ".sct",
+    ".url",
+    ".webloc",
+    ".desktop",
+    ".msc",
+    ".chm",
+    ".jnlp",
+    ".appref-ms",
 ];
 
 /// The extension carried by one name, if any. Trailing dots and
@@ -1363,7 +1390,9 @@ const MAX_FEEDBACK_DRAFT_BYTES: usize = 1024 * 1024;
 
 /// Refuse a draft whose serialized form exceeds the cap.
 fn validate_feedback_draft_size(draft: &serde_json::Value) -> Result<(), String> {
-    let len = serde_json::to_string(draft).map(|text| text.len()).unwrap_or(0);
+    let len = serde_json::to_string(draft)
+        .map(|text| text.len())
+        .unwrap_or(0);
     if len > MAX_FEEDBACK_DRAFT_BYTES {
         return Err("پیش‌نویس بازخورد بیش از حد بزرگ است و ذخیره نشد.".to_string());
     }
@@ -1371,9 +1400,7 @@ fn validate_feedback_draft_size(draft: &serde_json::Value) -> Result<(), String>
 }
 
 #[tauri::command]
-pub async fn get_feedback_draft(
-    app: tauri::AppHandle,
-) -> Result<serde_json::Value, String> {
+pub async fn get_feedback_draft(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
     let (lib, dir, expected_root, _catalog_mode) = resolved_for_command(&app)?;
     let root = lib.root().to_path_buf();
     run_blocking_guarded(dir, expected_root, move || {
@@ -1540,8 +1567,7 @@ pub async fn set_library_path(
             Some(p) => {
                 let current = Library::configured(&dir).root().to_path_buf();
                 let target = absolute_against(&dir, Path::new(p.trim()));
-                let validated =
-                    crate::core::library::validate_switch_target(&current, &target)?;
+                let validated = crate::core::library::validate_switch_target(&current, &target)?;
                 validate_catalog_for_switch(&validated)?;
                 Some(validated.to_string_lossy().into_owned())
             }
@@ -1640,8 +1666,7 @@ mod tests {
         let dir = temp_config_dir("existingexplicit");
         let library_dir = dir.join("my-library");
         std::fs::create_dir_all(&library_dir).unwrap();
-        let text =
-            serde_json::json!({"libraryPath": library_dir.to_string_lossy()}).to_string();
+        let text = serde_json::json!({"libraryPath": library_dir.to_string_lossy()}).to_string();
         write_settings(&dir, &text);
         let lib = resolve_library_to_open(&dir).unwrap();
         assert_eq!(
@@ -1692,8 +1717,14 @@ mod tests {
         let first = temp_open_path("000001.pdf").unwrap();
         let second = temp_open_path("000001.pdf").unwrap();
         assert_ne!(first, second);
-        assert_eq!(first.file_name().and_then(|n| n.to_str()), Some("000001.pdf"));
-        assert_eq!(second.file_name().and_then(|n| n.to_str()), Some("000001.pdf"));
+        assert_eq!(
+            first.file_name().and_then(|n| n.to_str()),
+            Some("000001.pdf")
+        );
+        assert_eq!(
+            second.file_name().and_then(|n| n.to_str()),
+            Some("000001.pdf")
+        );
         assert!(first.parent().unwrap().is_dir());
         assert!(second.parent().unwrap().is_dir());
         let _ = std::fs::remove_dir_all(first.parent().unwrap());
@@ -1730,8 +1761,7 @@ mod tests {
         let library_dir = dir.join("my-library");
         std::fs::create_dir_all(&library_dir).unwrap();
         std::fs::write(library_dir.join("note.txt"), "x").unwrap();
-        let text =
-            serde_json::json!({"libraryPath": library_dir.to_string_lossy()}).to_string();
+        let text = serde_json::json!({"libraryPath": library_dir.to_string_lossy()}).to_string();
         write_settings(&dir, &text);
         let err = resolve_library_to_open(&dir)
             .map(|lib| lib.root().to_path_buf())
@@ -1765,8 +1795,7 @@ mod tests {
         let dir = temp_config_dir("explicit-empty");
         let library_dir = dir.join("my-library");
         std::fs::create_dir_all(&library_dir).unwrap();
-        let text =
-            serde_json::json!({"libraryPath": library_dir.to_string_lossy()}).to_string();
+        let text = serde_json::json!({"libraryPath": library_dir.to_string_lossy()}).to_string();
         write_settings(&dir, &text);
         let lib = resolve_library_to_open(&dir).unwrap();
         assert_eq!(
@@ -1782,10 +1811,7 @@ mod tests {
         let base = temp_config_dir("rootchanged");
         let lib = base.join("lib");
         assert!(paths_equal_lexical(&lib, &lib.join(".")));
-        assert!(paths_equal_lexical(
-            &lib.join("sub").join(".."),
-            &lib
-        ));
+        assert!(paths_equal_lexical(&lib.join("sub").join(".."), &lib));
         assert!(!paths_equal_lexical(&lib, &base.join("lib2")));
         assert!(!paths_equal_lexical(&lib, &base.join("other").join("lib")));
         let _ = std::fs::remove_dir_all(&base);
@@ -1815,12 +1841,13 @@ mod tests {
         let root = base.join("lib");
         assert!(ensure_destination_outside_library(&root, &root.join("x.zip")).is_err());
         assert!(ensure_destination_outside_library(&root, &root).is_err());
-        assert!(ensure_destination_outside_library(
-            &root,
-            &root.join("files").join("000001.pdf")
-        )
-        .is_err());
-        assert!(ensure_destination_outside_library(&root, &base.join("lib2").join("x.zip")).is_ok());
+        assert!(
+            ensure_destination_outside_library(&root, &root.join("files").join("000001.pdf"))
+                .is_err()
+        );
+        assert!(
+            ensure_destination_outside_library(&root, &base.join("lib2").join("x.zip")).is_ok()
+        );
         assert!(ensure_destination_outside_library(&root, &base.join("out.zip")).is_ok());
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1876,8 +1903,7 @@ mod tests {
     #[test]
     fn feedback_draft_size_cap_refuses_oversized_drafts() {
         assert!(validate_feedback_draft_size(&serde_json::json!({"message": "سلام"})).is_ok());
-        let oversized =
-            serde_json::Value::String("x".repeat(MAX_FEEDBACK_DRAFT_BYTES + 1));
+        let oversized = serde_json::Value::String("x".repeat(MAX_FEEDBACK_DRAFT_BYTES + 1));
         assert!(validate_feedback_draft_size(&oversized).is_err());
     }
 
@@ -2016,7 +2042,10 @@ mod tests {
             .unwrap()
             .expect("shared lock taken");
         let refused = acquire_file_lock(&root, true, Duration::from_millis(200));
-        assert!(matches!(refused, Err(_)), "exclusive is refused while shared is held");
+        assert!(
+            matches!(refused, Err(_)),
+            "exclusive is refused while shared is held"
+        );
         drop(shared);
         let exclusive = acquire_file_lock(&root, true, Duration::from_millis(200))
             .unwrap()
@@ -2049,7 +2078,10 @@ mod tests {
         assert!(!dest.join("files").exists());
         assert!(!dest.join(".trash").exists());
         assert!(!dest.join("feedback.jsonl").exists());
-        assert_eq!(std::fs::read_to_string(dest.join("keep.txt")).unwrap(), "keep");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("keep.txt")).unwrap(),
+            "keep"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -35,22 +35,70 @@ pub fn opencode_command() -> &'static str {
 
 /// One line per tool, kept exact: clients pick tools by name.
 pub const TOOL_SUMMARY: [(&str, &str); 16] = [
-    ("darspack_get_stats", "library size, file counts, dedup savings - call this first"),
-    ("darspack_list_subjects", "registered subjects (درس‌ها) with file counts"),
-    ("darspack_add_subject", "register a missing subject before classifying into it"),
-    ("darspack_get_unclassified_files", "files still missing a subject (the work queue)"),
-    ("darspack_search_files", "search the catalog; Persian-normalized, filterable"),
-    ("darspack_preview_file", "read a text/metadata excerpt to guess subject and chapter"),
-    ("darspack_classify_file", "set subject, chapter, lesson, kind, year, tags, note"),
-    ("darspack_batch_classify", "same as above for many files in one call"),
-    ("darspack_import_file", "copy a file from disk into the library and catalog it"),
-    ("darspack_check_duplicates", "exact duplicate groups (R1) and version conflicts (R2)"),
-    ("darspack_trash_file", "move a file to the reversible trash (never a hard delete)"),
-    ("darspack_list_trash", "list what currently sits in the trash"),
-    ("darspack_restore_trash_file", "restore an item from the trash"),
-    ("darspack_export_package", "build a portable .zip study package with an offline index"),
-    ("darspack_verify_package", "check hashes and manifest of a .zip package"),
-    ("darspack_backup_library", "full library backup ZIP incl. catalog snapshot"),
+    (
+        "darspack_get_stats",
+        "library size, file counts, dedup savings - call this first",
+    ),
+    (
+        "darspack_list_subjects",
+        "registered subjects (درس‌ها) with file counts",
+    ),
+    (
+        "darspack_add_subject",
+        "register a missing subject before classifying into it",
+    ),
+    (
+        "darspack_get_unclassified_files",
+        "files still missing a subject (the work queue)",
+    ),
+    (
+        "darspack_search_files",
+        "search the catalog; Persian-normalized, filterable",
+    ),
+    (
+        "darspack_preview_file",
+        "read a text/metadata excerpt to guess subject and chapter",
+    ),
+    (
+        "darspack_classify_file",
+        "set subject, chapter, lesson, kind, year, tags, note",
+    ),
+    (
+        "darspack_batch_classify",
+        "same as above for many files in one call",
+    ),
+    (
+        "darspack_import_file",
+        "copy a file from disk into the library and catalog it",
+    ),
+    (
+        "darspack_check_duplicates",
+        "exact duplicate groups (R1) and version conflicts (R2)",
+    ),
+    (
+        "darspack_trash_file",
+        "move a file to the reversible trash (never a hard delete)",
+    ),
+    (
+        "darspack_list_trash",
+        "list what currently sits in the trash",
+    ),
+    (
+        "darspack_restore_trash_file",
+        "restore an item from the trash",
+    ),
+    (
+        "darspack_export_package",
+        "build a portable .zip study package with an offline index",
+    ),
+    (
+        "darspack_verify_package",
+        "check hashes and manifest of a .zip package",
+    ),
+    (
+        "darspack_backup_library",
+        "full library backup ZIP incl. catalog snapshot",
+    ),
 ];
 
 /// A ready-to-use `command + args` pair for an MCP client.
@@ -90,7 +138,11 @@ impl McpLaunch {
 
     /// Single copy-pasteable line for a terminal (quoted when needed).
     pub fn command_line(&self) -> String {
-        self.argv().iter().map(|p| quote_part(p)).collect::<Vec<_>>().join(" ")
+        self.argv()
+            .iter()
+            .map(|p| quote_part(p))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// Copy-pasteable one-shot health check, run before registering.
@@ -100,7 +152,11 @@ impl McpLaunch {
 
     /// Registration line for the OpenCode CLI (v2).
     pub fn opencode_add_line(&self) -> String {
-        format!("{} mcp add darspack -- {}", opencode_command(), self.command_line())
+        format!(
+            "{} mcp add darspack -- {}",
+            opencode_command(),
+            self.command_line()
+        )
     }
 
     /// Registration line for the Claude Code CLI.
