@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::db;
-use super::library::{hash_file, is_plain_stored_name, Library};
+use super::library::{hash_file, is_plain_stored_name, CommitGate, Library};
 use super::normalize::match_key;
 
 /// One device's metadata record for a content hash (sync-meta body).
@@ -336,25 +336,27 @@ pub fn apply_meta_fill_blanks(
     sha: &str,
     meta: &SyncMeta,
 ) -> Result<(usize, Vec<String>, Vec<String>), String> {
-    apply_meta_fill_blanks_if_live(conn, sha, meta, &|| true)
+    apply_meta_fill_blanks_if_live(conn, sha, meta, None)
 }
 
-/// As [`apply_meta_fill_blanks`], but `alive` is consulted before
-/// the merge starts and again immediately before the transaction
-/// commits: when it reports false (the session that carried this
-/// record has ended), nothing is written and the merge reports
-/// zero changed rows. The snapshot and the writes happen inside
-/// one IMMEDIATE transaction, so the values the fill decision is
-/// based on cannot change under it, and a non-blank stored value
-/// is never overwritten by a different incoming one.
+/// As [`apply_meta_fill_blanks`], but when a commit gate is given
+/// a permit from it is held across the transaction commit: when
+/// the gate refuses (the session that carried this record has
+/// ended), nothing is written and the merge reports zero changed
+/// rows. The snapshot and the writes happen inside one IMMEDIATE
+/// transaction, so the values the fill decision is based on
+/// cannot change under it, and a non-blank stored value is never
+/// overwritten by a different incoming one.
 pub fn apply_meta_fill_blanks_if_live(
     conn: &mut Connection,
     sha: &str,
     meta: &SyncMeta,
-    alive: &dyn Fn() -> bool,
+    gate: Option<&dyn CommitGate>,
 ) -> Result<(usize, Vec<String>, Vec<String>), String> {
-    if !alive() {
-        return Ok((0, Vec::new(), Vec::new()));
+    if let Some(gate) = gate {
+        if gate.hold().is_none() {
+            return Ok((0, Vec::new(), Vec::new()));
+        }
     }
     let clean_subject = bounded_trimmed(meta.subject.as_deref(), MAX_SYNC_SUBJECT_CHARS);
     let clean_chapter = clean_chapter_lesson(meta.chapter);
@@ -570,12 +572,16 @@ pub fn apply_meta_fill_blanks_if_live(
         )
         .map_err(err_text)?;
     }
-    // Last gate check immediately before the write lands: when the
+    // Hold the gate permit across the commit itself: when the
     // carrying session is gone, the transaction rolls back as it
     // drops and nothing is reported as changed.
-    if !alive() {
-        return Ok((0, Vec::new(), Vec::new()));
-    }
+    let _permit: Option<Box<dyn Send + '_>> = match gate {
+        None => None,
+        Some(gate) => match gate.hold() {
+            Some(permit) => Some(permit),
+            None => return Ok((0, Vec::new(), Vec::new())),
+        },
+    };
     tx.commit().map_err(err_text)?;
 
     let ordered = |set: &HashSet<String>| -> Vec<String> {
@@ -728,6 +734,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    struct FirstHoldOnlyGateSync {
+        calls: std::sync::atomic::AtomicU64,
+    }
+
+    impl CommitGate for FirstHoldOnlyGateSync {
+        fn hold(&self) -> Option<Box<dyn Send + '_>> {
+            if self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                Some(Box::new(()))
+            } else {
+                None
+            }
+        }
+    }
+
     #[test]
     fn meta_apply_writes_nothing_when_the_gate_closes_mid_merge() {
         let (base, _lib, mut conn) = setup("metagate");
@@ -745,18 +769,11 @@ mod tests {
         };
         // The gate is open for the first check and closed by the
         // pre-commit check: the merge must roll back whole.
-        let open = std::cell::Cell::new(true);
-        let (rows, applied, conflicts) = apply_meta_fill_blanks_if_live(
-            &mut conn,
-            &sha,
-            &meta,
-            &|| {
-                let was = open.get();
-                open.set(false);
-                was
-            },
-        )
-        .unwrap();
+        let gate = FirstHoldOnlyGateSync {
+            calls: std::sync::atomic::AtomicU64::new(0),
+        };
+        let (rows, applied, conflicts) =
+            apply_meta_fill_blanks_if_live(&mut conn, &sha, &meta, Some(&gate)).unwrap();
         assert_eq!(rows, 0);
         assert!(applied.is_empty());
         assert!(conflicts.is_empty());
