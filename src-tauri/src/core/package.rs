@@ -618,6 +618,45 @@ fn insert_conflict_is_pk(message: &str) -> bool {
     message.contains("UNIQUE constraint failed: files.id")
 }
 
+/// Per-member ceiling applied when a package member is imported,
+/// matching the ceiling applied when a backup member is restored.
+fn import_member_cap(declared_size: u64) -> u64 {
+    declared_size.min(MAX_RESTORED_MEMBER_BYTES)
+}
+
+/// Refuse, before writing, an archive whose measurable members
+/// would pass the ceilings that verification and restore enforce:
+/// member count, total size, and per-member size by member kind.
+fn creation_ceiling_error(members: &[(String, u64)]) -> Option<String> {
+    if members.len() > MAX_PACKAGE_MEMBERS {
+        return Some(err_text(
+            "بسته‌ای که ساخته شود بیش از حد مجاز عضو دارد و قابل بازیابی نخواهد بود",
+        ));
+    }
+    let mut total: u64 = 0;
+    for (name, size) in members {
+        total = total.saturating_add(*size);
+        if total > MAX_PACKAGE_TOTAL_BYTES {
+            return Some(err_text(
+                "بسته‌ای که ساخته شود از اندازه‌ی مجاز بزرگ‌تر است و قابل بازیابی نخواهد بود",
+            ));
+        }
+        let cap = if name == "catalog.db" {
+            MAX_CATALOG_BYTES
+        } else if FEEDBACK_MEMBER_NAMES.contains(&name.as_str()) {
+            MAX_FEEDBACK_BYTES
+        } else {
+            MAX_RESTORED_MEMBER_BYTES
+        };
+        if *size > cap {
+            return Some(err_text(format!(
+                "{name} در بسته‌ای که ساخته می‌شود بیش از اندازه‌ی مجاز است و قابل بازیابی نخواهد بود"
+            )));
+        }
+    }
+    None
+}
+
 /// Read a whole stream up to `cap` bytes. A longer stream is an
 /// error even when a header declared a smaller size, because the
 /// cap is enforced on the bytes actually read.
@@ -868,6 +907,51 @@ fn export_with_extras(
     extra_missing: Vec<String>,
 ) -> Result<ExportInfo, String> {
     let entries = dedupe_rows_by_stored_name(fetch_entries(conn, file_ids)?);
+    {
+        let mut measurable: Vec<(String, u64)> = Vec::new();
+        for row in &entries {
+            if is_plain_stored_name(&row.stored_name) {
+                let src = files_dir.join(&row.stored_name);
+                let is_link = std::fs::symlink_metadata(&src)
+                    .map(|md| md.file_type().is_symlink())
+                    .unwrap_or(false);
+                if !is_link {
+                    if let Ok(md) = std::fs::metadata(&src) {
+                        if md.is_file() {
+                            measurable.push((
+                                format!("files/{}", row.stored_name),
+                                md.len(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        measurable.push(("manifest.json".to_string(), 0));
+        measurable.push(("index.html".to_string(), 0));
+        for (arc_name, source) in extras {
+            match source {
+                ExtraSource::Bytes(bytes) => {
+                    measurable.push((arc_name.clone(), bytes.len() as u64));
+                }
+                ExtraSource::File(path) => {
+                    let is_link = std::fs::symlink_metadata(path)
+                        .map(|md| md.file_type().is_symlink())
+                        .unwrap_or(false);
+                    if !is_link {
+                        if let Ok(md) = std::fs::metadata(path) {
+                            if md.is_file() {
+                                measurable.push((arc_name.clone(), md.len()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(e) = creation_ceiling_error(&measurable) {
+            return Err(e);
+        }
+    }
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent).map_err(err_text)?;
     }
@@ -1505,6 +1589,10 @@ pub fn import_package(
             report.failed.push(original_name);
             continue;
         }
+        if declared_size > MAX_RESTORED_MEMBER_BYTES {
+            report.failed.push(original_name);
+            continue;
+        }
         let tmp_path = files_dir.join(format!(".imp_pkg_tmp_{}", unique_temp_suffix()));
         let extract_result = (|| -> Result<(String, i64), String> {
             let mut member = archive
@@ -1519,7 +1607,11 @@ pub fn import_package(
                 .open(&tmp_path)
                 .map_err(err_text)?;
             let (digest, written) =
-                extract_member_capped(&mut member, &mut out_file, declared_size)?;
+                extract_member_capped(
+                    &mut member,
+                    &mut out_file,
+                    import_member_cap(declared_size),
+                )?;
             Ok((digest, i64::try_from(written).unwrap_or(i64::MAX)))
         })();
         let (sha, written) = match extract_result {
@@ -3628,5 +3720,73 @@ mod tests {
         ]);
         let ids: Vec<i64> = deduped.iter().map(|r| r.id).collect();
         assert_eq!(ids, vec![1, 3, 4, 5]);
+    }
+
+    #[test]
+    fn import_member_cap_matches_restore_ceiling() {
+        assert_eq!(import_member_cap(5), 5);
+        assert_eq!(
+            import_member_cap(MAX_RESTORED_MEMBER_BYTES + 1),
+            MAX_RESTORED_MEMBER_BYTES
+        );
+    }
+
+    #[test]
+    fn creation_ceilings_refuse_unrestorable_sizes() {
+        let small = vec![("files/a.txt".to_string(), 5u64)];
+        assert!(creation_ceiling_error(&small).is_none());
+        let at_catalog_cap = vec![("catalog.db".to_string(), MAX_CATALOG_BYTES)];
+        assert!(creation_ceiling_error(&at_catalog_cap).is_none());
+        let big_member = vec![(
+            "files/a.txt".to_string(),
+            MAX_RESTORED_MEMBER_BYTES + 1,
+        )];
+        assert!(creation_ceiling_error(&big_member).is_some());
+        let big_catalog = vec![("catalog.db".to_string(), MAX_CATALOG_BYTES + 1)];
+        assert!(creation_ceiling_error(&big_catalog).is_some());
+        let big_feedback = vec![(
+            "feedback.jsonl".to_string(),
+            MAX_FEEDBACK_BYTES + 1,
+        )];
+        assert!(creation_ceiling_error(&big_feedback).is_some());
+        let many_at_cap = (0..33)
+            .map(|i| (format!("files/{i}"), MAX_RESTORED_MEMBER_BYTES))
+            .collect::<Vec<_>>();
+        let total_error = creation_ceiling_error(&many_at_cap).unwrap();
+        assert!(total_error.contains("قابل بازیابی نخواهد بود"));
+        let too_many = (0..MAX_PACKAGE_MEMBERS + 1)
+            .map(|i| (format!("files/{i}"), 1u64))
+            .collect::<Vec<_>>();
+        assert!(creation_ceiling_error(&too_many).is_some());
+    }
+
+    #[test]
+    fn import_declared_member_past_restore_ceiling_fails() {
+        let (base, _lib, _conn) = setup("importcap");
+        let lib2 = Library::new(base.join("library2"));
+        let mut conn2 = lib2.connect().unwrap();
+        let data = b"note-body".to_vec();
+        let zip_path = base.join("cap.zip");
+        write_package_zip(
+            &zip_path,
+            &[("files/001 - note.txt".to_string(), data.clone())],
+            serde_json::json!([package_entry(
+                "note.txt",
+                "files/001 - note.txt",
+                &data,
+                None,
+                Some(MAX_RESTORED_MEMBER_BYTES as i64 + 1)
+            )]),
+        );
+        let report = import_package(
+            &mut conn2,
+            &lib2.root().join("files"),
+            &zip_path,
+            false,
+        )
+        .unwrap();
+        assert_eq!(report.failed, vec!["note.txt".to_string()]);
+        assert!(report.imported.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
