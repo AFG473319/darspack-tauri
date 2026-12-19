@@ -27,80 +27,268 @@ pub const APP_IDENTIFIER: &str = "io.github.afg473319.darspack";
 /// two processes writing settings cannot interleave either.
 static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 
-/// How long a settings write waits for the cross-process lock file
-/// before giving up, and how old a lock file must be before it is
-/// treated as left behind by a process that no longer runs and
-/// broken. A normal write cycle takes milliseconds, so both bounds
-/// only matter when a writer died holding the lock.
+/// How long a settings write waits for the cross-process lock
+/// before giving up. A normal write cycle takes milliseconds, so
+/// the bound only matters when a live holder is somehow stuck.
 const SETTINGS_LOCK_WAIT: Duration = Duration::from_secs(10);
-const SETTINGS_LOCK_STALE_AFTER: Duration = Duration::from_secs(10);
 
-/// The cross-process settings lock: a file created with
-/// `create_new`, so exactly one writer holds it at a time across
-/// processes. The holder writes a unique token into the file;
-/// dropping the guard removes the file only while it still carries
-/// that token, so a stale break by another process can never make
-/// this guard delete a newer holder's lock file.
+/// Fallback lock files (platforms without an advisory lock, see
+/// below) carry a token instead, and one is treated as left
+/// behind only when it is far older than any wait: breaking a
+/// live holder's lock file must never be the quick path.
+const SETTINGS_LOCK_STALE_AFTER: Duration = Duration::from_secs(120);
+
+/// The cross-process settings lock. On platforms with an OS
+/// advisory lock the guard simply holds the lock file open with
+/// the lock taken on it: the operating system releases the lock
+/// when the handle closes or the process dies, so there is no
+/// stale lock to break and the lock file itself is never
+/// deleted (removing a locked file would let the next holder
+/// lock a different inode than a racing waiter). The fallback
+/// path carries a unique token in a `create_new` file instead.
 struct SettingsFileGuard {
     path: PathBuf,
-    token: String,
+    token: Option<String>,
+    file: std::fs::File,
 }
 
 impl Drop for SettingsFileGuard {
     fn drop(&mut self) {
-        if std::fs::read_to_string(&self.path).ok().as_deref() == Some(self.token.as_str()) {
-            let _ = std::fs::remove_file(&self.path);
+        if let Some(token) = &self.token {
+            if std::fs::read_to_string(&self.path).ok().as_deref() == Some(token.as_str()) {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        } else {
+            #[cfg(any(windows, unix))]
+            unlock_settings_file(&self.file);
         }
     }
 }
 
-/// True when a lock file modified at `modified` is older than the
-/// stale bound at `now`. A modification time in the future (clock
-/// skew) counts as fresh, never stale.
+/// True when a fallback lock file modified at `modified` is older
+/// than the stale bound at `now`. A modification time in the
+/// future (clock skew) counts as fresh, never stale.
+#[allow(dead_code)]
 fn settings_lock_is_stale(modified: SystemTime, now: SystemTime) -> bool {
     now.duration_since(modified)
         .map(|age| age > SETTINGS_LOCK_STALE_AFTER)
         .unwrap_or(false)
 }
 
-/// Take the cross-process settings lock for `config_dir`, waiting a
-/// bounded time for a live holder and breaking a lock file left
-/// behind by a writer that is gone. Callers keep the in-process
+#[cfg(windows)]
+mod windows_lock {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    /// The byte range locked is the single byte at offset zero;
+    /// the overlapped structure only carries that range.
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: *mut c_void,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LockFileEx(
+            file: *mut c_void,
+            flags: u32,
+            reserved: u32,
+            lock_low: u32,
+            lock_high: u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+        fn UnlockFileEx(
+            file: *mut c_void,
+            reserved: u32,
+            lock_low: u32,
+            lock_high: u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+
+    fn zeroed_overlapped() -> Overlapped {
+        Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            event: std::ptr::null_mut(),
+        }
+    }
+
+    pub fn try_lock(file: &std::fs::File) -> bool {
+        let mut overlapped = zeroed_overlapped();
+        // SAFETY: `file` is an open handle kept alive by the
+        // caller for the whole lock, `overlapped` is a valid
+        // zero-initialised structure for this call, and the
+        // arguments name a one-byte exclusive range that fails
+        // at once instead of waiting when it is taken.
+        let locked = unsafe {
+            LockFileEx(
+                file.as_raw_handle(),
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            )
+        };
+        locked != 0
+    }
+
+    pub fn unlock(file: &std::fs::File) {
+        let mut overlapped = zeroed_overlapped();
+        // SAFETY: same handle and range discipline as `try_lock`;
+        // releasing a range this handle does not hold simply
+        // fails, which the caller ignores.
+        let _ = unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut overlapped) };
+    }
+}
+
+#[cfg(unix)]
+mod unix_lock {
+    use std::os::unix::io::AsRawFd;
+
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    const LOCK_UN: i32 = 8;
+
+    pub fn try_lock(file: &std::fs::File) -> bool {
+        // SAFETY: `file` is an open descriptor kept alive by the
+        // caller for the whole lock; flock with LOCK_EX|LOCK_NB
+        // either takes the exclusive lock without waiting or
+        // returns -1 at once.
+        unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 }
+    }
+
+    pub fn unlock(file: &std::fs::File) {
+        // SAFETY: same descriptor discipline as `try_lock`.
+        let _ = unsafe { flock(file.as_raw_fd(), LOCK_UN) };
+    }
+}
+
+#[cfg(windows)]
+fn try_lock_settings_file(file: &std::fs::File) -> bool {
+    windows_lock::try_lock(file)
+}
+
+#[cfg(windows)]
+fn unlock_settings_file(file: &std::fs::File) {
+    windows_lock::unlock(file);
+}
+
+#[cfg(unix)]
+fn try_lock_settings_file(file: &std::fs::File) -> bool {
+    unix_lock::try_lock(file)
+}
+
+#[cfg(unix)]
+fn unlock_settings_file(file: &std::fs::File) {
+    unix_lock::unlock(file);
+}
+
+fn settings_lock_busy_error() -> String {
+    "خطا در ذخیره تنظیمات: تنظیمات در جای دیگری در حال تغییر است؛ دوباره تلاش کن.".to_string()
+}
+
+/// Take the cross-process settings lock for `config_dir`, waiting
+/// a bounded time for a live holder. Callers keep the in-process
 /// settings mutex first and this lock second, everywhere.
 fn acquire_settings_file_lock(config_dir: &Path) -> Result<SettingsFileGuard, String> {
+    acquire_settings_file_lock_with_wait(config_dir, SETTINGS_LOCK_WAIT)
+}
+
+fn acquire_settings_file_lock_with_wait(
+    config_dir: &Path,
+    wait: Duration,
+) -> Result<SettingsFileGuard, String> {
     std::fs::create_dir_all(config_dir).map_err(|e| format!("خطا در ذخیره تنظیمات: {e}"))?;
     let path = config_dir.join(".settings.lock");
-    let deadline = Instant::now() + SETTINGS_LOCK_WAIT;
-    loop {
-        match std::fs::OpenOptions::new()
+    let deadline = Instant::now() + wait;
+    #[cfg(any(windows, unix))]
+    {
+        // Advisory-lock path: open (creating if needed, never
+        // truncating) and poll the non-blocking lock until the
+        // bound. The file stays in place for the next holder.
+        let file = std::fs::OpenOptions::new()
             .write(true)
-            .create_new(true)
+            .create(true)
+            .truncate(false)
             .open(&path)
-        {
-            Ok(mut file) => {
-                let token = temp_suffix();
-                let _ = write!(file, "{token}");
-                let _ = file.flush();
-                return Ok(SettingsFileGuard { path, token });
+            .map_err(|e| format!("خطا در ذخیره تنظیمات: {e}"))?;
+        loop {
+            if try_lock_settings_file(&file) {
+                return Ok(SettingsFileGuard {
+                    path,
+                    token: None,
+                    file,
+                });
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let stale = std::fs::metadata(&path)
-                    .and_then(|md| md.modified())
-                    .map(|modified| settings_lock_is_stale(modified, SystemTime::now()))
-                    .unwrap_or(false);
-                if stale {
-                    let _ = std::fs::remove_file(&path);
-                    continue;
-                }
-                if Instant::now() >= deadline {
-                    return Err(
-                        "خطا در ذخیره تنظیمات: تنظیمات در جای دیگری در حال تغییر است؛ دوباره تلاش کن."
-                            .to_string(),
-                    );
-                }
-                std::thread::sleep(Duration::from_millis(20));
+            if Instant::now() >= deadline {
+                return Err(settings_lock_busy_error());
             }
-            Err(e) => return Err(format!("خطا در ذخیره تنظیمات: {e}")),
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        // Fallback for platforms without an advisory lock: a
+        // `create_new` token file. A stale file is broken only
+        // by renaming it aside and rechecking its token, so a
+        // live holder's replacement is never removed blind.
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    let token = temp_suffix();
+                    let _ = write!(file, "{token}");
+                    let _ = file.flush();
+                    return Ok(SettingsFileGuard {
+                        path,
+                        token: Some(token),
+                        file,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&path)
+                        .and_then(|md| md.modified())
+                        .map(|modified| settings_lock_is_stale(modified, SystemTime::now()))
+                        .unwrap_or(false);
+                    if stale {
+                        let token_before = std::fs::read_to_string(&path).ok();
+                        let aside =
+                            config_dir.join(format!(".settings.lock.stale-{}", temp_suffix()));
+                        if std::fs::rename(&path, &aside).is_ok() {
+                            let token_after = std::fs::read_to_string(&aside).ok();
+                            if token_after == token_before {
+                                let _ = std::fs::remove_file(&aside);
+                            } else if std::fs::symlink_metadata(&path).is_err() {
+                                let _ = std::fs::rename(&aside, &path);
+                            }
+                            continue;
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(settings_lock_busy_error());
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => return Err(format!("خطا در ذخیره تنظیمات: {e}")),
+            }
         }
     }
 }
@@ -201,9 +389,7 @@ pub fn platform_config_dir() -> PathBuf {
         }
         if let Some(home) = std::env::var_os("HOME") {
             if !home.is_empty() {
-                return PathBuf::from(home)
-                    .join(".config")
-                    .join(APP_IDENTIFIER);
+                return PathBuf::from(home).join(".config").join(APP_IDENTIFIER);
             }
         }
     }
@@ -327,8 +513,7 @@ impl AppSettings {
         let mut settings = Self::load_unlocked(config_dir);
         mutate(&mut settings);
         if let Some(stored) = settings.library_path.clone() {
-            settings.library_path =
-                Some(normalize_stored_library_path(config_dir, &stored));
+            settings.library_path = Some(normalize_stored_library_path(config_dir, &stored));
         }
         settings.save_unlocked(config_dir)?;
         Ok(settings)
@@ -347,15 +532,14 @@ impl AppSettings {
     }
 
     fn save_unlocked(&self, config_dir: &Path) -> Result<(), String> {
-        std::fs::create_dir_all(config_dir)
-            .map_err(|e| format!("خطا در ذخیره تنظیمات: {e}"))?;
+        std::fs::create_dir_all(config_dir).map_err(|e| format!("خطا در ذخیره تنظیمات: {e}"))?;
         let target = config_dir.join("settings.json");
         // Carry over keys this build does not know, read from the
         // file being replaced, so a round trip through older or
         // newer settings data keeps them intact.
         let text = {
-            let mut value = serde_json::to_value(self)
-                .map_err(|e| format!("خطا در ذخیره تنظیمات: {e}"))?;
+            let mut value =
+                serde_json::to_value(self).map_err(|e| format!("خطا در ذخیره تنظیمات: {e}"))?;
             if let Value::Object(obj) = &mut value {
                 if let Ok(existing_text) = std::fs::read_to_string(&target) {
                     if let Ok(Value::Object(existing)) =
@@ -370,8 +554,7 @@ impl AppSettings {
             serde_json::to_string_pretty(&value)
                 .map_err(|e| format!("خطا در ذخیره تنظیمات: {e}"))?
         };
-        let tmp_path =
-            config_dir.join(format!(".settings.json.tmp-{}", temp_suffix()));
+        let tmp_path = config_dir.join(format!(".settings.json.tmp-{}", temp_suffix()));
         let write_result = (|| -> Result<(), String> {
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
@@ -391,7 +574,14 @@ impl AppSettings {
         std::fs::rename(&tmp_path, config_dir.join("settings.json")).map_err(|e| {
             let _ = std::fs::remove_file(&tmp_path);
             format!("خطا در ذخیره تنظیمات: {e}")
-        })
+        })?;
+        // Flush the directory entry where directory handles can be
+        // synced; platforms that refuse them skip this step.
+        if let Ok(dir) = std::fs::File::open(config_dir) {
+            dir.sync_all()
+                .map_err(|e| format!("خطا در ذخیره تنظیمات: {e}"))?;
+        }
+        Ok(())
     }
 
     /// The folder the app should open: the user's override when set,
@@ -491,8 +681,7 @@ mod tests {
         let loaded = AppSettings::load(&dir);
         assert_eq!(loaded.library_path, settings.library_path);
         assert!(loaded.detect_from_content);
-        let tmp =
-            dir.join(format!(".settings.json.tmp-{}", std::process::id()));
+        let tmp = dir.join(format!(".settings.json.tmp-{}", std::process::id()));
         assert!(!tmp.exists(), "temp settings file left behind");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -509,7 +698,10 @@ mod tests {
         .unwrap();
         std::fs::write(dir.join("settings.json"), text).unwrap();
         let loaded = AppSettings::load(&dir);
-        assert_eq!(loaded.library_path.as_deref(), Some("C:\\somewhere\\library"));
+        assert_eq!(
+            loaded.library_path.as_deref(),
+            Some("C:\\somewhere\\library")
+        );
         assert!(!loaded.detect_from_content);
         assert_eq!(
             loaded.feedback_endpoint.as_deref(),
@@ -617,7 +809,10 @@ mod tests {
         assert!(library.contains("lib-"), "unexpected value: {library}");
         for entry in std::fs::read_dir(&dir).unwrap() {
             let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-            assert!(!name.contains(".tmp-"), "temp settings file left behind: {name}");
+            assert!(
+                !name.contains(".tmp-"),
+                "temp settings file left behind: {name}"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -625,8 +820,11 @@ mod tests {
     #[test]
     fn load_resolves_a_relative_stored_path_against_the_config_dir() {
         let dir = temp_dir("relative-stored");
-        std::fs::write(dir.join("settings.json"), "{\"libraryPath\": \"my-library\"}")
-            .unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            "{\"libraryPath\": \"my-library\"}",
+        )
+        .unwrap();
         let loaded = AppSettings::load(&dir);
         let expected = dir.join("my-library");
         assert_eq!(
@@ -661,13 +859,30 @@ mod tests {
         })
         .unwrap();
         let expected = dir.join("some").join("relative-library");
-        assert_eq!(updated.library_path, Some(expected.to_string_lossy().into_owned()));
+        assert_eq!(
+            updated.library_path,
+            Some(expected.to_string_lossy().into_owned())
+        );
         let loaded = AppSettings::load(&dir);
         assert_eq!(loaded.library_path, updated.library_path);
-        assert!(
-            !dir.join(".settings.lock").exists(),
-            "lock file left behind after update"
-        );
+        // The lock file itself may stay behind; what matters is
+        // that the lock is free again once the update is done.
+        let guard = acquire_settings_file_lock(&dir).unwrap();
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_lock_excludes_a_second_handle_until_release() {
+        let dir = temp_dir("filelock");
+        let guard = acquire_settings_file_lock(&dir).unwrap();
+        // A second handle cannot take the lock while it is held,
+        // even with a short wait.
+        assert!(acquire_settings_file_lock_with_wait(&dir, Duration::from_millis(60)).is_err());
+        drop(guard);
+        // After release the next handle takes it at once.
+        let guard = acquire_settings_file_lock_with_wait(&dir, Duration::from_millis(500)).unwrap();
+        drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -687,17 +902,8 @@ mod tests {
     #[test]
     fn stale_lock_detection_uses_the_age_bound() {
         let now = SystemTime::now();
-        assert!(settings_lock_is_stale(
-            now - Duration::from_secs(30),
-            now
-        ));
-        assert!(!settings_lock_is_stale(
-            now - Duration::from_secs(1),
-            now
-        ));
-        assert!(!settings_lock_is_stale(
-            now + Duration::from_secs(30),
-            now
-        ));
+        assert!(settings_lock_is_stale(now - Duration::from_secs(300), now));
+        assert!(!settings_lock_is_stale(now - Duration::from_secs(1), now));
+        assert!(!settings_lock_is_stale(now + Duration::from_secs(30), now));
     }
 }

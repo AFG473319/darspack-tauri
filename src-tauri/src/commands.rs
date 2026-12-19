@@ -12,8 +12,8 @@
 use serde::Serialize;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::Manager;
 
 use crate::core::library::{
@@ -96,19 +96,52 @@ fn paths_equal_lexical(a: &Path, b: &Path) -> bool {
 fn path_within_or_equal(child: &Path, parent: &Path) -> bool {
     let child_key = component_keys(child);
     let parent_key = component_keys(parent);
-    child_key.len() >= parent_key.len()
-        && child_key[..parent_key.len()] == parent_key[..]
+    child_key.len() >= parent_key.len() && child_key[..parent_key.len()] == parent_key[..]
+}
+
+/// Resolve as much of `path` as already exists and append the
+/// missing tail lexically, so a destination below a symbolic-link
+/// or junction parent compares by the folder it would really land
+/// in even though the destination itself does not exist yet.
+fn canonical_with_missing_tail(path: &Path) -> PathBuf {
+    let mut existing = crate::core::library::absolute_lexical(path);
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        match existing.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                existing.pop();
+            }
+            None => break,
+        }
+    }
+    let mut resolved = std::fs::canonicalize(&existing).unwrap_or(existing);
+    for part in tail.iter().rev() {
+        resolved.push(part);
+    }
+    resolved
 }
 
 /// Refuse a write destination inside the configured library root:
 /// exporting, backing up, or restoring into the library folder
-/// would let the output be ingested as library content later.
+/// would let the output be ingested as library content later. The
+/// lexical check is repeated on canonicalized paths so a symlinked
+/// or junction parent cannot smuggle the destination inside.
 fn ensure_destination_outside_library(root: &Path, dest: &Path) -> Result<(), String> {
-    if path_within_or_equal(dest, root) {
-        return Err(format!(
+    let refusal = || {
+        format!(
             "مقصد داخل پوشه‌ی کتابخانه است: {}؛ پوشه‌ای بیرون کتابخانه انتخاب کن.",
             dest.display()
-        ));
+        )
+    };
+    if path_within_or_equal(dest, root) {
+        return Err(refusal());
+    }
+    if path_within_or_equal(
+        &canonical_with_missing_tail(dest),
+        &canonical_with_missing_tail(root),
+    ) {
+        return Err(refusal());
     }
     Ok(())
 }
@@ -160,46 +193,92 @@ fn explicit_library_path_from_raw(text: &str) -> Option<String> {
     }
 }
 
+/// How the catalog of a resolved library may be opened: a folder
+/// that already carries a catalog opens without creating anything,
+/// while a first-run folder (missing or empty) uses the creating
+/// open that establishes its schema.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CatalogOpenMode {
+    Create,
+    Existing,
+}
+
 /// Resolve the library a normal open should use. A first run (no
 /// settings file, or no explicit folder named in it) resolves to
 /// the default folder and the usual create-on-open path follows.
 /// A settings file that explicitly names a folder which is no
-/// longer there is an error instead: opening the default would
-/// silently start an empty library under a familiar name. An
-/// explicit folder that exists, holds other content, but has no
-/// `catalog.db` is an error for the same reason: its catalog has
-/// vanished, and quietly creating a fresh empty one in a folder
-/// full of other things would hide that loss. An explicit empty
-/// folder still becomes a library on first open, as before.
-/// Resolution itself creates nothing.
+/// longer there, names a file instead of a folder, or names a
+/// non-empty folder without a catalog is an error instead:
+/// opening the default would silently start an empty library
+/// under a familiar name. A non-empty default folder without a
+/// catalog is refused the same way. An explicit empty folder
+/// still becomes a library on first open, as before. Resolution
+/// itself creates nothing.
 fn resolve_library_to_open(config_dir: &Path) -> Result<Library, String> {
-    let settings = AppSettings::load(config_dir);
-    let effective = settings.effective_library_path();
+    Ok(resolve_library_with_mode_at(config_dir, &crate::core::library::default_library_path())?.0)
+}
+
+/// `resolve_library_to_open` with the default folder supplied by
+/// the caller and the catalog opening mode beside the library, so
+/// command work opens an existing catalog without ever recreating
+/// one that vanished after resolution.
+fn resolve_library_with_mode_at(
+    config_dir: &Path,
+    default_root: &Path,
+) -> Result<(Library, CatalogOpenMode), String> {
     if let Ok(text) = std::fs::read_to_string(config_dir.join("settings.json")) {
         if let Some(explicit) = explicit_library_path_from_raw(&text) {
             let explicit_path = absolute_against(config_dir, Path::new(&explicit));
             if !explicit_path.exists() {
-                // An existing file at the named path keeps the
-                // settings fallback to the default folder; only a
-                // folder that has vanished is an error here.
                 return Err(format!(
                     "پوشه‌ی کتابخانه‌ی تنظیم‌شده پیدا نشد: {}؛ آن را برگردان یا از تنظیمات، پوشه‌ی دیگری برای کتابخانه انتخاب کن.",
                     explicit_path.display()
                 ));
             }
-            if explicit_path.is_dir()
-                && !explicit_path.join("catalog.db").is_file()
-                && !dir_is_empty(&explicit_path)
-            {
+            if !explicit_path.is_dir() {
+                return Err(format!(
+                    "پوشه‌ی کتابخانه‌ی تنظیم‌شده یک پوشه نیست: {}؛ آن را برگردان یا از تنظیمات، پوشه‌ی دیگری برای کتابخانه انتخاب کن.",
+                    explicit_path.display()
+                ));
+            }
+            let has_catalog = explicit_path.join("catalog.db").is_file();
+            if !has_catalog && !dir_is_empty(&explicit_path) {
                 return Err(format!(
                     "پوشه‌ی کتابخانه‌ی تنظیم‌شده کتابخانه‌ای ندارد: {}؛ catalog.db در آن پیدا نشد و پوشه خالی نیست. آن را برگردان یا از تنظیمات، پوشه‌ی دیگری برای کتابخانه انتخاب کن.",
                     explicit_path.display()
                 ));
             }
+            let mode = if has_catalog {
+                CatalogOpenMode::Existing
+            } else {
+                CatalogOpenMode::Create
+            };
+            return Ok((Library::new(explicit_path), mode));
         }
     }
-    Ok(Library::new(effective))
+    if default_root.is_dir()
+        && !default_root.join("catalog.db").is_file()
+        && !dir_is_empty(default_root)
+    {
+        return Err(format!(
+            "پوشه‌ی پیش‌فرض کتابخانه کتابخانه‌ای ندارد: {}؛ catalog.db در آن پیدا نشد و پوشه خالی نیست. از تنظیمات، پوشه‌ی دیگری برای کتابخانه انتخاب کن.",
+            default_root.display()
+        ));
+    }
+    let mode = if default_root.join("catalog.db").is_file() {
+        CatalogOpenMode::Existing
+    } else {
+        CatalogOpenMode::Create
+    };
+    Ok((Library::new(default_root.to_path_buf()), mode))
 }
+
+/// Upper bound on library jobs running at once on blocking threads.
+/// The operation guards already serialize name-changing work; this
+/// gate also keeps bursts of read-only commands from starting an
+/// unbounded number of catalog connections and blocking threads.
+const MAX_BLOCKING_JOBS: usize = 8;
+static BLOCKING_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_BLOCKING_JOBS);
 
 /// Run blocking library work off the UI thread and flatten the
 /// join result into the command error type.
@@ -208,6 +287,7 @@ where
     F: FnOnce() -> Result<T, String> + Send + 'static,
     T: Send + 'static,
 {
+    let _permit = BLOCKING_GATE.acquire().await.map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(work)
         .await
         .map_err(|e| e.to_string())?
@@ -218,11 +298,12 @@ where
 /// blocking work can re-check both before it touches anything.
 fn resolved_for_command(
     app: &tauri::AppHandle,
-) -> Result<(Library, PathBuf, PathBuf), String> {
+) -> Result<(Library, PathBuf, PathBuf, CatalogOpenMode), String> {
     let dir = config_dir(app)?;
-    let lib = resolve_library_to_open(&dir)?;
+    let (lib, mode) =
+        resolve_library_with_mode_at(&dir, &crate::core::library::default_library_path())?;
     let root = lib.root().to_path_buf();
-    Ok((lib, dir, root))
+    Ok((lib, dir, root, mode))
 }
 
 /// Fail when the configured library root no longer matches the one
@@ -234,14 +315,17 @@ fn ensure_library_unchanged(config_dir: &Path, expected_root: &Path) -> Result<(
     if paths_equal_lexical(current.root(), expected_root) {
         Ok(())
     } else {
-        Err("کتابخانه در حین انجام عملیات تغییر کرد؛ عملیات انجام نشد. دوباره تلاش کن."
-            .to_string())
+        Err("کتابخانه در حین انجام عملیات تغییر کرد؛ عملیات انجام نشد. دوباره تلاش کن.".to_string())
     }
 }
 
 /// Run blocking library work only after re-resolving the
 /// configured root inside the blocking closure and confirming it
-/// is still the root the call started with.
+/// is still the root the call started with. The shared operation
+/// guard is taken inside the closure before that re-check and
+/// held until the work returns, so a library switch cannot land
+/// part-way through the operation, in this process or another one
+/// holding the same folder.
 async fn run_blocking_guarded<T, F>(
     config_dir: PathBuf,
     expected_root: PathBuf,
@@ -252,19 +336,34 @@ where
     T: Send + 'static,
 {
     run_blocking(move || {
+        let mut op_guard = LibraryOpGuard::try_shared()?;
+        op_guard.acquire_file(&expected_root, false, OP_LOCK_WAIT)?;
         ensure_library_unchanged(&config_dir, &expected_root)?;
         work()
     })
     .await
 }
 
-/// Open the catalog and refuse it clearly when expected columns
-/// are missing. `connect` ensures the schema, which fills in
-/// missing tables but cannot repair a table that already exists
-/// with the wrong shape; the column check names those gaps
-/// instead of failing later with a raw SQL error.
-fn connect_validated(lib: &Library) -> Result<rusqlite::Connection, String> {
-    let conn = lib.connect()?;
+/// Open the catalog in the mode resolution decided and refuse it
+/// clearly when expected columns are missing. A folder resolved
+/// with an existing catalog opens without creating anything, so a
+/// catalog deleted after resolution errors instead of being
+/// recreated empty, and a symbolic-link catalog is refused
+/// outright. The creating open (first run only) ensures the
+/// schema, which fills in missing tables but cannot repair a
+/// table that already exists with the wrong shape; the column
+/// check names those gaps instead of failing later with a raw
+/// SQL error.
+fn connect_validated(lib: &Library, mode: CatalogOpenMode) -> Result<rusqlite::Connection, String> {
+    let conn = match mode {
+        CatalogOpenMode::Create => lib.connect()?,
+        CatalogOpenMode::Existing => {
+            if stored_file_is_symlink(&lib.db_path()) {
+                return Err("کاتالوگ کتابخانه یک پیوند نمادین است و باز نشد.".to_string());
+            }
+            lib.connect_existing()?
+        }
+    };
     crate::core::db::validate_expected_columns(&conn)?;
     Ok(conn)
 }
@@ -285,18 +384,297 @@ fn validate_catalog_for_switch(root: &Path) -> Result<(), String> {
     crate::core::db::validate_expected_columns(&conn)
 }
 
-/// One library-location change at a time. A relocation is long, and
-/// a second change started during it (double click, a retry) would
-/// race the first one's destination checks and settings write.
-static LIBRARY_SWITCH_LOCK: Mutex<()> = Mutex::new(());
+/// Refusal used while a library-location change is in flight.
+const SWITCH_IN_PROGRESS_ERROR: &str = "تغییر کتابخانه در حال انجام است؛ کمی صبر کن.";
 
-fn library_switch_guard() -> Result<MutexGuard<'static, ()>, String> {
-    match LIBRARY_SWITCH_LOCK.try_lock() {
-        Ok(guard) => Ok(guard),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            Err("تغییر کتابخانه در حال انجام است؛ کمی صبر کن.".to_string())
+/// How long the cross-process file lock is waited on before an
+/// operation is refused. Long operations in another process (a
+/// copy during relocation, a large import) outlast this bound and
+/// the caller can simply retry.
+const OP_LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// One library operation at a time across processes is too strict
+/// (a listing may run beside an import), so ordinary work shares
+/// the lock and only a location change takes it exclusively: a
+/// switch then refuses to start while work is running, and no
+/// operation can start while a switch holds the lock. The
+/// in-process layer is tried without waiting; the file layer
+/// (`.darspack-op.lock` in the library folder, created on first
+/// use and never deleted) is then waited on for a bounded time.
+/// Acquisition order is always in-process first, file second. A
+/// folder that does not exist yet (first run) skips the file
+/// layer entirely — the lock never creates library folders.
+static LIBRARY_OP_LOCK: RwLock<()> = RwLock::new(());
+
+struct LibraryOpGuard {
+    // Field order is drop order: the file lock releases before
+    // the in-process guard.
+    _file: Option<FileLockGuard>,
+    _read: Option<RwLockReadGuard<'static, ()>>,
+    _write: Option<RwLockWriteGuard<'static, ()>>,
+}
+
+impl LibraryOpGuard {
+    fn try_shared() -> Result<LibraryOpGuard, String> {
+        let read = match LIBRARY_OP_LOCK.try_read() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(SWITCH_IN_PROGRESS_ERROR.to_string())
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        };
+        Ok(LibraryOpGuard {
+            _file: None,
+            _read: read,
+            _write: None,
+        })
+    }
+
+    fn try_exclusive() -> Result<LibraryOpGuard, String> {
+        let write = match LIBRARY_OP_LOCK.try_write() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return Err(SWITCH_IN_PROGRESS_ERROR.to_string())
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        };
+        Ok(LibraryOpGuard {
+            _file: None,
+            _read: None,
+            _write: write,
+        })
+    }
+
+    /// Take the cross-process layer on `root` (shared or
+    /// exclusive), waiting at most `timeout` for it.
+    fn acquire_file(
+        &mut self,
+        root: &Path,
+        exclusive: bool,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        self._file = acquire_file_lock(root, exclusive, timeout)?;
+        Ok(())
+    }
+}
+
+/// Handle to the cross-process lock file. Dropping it releases
+/// the OS lock and closes the handle; the file itself stays.
+struct FileLockGuard {
+    file: std::fs::File,
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        unlock_file_os(&self.file);
+    }
+}
+
+/// Take an advisory lock on `<root>/.darspack-op.lock`, polling
+/// until `timeout` passes. Returns `Ok(None)` when the folder
+/// does not exist yet: first-run creation holds only the
+/// in-process layer, and locking must never create the folder.
+fn acquire_file_lock(
+    root: &Path,
+    exclusive: bool,
+    timeout: Duration,
+) -> Result<Option<FileLockGuard>, String> {
+    if !root.is_dir() {
+        return Ok(None);
+    }
+    let lock_path = root.join(".darspack-op.lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("قفل کتابخانه باز نشد: {e}"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if try_lock_file_os(&file, exclusive)? {
+            return Ok(Some(FileLockGuard { file }));
         }
-        Err(std::sync::TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
+        let now = Instant::now();
+        if now >= deadline {
+            let message = if exclusive {
+                SWITCH_IN_PROGRESS_ERROR
+            } else {
+                "کتابخانه در حال تغییر است؛ کمی صبر کن."
+            };
+            return Err(message.to_string());
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
+    }
+}
+
+#[cfg(unix)]
+fn try_lock_file_os(file: &std::fs::File, exclusive: bool) -> Result<bool, String> {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_SH: i32 = 1;
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    // SAFETY: `file` is a live handle owned by the caller for the
+    // whole call, and `flock` only touches the kernel lock table
+    // for that descriptor.
+    let operation = (if exclusive { LOCK_EX } else { LOCK_SH }) | LOCK_NB;
+    let rc = unsafe { flock(file.as_raw_fd(), operation) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        // EWOULDBLOCK: 11 on Linux, 35 on macOS.
+        Some(11) | Some(35) => Ok(false),
+        _ => Err(format!("قفل کتابخانه گرفته نشد: {error}")),
+    }
+}
+
+#[cfg(unix)]
+fn unlock_file_os(file: &std::fs::File) {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_UN: i32 = 8;
+    // SAFETY: same live handle as the locking call; unlocking a
+    // descriptor that holds no lock is a no-op in the kernel.
+    let _ = unsafe { flock(file.as_raw_fd(), LOCK_UN) };
+}
+
+#[cfg(windows)]
+fn try_lock_file_os(file: &std::fs::File, exclusive: bool) -> Result<bool, String> {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LockFileEx(
+            file: *mut std::ffi::c_void,
+            flags: u32,
+            reserved: u32,
+            number_of_bytes_to_lock_low: u32,
+            number_of_bytes_to_lock_high: u32,
+            overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: *mut std::ffi::c_void,
+    }
+    let flags = LOCKFILE_FAIL_IMMEDIATELY
+        | if exclusive {
+            LOCKFILE_EXCLUSIVE_LOCK
+        } else {
+            0
+        };
+    let mut overlapped: Overlapped = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle belongs to the live `file` for the whole
+    // call, and `overlapped` is a zeroed OVERLAPPED block that
+    // outlives the call. A zero result (lock violation, reported
+    // as an OS error) means another holder has the lock: report
+    // contention and let the caller poll.
+    let ok = unsafe {
+        LockFileEx(
+            file.as_raw_handle(),
+            flags,
+            0,
+            u32::MAX,
+            0,
+            &mut overlapped as *mut Overlapped as *mut std::ffi::c_void,
+        )
+    };
+    Ok(ok != 0)
+}
+
+#[cfg(windows)]
+fn unlock_file_os(file: &std::fs::File) {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn UnlockFileEx(
+            file: *mut std::ffi::c_void,
+            reserved: u32,
+            number_of_bytes_to_lock_low: u32,
+            number_of_bytes_to_lock_high: u32,
+            overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: *mut std::ffi::c_void,
+    }
+    let mut overlapped: Overlapped = unsafe { std::mem::zeroed() };
+    // SAFETY: same live handle and zeroed block as the locking
+    // call; the byte range matches the one taken there.
+    let _ = unsafe {
+        UnlockFileEx(
+            file.as_raw_handle(),
+            0,
+            u32::MAX,
+            0,
+            &mut overlapped as *mut Overlapped as *mut std::ffi::c_void,
+        )
+    };
+}
+
+#[cfg(not(any(windows, unix)))]
+fn try_lock_file_os(_file: &std::fs::File, _exclusive: bool) -> Result<bool, String> {
+    Ok(true)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn unlock_file_os(_file: &std::fs::File) {}
+
+/// Remove one entry `cleanup_restored_destination` knows the
+/// restore created. A symbolic link entry loses only the link
+/// itself, never its target.
+fn remove_restored_entry(path: &Path) {
+    match std::fs::symlink_metadata(path) {
+        Err(_) => {}
+        Ok(md) if md.file_type().is_symlink() => {
+            let _ = std::fs::remove_file(path);
+        }
+        Ok(md) if md.is_dir() => {
+            let _ = std::fs::remove_dir_all(path);
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Remove only the known library entries a backup restore created
+/// in its destination, after a post-restore step failed, so the
+/// same folder can be retried as the (empty) destination again.
+/// Unrelated entries are never touched.
+fn cleanup_restored_destination(dest: &Path) {
+    for name in [
+        "catalog.db",
+        "catalog.db-wal",
+        "catalog.db-shm",
+        "catalog.db-journal",
+        "feedback.jsonl",
+        "feedback_pending.json",
+        "feedback_draft.json",
+    ] {
+        remove_restored_entry(&dest.join(name));
+    }
+    for name in ["files", ".trash", ".trash_meta"] {
+        remove_restored_entry(&dest.join(name));
     }
 }
 
@@ -305,10 +683,7 @@ fn library_switch_guard() -> Result<MutexGuard<'static, ()>, String> {
 /// folder while the app itself moved on. Refuse until sharing stops.
 fn ensure_lan_stopped(state: &LanShared) -> Result<(), String> {
     if lan::status(state).running {
-        return Err(
-            "اشتراک‌گذاری شبکه روشن است؛ پیش از تغییر کتابخانه آن را خاموش کن."
-                .to_string(),
-        );
+        return Err("اشتراک‌گذاری شبکه روشن است؛ پیش از تغییر کتابخانه آن را خاموش کن.".to_string());
     }
     Ok(())
 }
@@ -382,9 +757,9 @@ pub async fn mcp_setup_info(app: tauri::AppHandle) -> Result<McpSetupInfo, Strin
             claude_add_line: launch.claude_add_line(),
             prompt: mcp_launch::build_agent_prompt(&launch),
             mcp_config_json: mcp_launch::config_json(&mcp_launch::build_mcp_config(&launch)),
-            opencode_config_json: mcp_launch::config_json(
-                &mcp_launch::build_opencode_config(&launch),
-            ),
+            opencode_config_json: mcp_launch::config_json(&mcp_launch::build_opencode_config(
+                &launch,
+            )),
         })
     })
     .await
@@ -393,9 +768,9 @@ pub async fn mcp_setup_info(app: tauri::AppHandle) -> Result<McpSetupInfo, Strin
 /// Open (creating if needed) the configured library and return its summary.
 #[tauri::command]
 pub async fn open_library(app: tauri::AppHandle) -> Result<LibrarySummary, String> {
-    let (lib, dir, expected_root) = resolved_for_command(&app)?;
+    let (lib, dir, expected_root, catalog_mode) = resolved_for_command(&app)?;
     run_blocking_guarded(dir, expected_root, move || {
-        let conn = connect_validated(&lib)?;
+        let conn = connect_validated(&lib, catalog_mode)?;
         lib.summary(&conn)
     })
     .await
@@ -403,9 +778,9 @@ pub async fn open_library(app: tauri::AppHandle) -> Result<LibrarySummary, Strin
 
 #[tauri::command]
 pub async fn list_files(app: tauri::AppHandle) -> Result<Vec<FileRow>, String> {
-    let (lib, dir, expected_root) = resolved_for_command(&app)?;
+    let (lib, dir, expected_root, catalog_mode) = resolved_for_command(&app)?;
     run_blocking_guarded(dir, expected_root, move || {
-        let conn = connect_validated(&lib)?;
+        let conn = connect_validated(&lib, catalog_mode)?;
         lib.list_files(&conn)
     })
     .await
@@ -415,11 +790,59 @@ pub async fn list_files(app: tauri::AppHandle) -> Result<Vec<FileRow>, String> {
 /// confirmation before the OS viewer is handed the file. Mirrors
 /// the blocklist applied to LAN uploads.
 const BLOCKED_OPEN_EXTS: &[&str] = &[
-    ".exe", ".dll", ".sys", ".drv", ".com", ".scr", ".cpl", ".ocx", ".bat", ".cmd", ".ps1",
-    ".psm1", ".psd1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".msi", ".msp",
-    ".msm", ".apk", ".appx", ".appxbundle", ".msix", ".msixbundle", ".gadget", ".jar", ".py",
-    ".pyw", ".pyc", ".sh", ".bash", ".zsh", ".pl", ".rb", ".php", ".reg", ".inf", ".lnk",
-    ".pif", ".application", ".scf", ".sct",
+    ".exe",
+    ".dll",
+    ".sys",
+    ".drv",
+    ".com",
+    ".scr",
+    ".cpl",
+    ".ocx",
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".psm1",
+    ".psd1",
+    ".vbs",
+    ".vbe",
+    ".js",
+    ".jse",
+    ".wsf",
+    ".wsh",
+    ".hta",
+    ".msi",
+    ".msp",
+    ".msm",
+    ".apk",
+    ".appx",
+    ".appxbundle",
+    ".msix",
+    ".msixbundle",
+    ".gadget",
+    ".jar",
+    ".py",
+    ".pyw",
+    ".pyc",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".pl",
+    ".rb",
+    ".php",
+    ".reg",
+    ".inf",
+    ".lnk",
+    ".pif",
+    ".application",
+    ".scf",
+    ".sct",
+    ".url",
+    ".webloc",
+    ".desktop",
+    ".msc",
+    ".chm",
+    ".jnlp",
+    ".appref-ms",
 ];
 
 /// The extension carried by one name, if any. Trailing dots and
@@ -578,9 +1001,9 @@ pub async fn open_file(
     file_id: i64,
     confirm_open: Option<bool>,
 ) -> Result<(), String> {
-    let (lib, dir, expected_root) = resolved_for_command(&app)?;
+    let (lib, dir, expected_root, catalog_mode) = resolved_for_command(&app)?;
     run_blocking_guarded(dir, expected_root, move || {
-        let conn = connect_validated(&lib)?;
+        let conn = connect_validated(&lib, catalog_mode)?;
         // One targeted row lookup instead of listing the whole
         // library to find this file.
         let row = lib
@@ -644,9 +1067,9 @@ pub async fn update_file_meta(
     note: String,
     tags: Vec<String>,
 ) -> Result<FileRow, String> {
-    let (lib, dir, expected_root) = resolved_for_command(&app)?;
+    let (lib, dir, expected_root, catalog_mode) = resolved_for_command(&app)?;
     run_blocking_guarded(dir, expected_root, move || {
-        let mut conn = connect_validated(&lib)?;
+        let mut conn = connect_validated(&lib, catalog_mode)?;
         lib.update_meta(
             &mut conn,
             &UpdateMeta {
@@ -666,9 +1089,9 @@ pub async fn update_file_meta(
 
 #[tauri::command]
 pub async fn seed_sample_library(app: tauri::AppHandle) -> Result<LibrarySummary, String> {
-    let (lib, dir, expected_root) = resolved_for_command(&app)?;
+    let (lib, dir, expected_root, catalog_mode) = resolved_for_command(&app)?;
     run_blocking_guarded(dir, expected_root, move || {
-        let mut conn = connect_validated(&lib)?;
+        let mut conn = connect_validated(&lib, catalog_mode)?;
         lib.seed_sample(&mut conn)?;
         lib.summary(&conn)
     })
@@ -677,7 +1100,7 @@ pub async fn seed_sample_library(app: tauri::AppHandle) -> Result<LibrarySummary
 
 #[tauri::command]
 pub async fn list_trash(app: tauri::AppHandle) -> Vec<TrashEntry> {
-    let (lib, dir, expected_root) = match resolved_for_command(&app) {
+    let (lib, dir, expected_root, _catalog_mode) = match resolved_for_command(&app) {
         Ok(resolved) => resolved,
         Err(_) => return Vec::new(),
     };
@@ -692,10 +1115,10 @@ pub async fn import_files(
     paths: Vec<String>,
     school_year: Option<String>,
 ) -> Result<ImportReport, String> {
-    let (lib, dir, expected_root) = resolved_for_command(&app)?;
+    let (lib, dir, expected_root, catalog_mode) = resolved_for_command(&app)?;
     let detect = AppSettings::load(&dir).detect_from_content;
     run_blocking_guarded(dir, expected_root, move || {
-        let mut conn = connect_validated(&lib)?;
+        let mut conn = connect_validated(&lib, catalog_mode)?;
         lib.import_paths(&mut conn, &paths, school_year, detect, false)
     })
     .await
@@ -703,9 +1126,9 @@ pub async fn import_files(
 
 #[tauri::command]
 pub async fn delete_files(app: tauri::AppHandle, ids: Vec<i64>) -> Result<BatchOutcome, String> {
-    let (lib, dir, expected_root) = resolved_for_command(&app)?;
+    let (lib, dir, expected_root, catalog_mode) = resolved_for_command(&app)?;
     run_blocking_guarded(dir, expected_root, move || {
-        let mut conn = connect_validated(&lib)?;
+        let mut conn = connect_validated(&lib, catalog_mode)?;
         lib.delete_files(&mut conn, &ids)
     })
     .await
@@ -716,9 +1139,9 @@ pub async fn restore_trash(
     app: tauri::AppHandle,
     trash_names: Vec<String>,
 ) -> Result<BatchOutcome, String> {
-    let (lib, dir, expected_root) = resolved_for_command(&app)?;
+    let (lib, dir, expected_root, catalog_mode) = resolved_for_command(&app)?;
     run_blocking_guarded(dir, expected_root, move || {
-        let mut conn = connect_validated(&lib)?;
+        let mut conn = connect_validated(&lib, catalog_mode)?;
         lib.restore_trash(&mut conn, &trash_names)
     })
     .await
@@ -742,9 +1165,9 @@ pub async fn purge_trash(
     trash_names: Vec<String>,
 ) -> Result<BatchOutcome, String> {
     validate_trash_names(&trash_names)?;
-    let (lib, dir, expected_root) = resolved_for_command(&app)?;
+    let (lib, dir, expected_root, catalog_mode) = resolved_for_command(&app)?;
     run_blocking_guarded(dir, expected_root, move || {
-        let mut conn = connect_validated(&lib)?;
+        let mut conn = connect_validated(&lib, catalog_mode)?;
         lib.purge_trash(&mut conn, &trash_names)
     })
     .await
@@ -752,9 +1175,9 @@ pub async fn purge_trash(
 
 #[tauri::command]
 pub async fn empty_trash(app: tauri::AppHandle) -> Result<BatchOutcome, String> {
-    let (lib, dir, expected_root) = resolved_for_command(&app)?;
+    let (lib, dir, expected_root, catalog_mode) = resolved_for_command(&app)?;
     run_blocking_guarded(dir, expected_root, move || {
-        let mut conn = connect_validated(&lib)?;
+        let mut conn = connect_validated(&lib, catalog_mode)?;
         lib.empty_trash(&mut conn)
     })
     .await
@@ -767,11 +1190,11 @@ pub async fn export_package(
     dest: String,
     file_ids: Vec<i64>,
 ) -> Result<ExportInfo, String> {
-    let (lib, dir, expected_root) = resolved_for_command(&app)?;
+    let (lib, dir, expected_root, catalog_mode) = resolved_for_command(&app)?;
     let dest_abs = absolute_against(&dir, Path::new(dest.trim()));
     run_blocking_guarded(dir, expected_root, move || {
         ensure_destination_outside_library(lib.root(), &dest_abs)?;
-        let conn = connect_validated(&lib)?;
+        let conn = connect_validated(&lib, catalog_mode)?;
         let ids = if file_ids.is_empty() {
             let mut stmt = conn
                 .prepare("SELECT id FROM files ORDER BY id")
@@ -807,10 +1230,10 @@ pub async fn import_package(
     app: tauri::AppHandle,
     zip_path: String,
 ) -> Result<ImportReport, String> {
-    let (lib, dir, expected_root) = resolved_for_command(&app)?;
+    let (lib, dir, expected_root, catalog_mode) = resolved_for_command(&app)?;
     let detect = AppSettings::load(&dir).detect_from_content;
     run_blocking_guarded(dir, expected_root, move || {
-        let mut conn = connect_validated(&lib)?;
+        let mut conn = connect_validated(&lib, catalog_mode)?;
         package::import_package(
             &mut conn,
             &lib.root().join("files"),
@@ -823,7 +1246,7 @@ pub async fn import_package(
 
 #[tauri::command]
 pub async fn export_backup(app: tauri::AppHandle, dest: String) -> Result<ExportInfo, String> {
-    let (lib, dir, expected_root) = resolved_for_command(&app)?;
+    let (lib, dir, expected_root, catalog_mode) = resolved_for_command(&app)?;
     let dest_abs = absolute_against(&dir, Path::new(dest.trim()));
     run_blocking_guarded(dir, expected_root, move || {
         ensure_destination_outside_library(lib.root(), &dest_abs)?;
@@ -831,7 +1254,7 @@ pub async fn export_backup(app: tauri::AppHandle, dest: String) -> Result<Export
         // flags, so refresh them explicitly before it is taken;
         // the export hashes every file in any case.
         {
-            let conn = connect_validated(&lib)?;
+            let conn = connect_validated(&lib, catalog_mode)?;
             lib.reconcile_available(&conn)?;
         }
         package::backup_library(&lib, &dest_abs)
@@ -859,22 +1282,29 @@ pub async fn restore_backup(
     let dir = config_dir(&app)?;
     let dest_root = absolute_against(&dir, Path::new(dest.trim()));
     run_blocking(move || {
-        let _guard = library_switch_guard()?;
+        let mut op_guard = LibraryOpGuard::try_exclusive()?;
         ensure_lan_stopped(&shared)?;
         let current = resolve_library_to_open(&dir)?;
+        op_guard.acquire_file(current.root(), true, OP_LOCK_WAIT)?;
         ensure_destination_outside_library(current.root(), &dest_root)?;
         package::restore_backup(Path::new(&zip_path), &dest_root)?;
         let restored = Library::new(dest_root.clone());
-        validate_catalog_for_switch(&dest_root)?;
-        let summary = {
-            let conn = connect_validated(&restored)?;
-            restored.summary(&conn)?
-        };
-        let restored_path = dest_root.to_string_lossy().into_owned();
-        AppSettings::update(&dir, |settings| {
-            settings.library_path = Some(restored_path.clone());
-        })?;
-        Ok(summary)
+        let restored_result = (|| -> Result<LibrarySummary, String> {
+            validate_catalog_for_switch(&dest_root)?;
+            let summary = {
+                let conn = connect_validated(&restored, CatalogOpenMode::Existing)?;
+                restored.summary(&conn)?
+            };
+            let restored_path = dest_root.to_string_lossy().into_owned();
+            AppSettings::update(&dir, |settings| {
+                settings.library_path = Some(restored_path.clone());
+            })?;
+            Ok(summary)
+        })();
+        if restored_result.is_err() {
+            cleanup_restored_destination(&dest_root);
+        }
+        restored_result
     })
     .await
 }
@@ -893,9 +1323,9 @@ pub async fn get_library_path(app: tauri::AppHandle) -> Result<String, String> {
 
 #[tauri::command]
 pub async fn get_stats(app: tauri::AppHandle) -> Result<crate::core::stats::Stats, String> {
-    let (lib, dir, expected_root) = resolved_for_command(&app)?;
+    let (lib, dir, expected_root, catalog_mode) = resolved_for_command(&app)?;
     run_blocking_guarded(dir, expected_root, move || {
-        let conn = connect_validated(&lib)?;
+        let conn = connect_validated(&lib, catalog_mode)?;
         crate::core::stats::library_stats(&conn)
     })
     .await
@@ -906,10 +1336,10 @@ pub async fn get_history(
     app: tauri::AppHandle,
     limit: Option<i64>,
 ) -> Result<Vec<crate::core::stats::ActivityEntry>, String> {
-    let (lib, dir, expected_root) = resolved_for_command(&app)?;
+    let (lib, dir, expected_root, catalog_mode) = resolved_for_command(&app)?;
     let limit = limit.unwrap_or(200).clamp(1, 2000);
     run_blocking_guarded(dir, expected_root, move || {
-        let conn = connect_validated(&lib)?;
+        let conn = connect_validated(&lib, catalog_mode)?;
         crate::core::stats::activity_history(&conn, limit)
     })
     .await
@@ -920,7 +1350,7 @@ pub async fn submit_feedback(
     app: tauri::AppHandle,
     payload: crate::core::feedback::FeedbackPayload,
 ) -> Result<crate::core::feedback::FeedbackResult, String> {
-    let (lib, dir, expected_root) = resolved_for_command(&app)?;
+    let (lib, dir, expected_root, catalog_mode) = resolved_for_command(&app)?;
     // Log first on a short-lived connection (rusqlite's Connection is
     // not Send, so no reference to it may live across the POST await).
     // The write itself runs on a blocking thread; only owned values
@@ -929,7 +1359,7 @@ pub async fn submit_feedback(
     let category = payload.category.clone();
     run_blocking_guarded(dir.clone(), expected_root.clone(), move || {
         let log_lib = Library::new(root);
-        let conn = connect_validated(&log_lib)?;
+        let conn = connect_validated(&log_lib, catalog_mode)?;
         let _ = crate::core::db::log(&conn, "feedback", &category);
         Ok(())
     })
@@ -957,7 +1387,9 @@ const MAX_FEEDBACK_DRAFT_BYTES: usize = 1024 * 1024;
 
 /// Refuse a draft whose serialized form exceeds the cap.
 fn validate_feedback_draft_size(draft: &serde_json::Value) -> Result<(), String> {
-    let len = serde_json::to_string(draft).map(|text| text.len()).unwrap_or(0);
+    let len = serde_json::to_string(draft)
+        .map(|text| text.len())
+        .unwrap_or(0);
     if len > MAX_FEEDBACK_DRAFT_BYTES {
         return Err("پیش‌نویس بازخورد بیش از حد بزرگ است و ذخیره نشد.".to_string());
     }
@@ -965,10 +1397,8 @@ fn validate_feedback_draft_size(draft: &serde_json::Value) -> Result<(), String>
 }
 
 #[tauri::command]
-pub async fn get_feedback_draft(
-    app: tauri::AppHandle,
-) -> Result<serde_json::Value, String> {
-    let (lib, dir, expected_root) = resolved_for_command(&app)?;
+pub async fn get_feedback_draft(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    let (lib, dir, expected_root, _catalog_mode) = resolved_for_command(&app)?;
     let root = lib.root().to_path_buf();
     run_blocking_guarded(dir, expected_root, move || {
         Ok(crate::core::feedback::load_draft(&root))
@@ -981,7 +1411,7 @@ pub async fn save_feedback_draft(
     app: tauri::AppHandle,
     draft: serde_json::Value,
 ) -> Result<(), String> {
-    let (lib, dir, expected_root) = resolved_for_command(&app)?;
+    let (lib, dir, expected_root, _catalog_mode) = resolved_for_command(&app)?;
     let root = lib.root().to_path_buf();
     run_blocking_guarded(dir, expected_root, move || {
         validate_feedback_draft_size(&draft)?;
@@ -992,7 +1422,7 @@ pub async fn save_feedback_draft(
 
 #[tauri::command]
 pub async fn clear_feedback_draft(app: tauri::AppHandle) {
-    let (lib, dir, expected_root) = match resolved_for_command(&app) {
+    let (lib, dir, expected_root, _catalog_mode) = match resolved_for_command(&app) {
         Ok(resolved) => resolved,
         Err(_) => return,
     };
@@ -1039,8 +1469,9 @@ pub fn lan_start(
     state: tauri::State<'_, LanShared>,
     auto_stop: Option<bool>,
 ) -> Result<LanInfo, String> {
-    let _guard = library_switch_guard()?;
+    let mut op_guard = LibraryOpGuard::try_exclusive()?;
     let lib = lib_for(&app)?;
+    op_guard.acquire_file(lib.root(), true, OP_LOCK_WAIT)?;
     lan::start(&state, lib.root().to_path_buf(), auto_stop.unwrap_or(true))
 }
 
@@ -1085,9 +1516,10 @@ pub async fn relocate_library(
     let dir = config_dir(&app)?;
     let dest_abs = absolute_against(&dir, Path::new(&dest));
     run_blocking(move || {
-        let _guard = library_switch_guard()?;
+        let mut op_guard = LibraryOpGuard::try_exclusive()?;
         ensure_lan_stopped(&shared)?;
         let lib = resolve_library_to_open(&dir)?;
+        op_guard.acquire_file(lib.root(), true, OP_LOCK_WAIT)?;
         let new_root = crate::core::library::relocate_to(&lib, &dest_abs)?;
         let new_root_text = new_root.to_string_lossy().into_owned();
         AppSettings::update(&dir, |settings| {
@@ -1116,8 +1548,9 @@ pub async fn set_library_path(
     let shared = state.inner().clone();
     let dir = config_dir(&app)?;
     run_blocking(move || {
-        let _guard = library_switch_guard()?;
+        let mut op_guard = LibraryOpGuard::try_exclusive()?;
         ensure_lan_stopped(&shared)?;
+        op_guard.acquire_file(Library::configured(&dir).root(), true, OP_LOCK_WAIT)?;
         // The target is fully validated before the update below;
         // the closure itself only assigns the validated value. The
         // current folder comes from the informational resolution,
@@ -1127,8 +1560,7 @@ pub async fn set_library_path(
             Some(p) => {
                 let current = Library::configured(&dir).root().to_path_buf();
                 let target = absolute_against(&dir, Path::new(p.trim()));
-                let validated =
-                    crate::core::library::validate_switch_target(&current, &target)?;
+                let validated = crate::core::library::validate_switch_target(&current, &target)?;
                 validate_catalog_for_switch(&validated)?;
                 Some(validated.to_string_lossy().into_owned())
             }
@@ -1227,8 +1659,7 @@ mod tests {
         let dir = temp_config_dir("existingexplicit");
         let library_dir = dir.join("my-library");
         std::fs::create_dir_all(&library_dir).unwrap();
-        let text =
-            serde_json::json!({"libraryPath": library_dir.to_string_lossy()}).to_string();
+        let text = serde_json::json!({"libraryPath": library_dir.to_string_lossy()}).to_string();
         write_settings(&dir, &text);
         let lib = resolve_library_to_open(&dir).unwrap();
         assert_eq!(
@@ -1279,8 +1710,14 @@ mod tests {
         let first = temp_open_path("000001.pdf").unwrap();
         let second = temp_open_path("000001.pdf").unwrap();
         assert_ne!(first, second);
-        assert_eq!(first.file_name().and_then(|n| n.to_str()), Some("000001.pdf"));
-        assert_eq!(second.file_name().and_then(|n| n.to_str()), Some("000001.pdf"));
+        assert_eq!(
+            first.file_name().and_then(|n| n.to_str()),
+            Some("000001.pdf")
+        );
+        assert_eq!(
+            second.file_name().and_then(|n| n.to_str()),
+            Some("000001.pdf")
+        );
         assert!(first.parent().unwrap().is_dir());
         assert!(second.parent().unwrap().is_dir());
         let _ = std::fs::remove_dir_all(first.parent().unwrap());
@@ -1317,8 +1754,7 @@ mod tests {
         let library_dir = dir.join("my-library");
         std::fs::create_dir_all(&library_dir).unwrap();
         std::fs::write(library_dir.join("note.txt"), "x").unwrap();
-        let text =
-            serde_json::json!({"libraryPath": library_dir.to_string_lossy()}).to_string();
+        let text = serde_json::json!({"libraryPath": library_dir.to_string_lossy()}).to_string();
         write_settings(&dir, &text);
         let err = resolve_library_to_open(&dir)
             .map(|lib| lib.root().to_path_buf())
@@ -1352,8 +1788,7 @@ mod tests {
         let dir = temp_config_dir("explicit-empty");
         let library_dir = dir.join("my-library");
         std::fs::create_dir_all(&library_dir).unwrap();
-        let text =
-            serde_json::json!({"libraryPath": library_dir.to_string_lossy()}).to_string();
+        let text = serde_json::json!({"libraryPath": library_dir.to_string_lossy()}).to_string();
         write_settings(&dir, &text);
         let lib = resolve_library_to_open(&dir).unwrap();
         assert_eq!(
@@ -1369,10 +1804,7 @@ mod tests {
         let base = temp_config_dir("rootchanged");
         let lib = base.join("lib");
         assert!(paths_equal_lexical(&lib, &lib.join(".")));
-        assert!(paths_equal_lexical(
-            &lib.join("sub").join(".."),
-            &lib
-        ));
+        assert!(paths_equal_lexical(&lib.join("sub").join(".."), &lib));
         assert!(!paths_equal_lexical(&lib, &base.join("lib2")));
         assert!(!paths_equal_lexical(&lib, &base.join("other").join("lib")));
         let _ = std::fs::remove_dir_all(&base);
@@ -1402,12 +1834,13 @@ mod tests {
         let root = base.join("lib");
         assert!(ensure_destination_outside_library(&root, &root.join("x.zip")).is_err());
         assert!(ensure_destination_outside_library(&root, &root).is_err());
-        assert!(ensure_destination_outside_library(
-            &root,
-            &root.join("files").join("000001.pdf")
-        )
-        .is_err());
-        assert!(ensure_destination_outside_library(&root, &base.join("lib2").join("x.zip")).is_ok());
+        assert!(
+            ensure_destination_outside_library(&root, &root.join("files").join("000001.pdf"))
+                .is_err()
+        );
+        assert!(
+            ensure_destination_outside_library(&root, &base.join("lib2").join("x.zip")).is_ok()
+        );
         assert!(ensure_destination_outside_library(&root, &base.join("out.zip")).is_ok());
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1463,8 +1896,7 @@ mod tests {
     #[test]
     fn feedback_draft_size_cap_refuses_oversized_drafts() {
         assert!(validate_feedback_draft_size(&serde_json::json!({"message": "سلام"})).is_ok());
-        let oversized =
-            serde_json::Value::String("x".repeat(MAX_FEEDBACK_DRAFT_BYTES + 1));
+        let oversized = serde_json::Value::String("x".repeat(MAX_FEEDBACK_DRAFT_BYTES + 1));
         assert!(validate_feedback_draft_size(&oversized).is_err());
     }
 
@@ -1480,7 +1912,9 @@ mod tests {
                 .unwrap();
         }
         let lib = Library::new(root.clone());
-        let err = connect_validated(&lib).err().unwrap_or_default();
+        let err = connect_validated(&lib, CatalogOpenMode::Existing)
+            .err()
+            .unwrap_or_default();
         assert!(
             err.contains("files."),
             "error names the missing columns: {err}"
@@ -1507,6 +1941,153 @@ mod tests {
         let link = dir.join("000001.pdf");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(stored_file_is_symlink(&link));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_valued_explicit_folder_is_refused_and_creates_nothing() {
+        let dir = temp_config_dir("explicitfile");
+        let file = dir.join("not-a-folder.txt");
+        std::fs::write(&file, "x").unwrap();
+        let text = serde_json::json!({"libraryPath": file.to_string_lossy()}).to_string();
+        write_settings(&dir, &text);
+        let missing_default = dir.join("default-library");
+        let err = resolve_library_with_mode_at(&dir, &missing_default)
+            .map(|(lib, _mode)| lib.root().to_path_buf())
+            .unwrap_err();
+        assert!(err.contains("پوشه نیست"), "file refusal is clear: {err}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
+        assert!(!missing_default.exists(), "resolution creates nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nonempty_default_without_catalog_is_refused_but_missing_is_first_run() {
+        let dir = temp_config_dir("defaultnonempty");
+        let default_root = dir.join("default-library");
+        std::fs::create_dir_all(&default_root).unwrap();
+        std::fs::write(default_root.join("note.txt"), "x").unwrap();
+        let err = resolve_library_with_mode_at(&dir, &default_root)
+            .map(|(lib, _mode)| lib.root().to_path_buf())
+            .unwrap_err();
+        assert!(err.contains("catalog.db"), "error names the catalog: {err}");
+        assert!(!default_root.join("catalog.db").exists());
+        // A wholly missing default folder still resolves as a
+        // first run in create mode.
+        let absent = dir.join("absent-library");
+        let (_lib, mode) = resolve_library_with_mode_at(&dir, &absent).unwrap();
+        assert_eq!(mode, CatalogOpenMode::Create);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_catalog_resolves_existing_and_a_deleted_catalog_is_not_recreated() {
+        let dir = temp_config_dir("existingmode");
+        let root = dir.join("library");
+        std::fs::create_dir_all(&root).unwrap();
+        {
+            let conn = Library::new(root.clone()).connect().unwrap();
+            drop(conn);
+        }
+        let text = serde_json::json!({"libraryPath": root.to_string_lossy()}).to_string();
+        write_settings(&dir, &text);
+        let absent_default = dir.join("default-library");
+        let (lib, mode) = resolve_library_with_mode_at(&dir, &absent_default).unwrap();
+        assert_eq!(mode, CatalogOpenMode::Existing);
+        std::fs::remove_file(root.join("catalog.db")).unwrap();
+        assert!(connect_validated(&lib, mode).is_err());
+        assert!(
+            !root.join("catalog.db").exists(),
+            "an existing-mode open recreates nothing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_catalog_is_refused_on_existing_open() {
+        let dir = temp_config_dir("cataloglink");
+        let root = dir.join("library");
+        std::fs::create_dir_all(&root).unwrap();
+        let target = dir.join("elsewhere.db");
+        std::fs::write(&target, "not a catalog").unwrap();
+        std::os::unix::fs::symlink(&target, root.join("catalog.db")).unwrap();
+        let lib = Library::new(root.clone());
+        let err = connect_validated(&lib, CatalogOpenMode::Existing).unwrap_err();
+        assert!(err.contains("پیوند نمادین"), "clear refusal: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_operation_guard_refuses_exclusive_until_released() {
+        let shared = LibraryOpGuard::try_shared().unwrap();
+        assert!(LibraryOpGuard::try_exclusive().is_err());
+        drop(shared);
+        let _exclusive = LibraryOpGuard::try_exclusive().unwrap();
+    }
+
+    #[test]
+    fn operation_file_lock_shared_blocks_exclusive_until_released() {
+        let dir = temp_config_dir("opfilelock");
+        let root = dir.join("library");
+        std::fs::create_dir_all(&root).unwrap();
+        let shared = acquire_file_lock(&root, false, Duration::from_millis(200))
+            .unwrap()
+            .expect("shared lock taken");
+        let refused = acquire_file_lock(&root, true, Duration::from_millis(200));
+        assert!(
+            refused.is_err(),
+            "exclusive is refused while shared is held"
+        );
+        drop(shared);
+        let exclusive = acquire_file_lock(&root, true, Duration::from_millis(200))
+            .unwrap()
+            .expect("exclusive lock taken after release");
+        assert!(root.join(".darspack-op.lock").is_file());
+        drop(exclusive);
+        assert!(
+            root.join(".darspack-op.lock").is_file(),
+            "the lock file itself is never deleted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restored_destination_cleanup_removes_only_known_entries() {
+        let dir = temp_config_dir("restorecleanup");
+        let dest = dir.join("dest");
+        std::fs::create_dir_all(dest.join("files")).unwrap();
+        std::fs::create_dir_all(dest.join(".trash")).unwrap();
+        std::fs::write(dest.join("catalog.db"), "x").unwrap();
+        std::fs::write(dest.join("catalog.db-wal"), "x").unwrap();
+        std::fs::write(dest.join("catalog.db-shm"), "x").unwrap();
+        std::fs::write(dest.join("files").join("000001.pdf"), "x").unwrap();
+        std::fs::write(dest.join("feedback.jsonl"), "x").unwrap();
+        std::fs::write(dest.join("feedback_pending.json"), "x").unwrap();
+        std::fs::write(dest.join("keep.txt"), "keep").unwrap();
+        cleanup_restored_destination(&dest);
+        assert!(!dest.join("catalog.db").exists());
+        assert!(!dest.join("catalog.db-wal").exists());
+        assert!(!dest.join("files").exists());
+        assert!(!dest.join(".trash").exists());
+        assert!(!dest.join("feedback.jsonl").exists());
+        assert_eq!(
+            std::fs::read_to_string(dest.join("keep.txt")).unwrap(),
+            "keep"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destination_through_a_symlink_parent_is_refused() {
+        let dir = temp_config_dir("destlink");
+        let root = dir.join("library");
+        std::fs::create_dir_all(&root).unwrap();
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        assert!(ensure_destination_outside_library(&root, &alias.join("out.zip")).is_err());
+        assert!(ensure_destination_outside_library(&root, &dir.join("out.zip")).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

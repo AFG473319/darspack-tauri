@@ -57,6 +57,7 @@ pub struct FeedbackFlushResult {
 /// fields of a single submission. Reads past a bound are refused
 /// or set aside instead of being loaded whole.
 const MAX_PENDING_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_PENDING_ENTRIES: usize = 100;
 const MAX_DRAFT_BYTES: u64 = 1024 * 1024;
 const MAX_MESSAGE_CHARS: usize = 10_000;
 const MAX_CONTACT_CHARS: usize = 1_000;
@@ -76,15 +77,26 @@ fn path_is_symlink(path: &Path) -> bool {
 }
 
 fn append_json_line(path: &Path, value: &Value) -> Result<(), String> {
-    if path_is_symlink(path) {
-        return Err("feedback log path is a symbolic link".to_string());
-    }
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
+    let line = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    // create_new never follows a link planted at the log path: the
+    // open fails with AlreadyExists instead of writing through it.
+    let mut file = match std::fs::OpenOptions::new()
+        .create_new(true)
         .append(true)
         .open(path)
-        .map_err(|e| e.to_string())?;
-    let line = serde_json::to_string(value).map_err(|e| e.to_string())?;
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if path_is_symlink(path) {
+                return Err("feedback log path is a symbolic link".to_string());
+            }
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .map_err(|e| e.to_string())?
+        }
+        Err(e) => return Err(e.to_string()),
+    };
     writeln!(file, "{line}").map_err(|e| e.to_string())?;
     file.sync_all().map_err(|e| e.to_string())
 }
@@ -92,6 +104,36 @@ fn append_json_line(path: &Path, value: &Value) -> Result<(), String> {
 /// Serializes queue read-modify-write cycles within this process.
 /// Held only for short file sections, never across a network call.
 static PENDING_LOCK: Mutex<()> = Mutex::new(());
+
+/// Queue files currently being replayed, keyed by the pending file
+/// so one library replays once at a time. A concurrent flush or submit
+/// for the same library never sends the same snapshot twice; it
+/// leaves its entry queued for the active sender or the next pass.
+static POSTING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+struct PostingGuard {
+    pending_path: PathBuf,
+}
+
+impl Drop for PostingGuard {
+    fn drop(&mut self) {
+        if let Ok(mut paths) = POSTING.lock() {
+            if let Some(pos) = paths.iter().position(|p| p == &self.pending_path) {
+                paths.remove(pos);
+            }
+        }
+    }
+}
+
+fn acquire_posting(root: &Path) -> Option<PostingGuard> {
+    let pending_path = root.join("feedback_pending.json");
+    let mut paths = POSTING.lock().unwrap();
+    if paths.iter().any(|p| p == &pending_path) {
+        return None;
+    }
+    paths.push(pending_path.clone());
+    Some(PostingGuard { pending_path })
+}
 
 /// Counter making every temp file name unique within the process.
 static PENDING_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -126,18 +168,21 @@ fn write_text_atomic(path: &Path, text: &str) -> Result<(), String> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let tmp_path = path.with_file_name(format!(".{file_name}.tmp-{}", unique_suffix()));
+    let mut created = false;
     let write_result = (|| -> Result<(), String> {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .open(&tmp_path)
             .map_err(|e| e.to_string())?;
+        created = true;
         file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())
     })();
     if let Err(e) = write_result {
-        let _ = std::fs::remove_file(&tmp_path);
+        if created {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
         return Err(e);
     }
     if path_is_symlink(path) {
@@ -152,9 +197,26 @@ fn write_text_atomic(path: &Path, text: &str) -> Result<(), String> {
 }
 
 fn write_pending_entries(path: &Path, entries: &[Value]) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(&Value::Array(entries.to_vec()))
-        .map_err(|e| e.to_string())?;
+    let text =
+        serde_json::to_string_pretty(&Value::Array(entries.to_vec())).map_err(|e| e.to_string())?;
     write_text_atomic(path, &text)
+}
+
+/// Append one entry while keeping the queue within both bounds: the
+/// newest entries win, so a full queue drops its oldest retry rather
+/// than quarantining the whole file on the next read.
+fn push_pending_entry(entries: &mut Vec<Value>, entry: Value) {
+    entries.push(entry);
+    if entries.len() > MAX_PENDING_ENTRIES {
+        let excess = entries.len() - MAX_PENDING_ENTRIES;
+        entries.drain(0..excess);
+    }
+    while let Ok(text) = serde_json::to_string_pretty(&Value::Array(entries.clone())) {
+        if text.len() as u64 <= MAX_PENDING_BYTES || entries.len() <= 1 {
+            break;
+        }
+        entries.remove(0);
+    }
 }
 
 /// Move an unreadable pending file aside intact and return the new
@@ -166,8 +228,7 @@ fn quarantine_pending(path: &Path) -> Result<PathBuf, String> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     for _ in 0..100 {
-        let candidate =
-            path.with_file_name(format!("{file_name}.corrupt-{}", unique_suffix()));
+        let candidate = path.with_file_name(format!("{file_name}.corrupt-{}", unique_suffix()));
         if candidate.exists() {
             continue;
         }
@@ -192,16 +253,14 @@ enum CappedText {
 /// Read a whole file only up to `cap` bytes: past the cap the
 /// result is `Oversize` and the rest of the file is never loaded.
 fn read_text_capped(path: &Path, cap: u64) -> Result<CappedText, String> {
-    let mut file = match std::fs::File::open(path) {
+    let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(CappedText::Missing),
         Err(e) => return Err(e.to_string()),
     };
     let mut bytes: Vec<u8> = Vec::new();
     let mut limited = file.take(cap + 1);
-    limited
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
+    limited.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > cap {
         return Ok(CappedText::Oversize);
     }
@@ -233,7 +292,13 @@ fn read_pending_entries(path: &Path) -> Result<Vec<Value>, String> {
         return Ok(Vec::new());
     }
     match serde_json::from_str::<Value>(&text) {
-        Ok(Value::Array(entries)) => Ok(entries),
+        Ok(Value::Array(mut entries)) => {
+            if entries.len() > MAX_PENDING_ENTRIES {
+                let excess = entries.len() - MAX_PENDING_ENTRIES;
+                entries.drain(0..excess);
+            }
+            Ok(entries)
+        }
         Ok(_) => {
             quarantine_pending(path)?;
             Ok(Vec::new())
@@ -246,13 +311,17 @@ fn read_pending_entries(path: &Path) -> Result<Vec<Value>, String> {
 }
 
 /// The payload carried by one queue entry: the `payload` field of
-/// a wrapped entry, or the entry itself for a bare object.
+/// a wrapped entry, or the entry itself for a bare object. A payload
+/// that does not match the submission shape is skipped rather than
+/// posted as-is.
 fn entry_payload(entry: &Value) -> Option<Value> {
     let object = entry.as_object()?;
-    match object.get("payload") {
-        Some(payload) => Some(payload.clone()),
-        None => Some(entry.clone()),
-    }
+    let payload = match object.get("payload") {
+        Some(payload) => payload.clone(),
+        None => entry.clone(),
+    };
+    serde_json::from_value::<FeedbackPayload>(payload.clone()).ok()?;
+    Some(payload)
 }
 
 fn resolve_endpoint(endpoint_override: Option<String>) -> Option<String> {
@@ -353,6 +422,17 @@ pub async fn flush_pending_feedback(
             remaining: snapshot.len(),
         });
     };
+    let Some(_posting) = acquire_posting(root) else {
+        let remaining = {
+            let _guard = lock_pending();
+            read_pending_entries(&pending_path)?.len()
+        };
+        return Ok(FeedbackFlushResult {
+            attempted: 0,
+            posted: 0,
+            remaining,
+        });
+    };
     let outcome = post_and_prune_pending(root, &endpoint, &snapshot).await?;
     Ok(FeedbackFlushResult {
         attempted: outcome.attempted,
@@ -366,9 +446,7 @@ fn read_json(path: &Path, default: Value) -> Value {
         return default;
     }
     match read_text_capped(path, MAX_DRAFT_BYTES) {
-        Ok(CappedText::Text(text)) => {
-            serde_json::from_str(&text).unwrap_or(default)
-        }
+        Ok(CappedText::Text(text)) => serde_json::from_str(&text).unwrap_or(default),
         _ => default,
     }
 }
@@ -405,13 +483,19 @@ pub async fn submit_feedback(
     let saved = saved_result.is_ok();
 
     // 2. Queue for re-sending, with a mirror flag recording the local write.
+    let endpoint = resolve_endpoint(endpoint_override);
     let pending_path = root.join("feedback_pending.json");
+    let posting = if endpoint.is_some() {
+        acquire_posting(root)
+    } else {
+        None
+    };
     let new_entry = serde_json::json!({"payload": value.clone(), "mirrored": saved});
     let (queued, snapshot, queue_error) = {
         let _guard = lock_pending();
         match read_pending_entries(&pending_path) {
             Ok(mut entries) => {
-                entries.push(new_entry.clone());
+                push_pending_entry(&mut entries, new_entry.clone());
                 match write_pending_entries(&pending_path, &entries) {
                     Ok(()) => (true, entries, None),
                     Err(e) => (false, entries, Some(e)),
@@ -430,7 +514,7 @@ pub async fn submit_feedback(
     }
 
     // 3. Post the whole queue (when configured), oldest first.
-    let Some(endpoint) = resolve_endpoint(endpoint_override) else {
+    let Some(endpoint) = endpoint else {
         return Ok(FeedbackResult {
             saved_locally: saved,
             posted: false,
@@ -439,6 +523,18 @@ pub async fn submit_feedback(
                 format!("ذخیره شد؛ ارسال آنلاین تنظیم نشده است. فرم: {url}")
             } else {
                 "ذخیره شد؛ ارسال آنلاین تنظیم نشده است.".to_string()
+            },
+        });
+    };
+    let Some(_posting) = posting else {
+        return Ok(FeedbackResult {
+            saved_locally: saved,
+            posted: false,
+            queued,
+            message: if queued {
+                "ذخیره شد؛ ارسال دیگری در جریان است و این مورد در صف ماند.".to_string()
+            } else {
+                "ذخیره شد؛ ارسال دیگری در جریان است.".to_string()
             },
         });
     };
@@ -469,8 +565,31 @@ pub async fn submit_feedback(
 /// redirect target. Connect and read attempts are time-bounded
 /// separately from the overall timeout, and any response body is
 /// drained only up to a small cap.
+/// Feedback is sent over HTTPS only; plain HTTP is accepted for a
+/// loopback test endpoint and refused for every remote host.
+fn endpoint_allowed(endpoint: &str) -> bool {
+    let lower = endpoint.trim().to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = lower.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        match after_bracket.split(']').next() {
+            Some(inner) => format!("[{inner}]"),
+            None => return false,
+        }
+    } else {
+        host_port.split(':').next().unwrap_or("").to_string()
+    };
+    matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+}
+
 async fn post_json(endpoint: &str, payload: &Value) -> bool {
-    if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
+    if !endpoint_allowed(endpoint) {
         return false;
     }
     let client = match reqwest::Client::builder()
@@ -486,7 +605,10 @@ async fn post_json(endpoint: &str, payload: &Value) -> bool {
     match client
         .post(endpoint)
         .json(payload)
-        .header("User-Agent", format!("DarsPack/{}", env!("CARGO_PKG_VERSION")))
+        .header(
+            "User-Agent",
+            format!("DarsPack/{}", env!("CARGO_PKG_VERSION")),
+        )
         .send()
         .await
     {
@@ -562,7 +684,11 @@ mod tests {
 
     fn pending_entries(root: &Path) -> Vec<Value> {
         let text = std::fs::read_to_string(root.join("feedback_pending.json")).unwrap();
-        serde_json::from_str::<Value>(&text).unwrap().as_array().unwrap().clone()
+        serde_json::from_str::<Value>(&text)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone()
     }
 
     fn quarantined_contents(root: &Path) -> Vec<String> {
@@ -573,7 +699,10 @@ mod tests {
             if name.starts_with("feedback_pending.json.corrupt-") {
                 contents.push(std::fs::read_to_string(entry.path()).unwrap());
             }
-            assert!(!name.contains(".tmp-"), "temp queue file left behind: {name}");
+            assert!(
+                !name.contains(".tmp-"),
+                "temp queue file left behind: {name}"
+            );
         }
         contents.sort();
         contents
@@ -603,6 +732,31 @@ mod tests {
         (format!("http://127.0.0.1:{port}/hook"), handle)
     }
 
+    /// Loopback responder answering 503 to each expected request,
+    /// so a failed post fails quickly instead of waiting out a
+    /// connect timeout.
+    fn spawn_unavailable_server(expected: usize) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..expected {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        let _ = stream.flush();
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://127.0.0.1:{port}/hook"), handle)
+    }
+
     fn closed_port_url() -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -619,10 +773,8 @@ mod tests {
 
     #[test]
     fn feedback_saves_locally_without_a_network() {
-        let base: PathBuf = std::env::temp_dir().join(format!(
-            "darspack-feedbacktest-{}",
-            std::process::id()
-        ));
+        let base: PathBuf =
+            std::env::temp_dir().join(format!("darspack-feedbacktest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let lib = Library::new(base.join("library"));
         // ensure the library folder exists (as the app does on boot)
@@ -638,7 +790,10 @@ mod tests {
             sent_at: "2026-12-12T00:00:00".to_string(),
         };
         // No endpoint configured for this temp app config → local-only.
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let result = rt
             .block_on(submit_feedback(&lib, &payload, Some(String::new()), None))
             .unwrap();
@@ -662,7 +817,10 @@ mod tests {
         assert!(result.queued);
         assert!(!result.posted);
         // The broken bytes survive in a quarantine sibling file.
-        assert_eq!(quarantined_contents(&root), vec!["{ broken json".to_string()]);
+        assert_eq!(
+            quarantined_contents(&root),
+            vec!["{ broken json".to_string()]
+        );
         // The live queue holds a valid array with the new entry.
         let entries = pending_entries(&root);
         assert_eq!(entries.len(), 1);
@@ -677,8 +835,14 @@ mod tests {
     fn corrupt_pending_file_is_quarantined_intact_on_flush() {
         let (base, lib) = temp_library("corrupt-flush");
         let root = lib.root().to_path_buf();
-        std::fs::write(root.join("feedback_pending.json"), "{\"not\": \"an array\"}").unwrap();
-        let result = runtime().block_on(flush_pending_feedback(&root, None)).unwrap();
+        std::fs::write(
+            root.join("feedback_pending.json"),
+            "{\"not\": \"an array\"}",
+        )
+        .unwrap();
+        let result = runtime()
+            .block_on(flush_pending_feedback(&root, None))
+            .unwrap();
         assert_eq!(result.attempted, 0);
         assert_eq!(result.posted, 0);
         assert_eq!(result.remaining, 0);
@@ -777,8 +941,7 @@ mod tests {
         std::fs::write(&root_file, "x").unwrap();
         let lib = Library::new(root_file);
         let payload = sample_payload("گم نشود");
-        let result =
-            runtime().block_on(submit_feedback(&lib, &payload, Some(String::new()), None));
+        let result = runtime().block_on(submit_feedback(&lib, &payload, Some(String::new()), None));
         assert!(result.is_err(), "expected an error, got: {result:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -838,7 +1001,9 @@ mod tests {
         let root = lib.root().to_path_buf();
         let big = "x".repeat(MAX_PENDING_BYTES as usize + 1);
         std::fs::write(root.join("feedback_pending.json"), &big).unwrap();
-        let result = runtime().block_on(flush_pending_feedback(&root, None)).unwrap();
+        let result = runtime()
+            .block_on(flush_pending_feedback(&root, None))
+            .unwrap();
         assert_eq!(result.attempted, 0);
         assert_eq!(result.posted, 0);
         assert_eq!(result.remaining, 0);
@@ -851,8 +1016,7 @@ mod tests {
         let (base, lib) = temp_library("oversize-submit");
         let root = lib.root().to_path_buf();
         let payload = sample_payload(&"x".repeat(MAX_MESSAGE_CHARS + 1));
-        let result =
-            runtime().block_on(submit_feedback(&lib, &payload, Some(String::new()), None));
+        let result = runtime().block_on(submit_feedback(&lib, &payload, Some(String::new()), None));
         assert!(result.is_err(), "expected an error, got: {result:?}");
         assert!(!root.join("feedback.jsonl").exists());
         assert!(!root.join("feedback_pending.json").exists());
@@ -868,6 +1032,73 @@ mod tests {
         )
         .unwrap();
         assert_eq!(load_draft(&root), Value::Null);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remote_plain_http_endpoint_is_refused() {
+        assert!(!endpoint_allowed("http://example.com/hook"));
+        assert!(!endpoint_allowed("http://192.168.1.10:8080/hook"));
+        assert!(!endpoint_allowed("ftp://example.com/hook"));
+        assert!(endpoint_allowed("https://example.com/hook"));
+        assert!(endpoint_allowed("http://127.0.0.1:8080/hook"));
+        assert!(endpoint_allowed("http://localhost/hook"));
+        assert!(endpoint_allowed("http://[::1]:3000/hook"));
+    }
+
+    #[test]
+    fn posting_guard_allows_one_sender_at_a_time() {
+        let root = std::env::temp_dir().join(format!(
+            "darspack-feedback-singleflight-{}",
+            std::process::id()
+        ));
+        let first = acquire_posting(&root).expect("first sender acquires the guard");
+        assert!(acquire_posting(&root).is_none());
+        drop(first);
+        assert!(acquire_posting(&root).is_some());
+    }
+
+    #[test]
+    fn entry_payload_requires_the_submission_shape() {
+        assert!(entry_payload(&serde_json::json!({"unrelated": true})).is_none());
+        assert!(entry_payload(&serde_json::json!({"payload": {"x": 1}})).is_none());
+        let valid = serde_json::to_value(sample_payload("درست")).unwrap();
+        assert_eq!(
+            entry_payload(&serde_json::json!({"payload": valid.clone()})),
+            Some(valid.clone())
+        );
+        assert_eq!(entry_payload(&valid), Some(valid));
+    }
+
+    #[test]
+    fn submit_keeps_the_pending_queue_within_its_entry_cap() {
+        let (base, lib) = temp_library("entry-cap");
+        let root = lib.root().to_path_buf();
+        let mut entries: Vec<Value> = Vec::new();
+        for index in 0..(MAX_PENDING_ENTRIES + 5) {
+            let payload = serde_json::to_value(sample_payload(&format!("قدیمی {index}"))).unwrap();
+            entries.push(serde_json::json!({"payload": payload, "mirrored": true}));
+        }
+        std::fs::write(
+            root.join("feedback_pending.json"),
+            serde_json::to_string_pretty(&entries).unwrap(),
+        )
+        .unwrap();
+        let (url, server) = spawn_unavailable_server(MAX_PENDING_ENTRIES);
+        let result = runtime()
+            .block_on(submit_feedback(
+                &lib,
+                &sample_payload("تازه"),
+                Some(url),
+                None,
+            ))
+            .unwrap();
+        assert!(result.queued);
+        let kept = pending_entries(&root);
+        assert_eq!(kept.len(), MAX_PENDING_ENTRIES);
+        assert_eq!(kept.last().unwrap()["payload"]["message"], "تازه");
+        assert_ne!(kept[0]["payload"]["message"], "قدیمی 0");
+        server.join().unwrap();
         let _ = std::fs::remove_dir_all(&base);
     }
 }

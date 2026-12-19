@@ -6,7 +6,8 @@ name: Release
 #
 # Manual dispatch rehearses the whole pipeline without publishing
 # (dry_run, default true): builds run, artifacts are uploaded, and the
-# publish job is skipped.
+# publish job is skipped. Publishing is limited to tag refs; a
+# dispatch from a branch never publishes.
 
 on:
   push:
@@ -23,6 +24,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -32,12 +37,25 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check version against tag
+        if: startsWith(github.ref, 'refs/tags/')
+        run: python3 scripts/check_release_tag.py ${{ github.ref_name }}
+
+      - name: Test release version check
+        run: python3 scripts/test_check_release_tag.py
+
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
 
       - name: Install frontend dependencies
-        run: if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+        run: npm ci --no-fund
+
+      - name: Audit frontend dependencies (report only)
+        continue-on-error: true
+        run: npm audit --audit-level=high
 
       - name: Test (frontend)
         run: npm test
@@ -56,6 +74,17 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Cache Cargo registry and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
       - name: Install Tauri Linux prerequisites
         run: |
           sudo apt-get update
@@ -66,25 +95,18 @@ jobs:
       - name: Test (Rust core)
         working-directory: src-tauri
         run: |
-          if [ -f Cargo.lock ]; then cargo test --locked; else cargo test; fi
+          cargo test --locked
 
-      # Same non-blocking format reporting and warning-level clippy
-      # as the CI check job.
-      - name: Format check (non-blocking)
-        continue-on-error: true
+      - name: Format check
         run: cargo fmt --all --manifest-path src-tauri/Cargo.toml -- --check
 
       - name: Clippy
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml
+        run: cargo clippy --all-targets --locked --manifest-path src-tauri/Cargo.toml -- -D warnings
 
       - name: Smoke test MCP sidecar over stdio
         run: |
-          if [ -f src-tauri/Cargo.lock ]; then cargo build --locked --bin darspack-mcp --manifest-path src-tauri/Cargo.toml; else cargo build --bin darspack-mcp --manifest-path src-tauri/Cargo.toml; fi
+          cargo build --locked --bin darspack-mcp --manifest-path src-tauri/Cargo.toml
           python3 scripts/mcp_smoke.py src-tauri/target/debug/darspack-mcp
-
-      - name: Check version against tag
-        if: startsWith(github.ref, 'refs/tags/')
-        run: python3 scripts/check_release_tag.py ${{ github.ref_name }}
 
   build-windows:
     needs: check
@@ -98,14 +120,27 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
+      - name: Cache Cargo registry and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
       - name: Install frontend dependencies
         shell: pwsh
         run: |
-          if (Test-Path package-lock.json) { npm ci --no-audit --no-fund } else { npm install --no-audit --no-fund }
+          npm ci --no-fund
 
       # The bundler includes every bin target of the package, so the
       # sidecar ships beside the main app; this pre-build feeds the
@@ -113,14 +148,14 @@ jobs:
       - name: Build MCP sidecar
         shell: pwsh
         run: |
-          if (Test-Path src-tauri/Cargo.lock) { cargo build --locked --release --bin darspack-mcp --manifest-path src-tauri/Cargo.toml } else { cargo build --release --bin darspack-mcp --manifest-path src-tauri/Cargo.toml }
+          cargo build --locked --release --bin darspack-mcp --manifest-path src-tauri/Cargo.toml
 
       - name: Smoke test MCP sidecar over stdio
         shell: pwsh
         run: python scripts/mcp_smoke.py src-tauri/target/release/darspack-mcp.exe
 
       - name: Build installers (NSIS + MSI)
-        run: npm run tauri -- build --bundles nsis,msi
+        run: npm run tauri -- build --bundles nsis,msi -- --locked
 
       - name: Stage release assets (installer + portable zip)
         shell: pwsh
@@ -159,9 +194,22 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo registry and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
 
       - name: Install Tauri Linux prerequisites
         run: |
@@ -171,19 +219,19 @@ jobs:
             libgtk-3-dev patchelf
 
       - name: Install frontend dependencies
-        run: if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+        run: npm ci --no-fund
 
       # The bundler includes every bin target of the package, so the
       # sidecar ships beside the main app; this pre-build feeds the
       # smoke test below.
       - name: Build MCP sidecar
-        run: if [ -f src-tauri/Cargo.lock ]; then cargo build --locked --release --bin darspack-mcp --manifest-path src-tauri/Cargo.toml; else cargo build --release --bin darspack-mcp --manifest-path src-tauri/Cargo.toml; fi
+        run: cargo build --locked --release --bin darspack-mcp --manifest-path src-tauri/Cargo.toml
 
       - name: Smoke test MCP sidecar over stdio
         run: python3 scripts/mcp_smoke.py src-tauri/target/release/darspack-mcp
 
       - name: Build packages (deb + AppImage)
-        run: npm run tauri -- build --bundles deb,appimage
+        run: npm run tauri -- build --bundles deb,appimage -- --locked
 
       - name: Stage release assets (packages + portable tarball)
         run: |
@@ -209,15 +257,43 @@ jobs:
 
   publish:
     needs: [build-windows, build-linux]
-    # Tag pushes publish; a manual dispatch publishes only with an
-    # explicit dry_run of false. The default dispatch (dry_run true)
-    # builds and uploads artifacts without publishing.
-    if: startsWith(github.ref, 'refs/tags/') || inputs.dry_run == false
+    # Publishing requires a tag ref. A manual dispatch with dry_run
+    # set to false publishes only from a tag ref as well; a dispatch
+    # from any other ref builds and uploads artifacts without
+    # publishing, whatever dry_run is set to.
+    if: startsWith(github.ref, 'refs/tags/') && (github.event_name != 'workflow_dispatch' || inputs.dry_run == false)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # The job condition already requires a tag ref; this step
+      # repeats the check so the publish path fails closed if the
+      # condition changes.
+      - name: Require a tag ref
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/*) ;;
+            *) echo "refusing to publish from $GITHUB_REF: not a tag ref" >&2; exit 1 ;;
+          esac
+
+      - name: Check version against tag
+        run: python3 scripts/check_release_tag.py "$GITHUB_REF_NAME"
+
+      - name: Fail if a release already exists for this tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "a release for $GITHUB_REF_NAME already exists" >&2
+            exit 1
+          fi
+
       - name: Download all build assets
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -242,7 +318,14 @@ jobs:
         with:
           name: DarsPack ${{ steps.version.outputs.version }}
           tag_name: ${{ github.ref_name }}
-          files: dist-assets/*
+          files: |
+            dist-assets/DarsPackTauri-Setup.exe
+            dist-assets/DarsPackTauri-x64.msi
+            dist-assets/DarsPack-windows.zip
+            dist-assets/DarsPackTauri-amd64.deb
+            dist-assets/DarsPackTauri-x86_64.AppImage
+            dist-assets/DarsPack-linux.tar.gz
+            dist-assets/SHA256SUMS.txt
           fail_on_unmatched_files: true
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-beta.') || contains(github.ref_name, '-alpha.') || contains(github.ref_name, '-rc.') }}

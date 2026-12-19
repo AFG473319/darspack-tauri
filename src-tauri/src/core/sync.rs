@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::db;
-use super::library::{hash_file, is_plain_stored_name, Library};
+use super::library::{hash_file, is_plain_stored_name, CommitGate, Library};
 use super::normalize::match_key;
 
 /// One device's metadata record for a content hash (sync-meta body).
@@ -89,10 +89,7 @@ pub fn catalog_manifest(conn: &Connection) -> Result<serde_json::Value, String> 
         .map_err(err_text)?;
     let mut map = serde_json::Map::new();
     for (sha, name, size) in rows {
-        map.insert(
-            sha,
-            serde_json::json!({ "name": name, "size": size }),
-        );
+        map.insert(sha, serde_json::json!({ "name": name, "size": size }));
     }
     Ok(serde_json::Value::Object(map))
 }
@@ -100,7 +97,9 @@ pub fn catalog_manifest(conn: &Connection) -> Result<serde_json::Value, String> 
 /// Trash hashes keyed by (path, modification time, size): a manifest
 /// call reuses the hash from an earlier call while the file behind
 /// the entry is unchanged, instead of re-reading the whole file.
-static TRASH_HASH_CACHE: std::sync::LazyLock<Mutex<HashMap<(PathBuf, u64, u32, u64), String>>> =
+type TrashHashKey = (PathBuf, u64, u32, u64);
+type TrashHashCache = Mutex<HashMap<TrashHashKey, String>>;
+static TRASH_HASH_CACHE: std::sync::LazyLock<TrashHashCache> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn cached_trash_hash(path: &Path, size: u64, mtime_secs: u64, mtime_ns: u32) -> Option<String> {
@@ -118,12 +117,19 @@ fn cached_trash_hash(path: &Path, size: u64, mtime_secs: u64, mtime_ns: u32) -> 
         return None;
     }
     let (current_secs, current_ns) = mtime_key(&current);
-    let key = if current.len() == size && (current_secs, current_ns) == (mtime_secs, mtime_ns) {
-        (path.to_path_buf(), mtime_secs, mtime_ns, size)
+    let key = (path.to_path_buf(), current_secs, current_ns, current.len());
+    let caller_matches =
+        current.len() == size && (current_secs, current_ns) == (mtime_secs, mtime_ns);
+    // A stale caller key means the entry changed since it was
+    // statted. Hash fresh and let the insert below replace any
+    // cache entry under the current key, because a same-size
+    // rewrite can keep the modification time on coarse clocks.
+    let cached = if caller_matches {
+        TRASH_HASH_CACHE.lock().unwrap().get(&key).cloned()
     } else {
-        (path.to_path_buf(), current_secs, current_ns, current.len())
+        None
     };
-    if let Some(sha) = TRASH_HASH_CACHE.lock().unwrap().get(&key).cloned() {
+    if let Some(sha) = cached {
         return Some(sha);
     }
     let sha = hash_file(path).ok()?;
@@ -180,9 +186,7 @@ pub fn sync_manifest(conn: &Connection, lib: &Library) -> Result<serde_json::Val
             )
             .map_err(err_text)?;
         let tag_rows = stmt
-            .query_map([], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
             .map_err(err_text)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(err_text)?;
@@ -255,8 +259,7 @@ pub fn sync_manifest(conn: &Connection, lib: &Library) -> Result<serde_json::Val
             continue;
         }
         let (mtime_secs, mtime_ns) = mtime_key(&metadata);
-        let Some(sha) = cached_trash_hash(&trash_path, metadata.len(), mtime_secs, mtime_ns)
-        else {
+        let Some(sha) = cached_trash_hash(&trash_path, metadata.len(), mtime_secs, mtime_ns) else {
             continue;
         };
         trashed.push(serde_json::json!({
@@ -322,10 +325,7 @@ fn valid_chapter_lesson(value: Option<i64>) -> Option<i64> {
 }
 
 fn stored_text_is_blank(value: &Option<String>) -> bool {
-    value
-        .as_ref()
-        .map(|s| s.trim().is_empty())
-        .unwrap_or(true)
+    value.as_ref().map(|s| s.trim().is_empty()).unwrap_or(true)
 }
 
 /// Apply one device's metadata record to every local row with this hash,
@@ -336,25 +336,27 @@ pub fn apply_meta_fill_blanks(
     sha: &str,
     meta: &SyncMeta,
 ) -> Result<(usize, Vec<String>, Vec<String>), String> {
-    apply_meta_fill_blanks_if_live(conn, sha, meta, &|| true)
+    apply_meta_fill_blanks_if_live(conn, sha, meta, None)
 }
 
-/// As [`apply_meta_fill_blanks`], but `alive` is consulted before
-/// the merge starts and again immediately before the transaction
-/// commits: when it reports false (the session that carried this
-/// record has ended), nothing is written and the merge reports
-/// zero changed rows. The snapshot and the writes happen inside
-/// one IMMEDIATE transaction, so the values the fill decision is
-/// based on cannot change under it, and a non-blank stored value
-/// is never overwritten by a different incoming one.
+/// As [`apply_meta_fill_blanks`], but when a commit gate is given
+/// a permit from it is held across the transaction commit: when
+/// the gate refuses (the session that carried this record has
+/// ended), nothing is written and the merge reports zero changed
+/// rows. The snapshot and the writes happen inside one IMMEDIATE
+/// transaction, so the values the fill decision is based on
+/// cannot change under it, and a non-blank stored value is never
+/// overwritten by a different incoming one.
 pub fn apply_meta_fill_blanks_if_live(
     conn: &mut Connection,
     sha: &str,
     meta: &SyncMeta,
-    alive: &dyn Fn() -> bool,
+    gate: Option<&dyn CommitGate>,
 ) -> Result<(usize, Vec<String>, Vec<String>), String> {
-    if !alive() {
-        return Ok((0, Vec::new(), Vec::new()));
+    if let Some(gate) = gate {
+        if gate.hold().is_none() {
+            return Ok((0, Vec::new(), Vec::new()));
+        }
     }
     let clean_subject = bounded_trimmed(meta.subject.as_deref(), MAX_SYNC_SUBJECT_CHARS);
     let clean_chapter = clean_chapter_lesson(meta.chapter);
@@ -514,15 +516,10 @@ pub fn apply_meta_fill_blanks_if_live(
         }
         if !clean_tags.is_empty() {
             if current_tags.is_empty() {
-                tx.execute(
-                    "DELETE FROM file_tags WHERE file_id = ?1",
-                    params![id],
-                )
-                .map_err(err_text)?;
+                tx.execute("DELETE FROM file_tags WHERE file_id = ?1", params![id])
+                    .map_err(err_text)?;
                 for tag in &clean_tags {
-                    if let Some(tag_id) =
-                        db::get_or_create(&tx, "tags", tag).map_err(err_text)?
-                    {
+                    if let Some(tag_id) = db::get_or_create(&tx, "tags", tag).map_err(err_text)? {
                         tx.execute(
                             "INSERT OR IGNORE INTO file_tags(file_id, tag_id) VALUES (?1, ?2)",
                             params![id, tag_id],
@@ -563,19 +560,18 @@ pub fn apply_meta_fill_blanks_if_live(
     }
 
     if changed_rows > 0 {
-        db::log(
-            &tx,
-            "sync_meta",
-            &format!("{}…", &sha[..sha.len().min(12)]),
-        )
-        .map_err(err_text)?;
+        db::log(&tx, "sync_meta", &format!("{}…", &sha[..sha.len().min(12)])).map_err(err_text)?;
     }
-    // Last gate check immediately before the write lands: when the
+    // Hold the gate permit across the commit itself: when the
     // carrying session is gone, the transaction rolls back as it
     // drops and nothing is reported as changed.
-    if !alive() {
-        return Ok((0, Vec::new(), Vec::new()));
-    }
+    let _permit: Option<Box<dyn Send + '_>> = match gate {
+        None => None,
+        Some(gate) => match gate.hold() {
+            Some(permit) => Some(permit),
+            None => return Ok((0, Vec::new(), Vec::new())),
+        },
+    };
     tx.commit().map_err(err_text)?;
 
     let ordered = |set: &HashSet<String>| -> Vec<String> {
@@ -595,10 +591,8 @@ mod tests {
     use std::path::PathBuf;
 
     fn setup(label: &str) -> (PathBuf, Library, rusqlite::Connection) {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-synctest-{label}-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("darspack-synctest-{label}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let lib = Library::new(base.join("library"));
         let mut conn = lib.connect().unwrap();
@@ -612,7 +606,9 @@ mod tests {
         let manifest = sync_manifest(&conn, &lib).unwrap();
         let files = manifest["files"].as_array().unwrap();
         assert_eq!(files.len(), 9);
-        assert!(files.iter().all(|f| f["sha256"].as_str().unwrap().len() == 64));
+        assert!(files
+            .iter()
+            .all(|f| f["sha256"].as_str().unwrap().len() == 64));
         assert!(manifest["trashed"].as_array().unwrap().is_empty());
 
         let basic = catalog_manifest(&conn).unwrap();
@@ -678,9 +674,11 @@ mod tests {
     fn manifest_does_not_claim_a_missing_file_available() {
         let (base, lib, conn) = setup("missingfile");
         let (id, stored_name): (i64, String) = conn
-            .query_row("SELECT id, stored_name FROM files ORDER BY id LIMIT 1", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row(
+                "SELECT id, stored_name FROM files ORDER BY id LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .unwrap();
         let path = lib.root().join("files").join(&stored_name);
         assert!(path.is_file());
@@ -708,7 +706,10 @@ mod tests {
         let first = cached_trash_hash(&path, meta.len(), secs, ns).unwrap();
         assert_eq!(first, hash_file(&path).unwrap());
         // A matching key reuses the cached hash.
-        assert_eq!(cached_trash_hash(&path, meta.len(), secs, ns).unwrap(), first);
+        assert_eq!(
+            cached_trash_hash(&path, meta.len(), secs, ns).unwrap(),
+            first
+        );
 
         std::fs::write(&path, b"bbbb").unwrap();
         assert_ne!(hash_file(&path).unwrap(), first);
@@ -728,6 +729,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    struct FirstHoldOnlyGateSync {
+        calls: std::sync::atomic::AtomicU64,
+    }
+
+    impl CommitGate for FirstHoldOnlyGateSync {
+        fn hold(&self) -> Option<Box<dyn Send + '_>> {
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                Some(Box::new(()))
+            } else {
+                None
+            }
+        }
+    }
+
     #[test]
     fn meta_apply_writes_nothing_when_the_gate_closes_mid_merge() {
         let (base, _lib, mut conn) = setup("metagate");
@@ -745,18 +760,11 @@ mod tests {
         };
         // The gate is open for the first check and closed by the
         // pre-commit check: the merge must roll back whole.
-        let open = std::cell::Cell::new(true);
-        let (rows, applied, conflicts) = apply_meta_fill_blanks_if_live(
-            &mut conn,
-            &sha,
-            &meta,
-            &|| {
-                let was = open.get();
-                open.set(false);
-                was
-            },
-        )
-        .unwrap();
+        let gate = FirstHoldOnlyGateSync {
+            calls: std::sync::atomic::AtomicU64::new(0),
+        };
+        let (rows, applied, conflicts) =
+            apply_meta_fill_blanks_if_live(&mut conn, &sha, &meta, Some(&gate)).unwrap();
         assert_eq!(rows, 0);
         assert!(applied.is_empty());
         assert!(conflicts.is_empty());
@@ -786,11 +794,8 @@ mod tests {
             )
             .unwrap();
         // A whitespace-only stored note counts as blank.
-        conn.execute(
-            "UPDATE files SET note = '   ' WHERE id = ?1",
-            params![id],
-        )
-        .unwrap();
+        conn.execute("UPDATE files SET note = '   ' WHERE id = ?1", params![id])
+            .unwrap();
 
         let mut tags: Vec<String> = (0..70).map(|i| format!("tag{i}")).collect();
         tags.push("x".repeat(101));

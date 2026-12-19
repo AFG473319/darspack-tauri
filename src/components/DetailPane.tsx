@@ -16,6 +16,8 @@ import SubjectField from './SubjectField';
 import { KINDS } from '../theme';
 import { latinDigits } from '../lib/normalize';
 import { parsePositiveIntField } from '../lib/metadata';
+import { registerDetailGuard } from '../lib/detail-guard';
+import { useKeyLayer } from '../lib/key-layers';
 import { formatSize, formatSchoolYear, formatDateJalali } from '../lib/format';
 import type { Strings } from '../i18n';
 import type {
@@ -98,29 +100,70 @@ export default function DetailPane({
     note !== file.note ||
     JSON.stringify(parseTags(tagsText)) !== JSON.stringify(file.tags ?? []);
 
+  const confirmNavigation = (): boolean => {
+    if (savingNow) return false;
+    if (dirty && !window.confirm(t.discardChanges)) return false;
+    return true;
+  };
+
   const attemptClose = (): void => {
-    if (savingNow) return;
-    if (dirty && !window.confirm(t.discardChanges)) return;
+    if (!confirmNavigation()) return;
     onClose();
   };
   const attemptCloseRef = useRef(attemptClose);
+  const confirmNavigationRef = useRef(confirmNavigation);
   useEffect(() => {
     attemptCloseRef.current = attemptClose;
+    confirmNavigationRef.current = confirmNavigation;
   });
 
-  // Escape closes this pane only when no dialog is open above it;
-  // dialogs answer Escape themselves.
+  // Navigation requested outside this pane (a row click, a sidebar
+  // stop) passes through the same discard question as its own
+  // close button.
   useEffect(() => {
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key !== 'Escape' && e.code !== 'Escape') return;
-      if (document.querySelector('.modal-backdrop')) return;
-      e.preventDefault();
-      e.stopPropagation();
-      attemptCloseRef.current();
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
+    registerDetailGuard(() => confirmNavigationRef.current());
+    return () => registerDetailGuard(null);
   }, []);
+
+  const attemptJump = (id: number): void => {
+    if (!confirmNavigation()) return;
+    onJump(id);
+  };
+
+  // When the record changes under this pane (another edit applied
+  // elsewhere), a form holding no edits of its own takes the new
+  // values as its baseline instead of overwriting them on save.
+  const baselineRef = useRef(file);
+  useEffect(() => {
+    const prev = baselineRef.current;
+    if (prev === file) return;
+    baselineRef.current = file;
+    const prevChapter = parsePositiveIntField(chapter);
+    const prevLesson = parsePositiveIntField(lesson);
+    const dirtyAgainstPrev =
+      subjectName.trim() !== (prev.subjectName ?? '') ||
+      !prevChapter.ok ||
+      (prevChapter.ok ? prevChapter.value : undefined) !== prev.chapter ||
+      !prevLesson.ok ||
+      (prevLesson.ok ? prevLesson.value : undefined) !== prev.lesson ||
+      kind !== (prev.kind ?? 'سایر') ||
+      (schoolYear.trim() || null) !== prev.schoolYear ||
+      note !== prev.note ||
+      JSON.stringify(parseTags(tagsText)) !== JSON.stringify(prev.tags ?? []);
+    if (dirtyAgainstPrev) return;
+    setSubjectName(file.subjectName ?? '');
+    setChapter(file.chapter != null ? String(file.chapter) : '');
+    setLesson(file.lesson != null ? String(file.lesson) : '');
+    setKind(file.kind ?? 'سایر');
+    setSchoolYear(file.schoolYear ?? '');
+    setNote(file.note ?? '');
+    setTagsText((file.tags ?? []).join(fa ? '، ' : ', '));
+    setSaveError('');
+  }, [file, subjectName, chapter, lesson, kind, schoolYear, note, tagsText, fa]);
+
+  // Escape closes this pane only when no dialog, menu, dropdown or
+  // suggestions layer is open above it.
+  useKeyLayer('detail', () => attemptCloseRef.current());
 
   const issue = file.issue;
   const nameOf = (id: number): string =>
@@ -232,7 +275,7 @@ export default function DetailPane({
             <p>{t.duplicateHelp}</p>
             <div className="flag-links">
               {issue.duplicateIds.map((id) => (
-                <button key={id} type="button" className="flag-link" onClick={() => onJump(id)}>
+                <button key={id} type="button" className="flag-link" onClick={() => attemptJump(id)}>
                   <Icon name="external-link" size={13} />
                   <span>
                     <bdi>{nameOf(id)}</bdi>
@@ -252,7 +295,7 @@ export default function DetailPane({
             <p>{t.conflictHelp}</p>
             <div className="flag-links">
               {issue.conflictIds.map((id) => (
-                <button key={id} type="button" className="flag-link" onClick={() => onJump(id)}>
+                <button key={id} type="button" className="flag-link" onClick={() => attemptJump(id)}>
                   <Icon name="external-link" size={13} />
                   <span>
                     <bdi>{nameOf(id)}</bdi>
@@ -280,6 +323,7 @@ export default function DetailPane({
             void handleSave();
           }}
         >
+          <fieldset disabled={savingNow}>
           <SubjectField
             label={t.subject}
             value={subjectName}
@@ -385,12 +429,14 @@ export default function DetailPane({
               t.save
             )}
           </button>
+          </fieldset>
         </form>
 
         <div className="detail-delete">
           <button
             type="button"
             className={`btn btn-danger ${confirmDelete ? 'armed' : ''}`}
+            disabled={savingNow}
             onClick={handleDeleteClick}
           >
             <Icon name="trash-2" size={16} />

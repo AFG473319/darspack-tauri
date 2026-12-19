@@ -8,7 +8,7 @@
 //! a package too. `verify` re-hashes every member and reports exactly
 //! what is missing or changed; it never repairs anything.
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -19,8 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::db;
 use super::library::{
-    is_plain_stored_name, next_free_file_id, ImportReport, ImportSuggestion, Library,
-    SkippedDuplicate,
+    claim_move_no_overwrite, is_plain_stored_name, next_free_file_id, stored_file_present,
+    sync_file_and_parent, ImportReport, ImportSuggestion, Library, SkippedDuplicate,
 };
 use super::normalize::match_key;
 
@@ -37,7 +37,14 @@ const MAX_RESTORED_MEMBER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// while streaming, so a small archive cannot expand without bound.
 const MAX_PACKAGE_MEMBERS: usize = 100_000;
 const MAX_MANIFEST_ENTRIES: usize = 100_000;
+const MAX_VERIFY_PROBLEMS: usize = 500;
 const MAX_PACKAGE_TOTAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+/// Ceiling on the uncompressed-to-compressed ratio for larger
+/// members: a small archive must not expand into hours of hashing.
+const MAX_COMPRESSION_RATIO: u64 = 100;
+const RATIO_CHECK_MIN_BYTES: u64 = 1024 * 1024;
+/// Headroom kept free when checking disk space before writing.
+const FREE_SPACE_MARGIN_BYTES: u64 = 256 * 1024 * 1024;
 /// Manifest metadata ceilings (characters unless noted). Values past
 /// a ceiling are rejected per entry instead of being stored, listed,
 /// or rendered at arbitrary length.
@@ -50,17 +57,60 @@ const MAX_TAGS_PER_ENTRY: usize = 64;
 const MAX_TAG_CHARS: usize = 100;
 /// Bounded retries when claiming a stored destination name.
 const MAX_CLAIM_ATTEMPTS: usize = 8;
+/// Ids per lookup query, well under the bound-parameter limit.
+const FETCH_ID_CHUNK: usize = 500;
 const FEEDBACK_MEMBER_NAMES: [&str; 3] = [
     "feedback.jsonl",
     "feedback_pending.json",
     "feedback_draft.json",
 ];
 const BLOCKED_PACKAGE_EXTS: &[&str] = &[
-    ".exe", ".dll", ".sys", ".drv", ".com", ".scr", ".cpl", ".ocx", ".bat", ".cmd", ".ps1",
-    ".psm1", ".psd1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".msi", ".msp",
-    ".msm", ".apk", ".appx", ".appxbundle", ".msix", ".msixbundle", ".gadget", ".jar", ".py",
-    ".pyw", ".pyc", ".sh", ".bash", ".zsh", ".pl", ".rb", ".php", ".reg", ".inf", ".lnk",
-    ".pif", ".application", ".scf", ".sct",
+    ".exe",
+    ".dll",
+    ".sys",
+    ".drv",
+    ".com",
+    ".scr",
+    ".cpl",
+    ".ocx",
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".psm1",
+    ".psd1",
+    ".vbs",
+    ".vbe",
+    ".js",
+    ".jse",
+    ".wsf",
+    ".wsh",
+    ".hta",
+    ".msi",
+    ".msp",
+    ".msm",
+    ".apk",
+    ".appx",
+    ".appxbundle",
+    ".msix",
+    ".msixbundle",
+    ".gadget",
+    ".jar",
+    ".py",
+    ".pyw",
+    ".pyc",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".pl",
+    ".rb",
+    ".php",
+    ".reg",
+    ".inf",
+    ".lnk",
+    ".pif",
+    ".application",
+    ".scf",
+    ".sct",
 ];
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -135,7 +185,7 @@ fn unique_temp_suffix() -> String {
 
 fn is_safe_files_member(name: &str) -> bool {
     name.strip_prefix("files/")
-        .map_or(false, is_plain_stored_name)
+        .is_some_and(is_plain_stored_name)
 }
 
 /// Member names and declared sizes of an archive, checked against
@@ -150,6 +200,7 @@ fn checked_member_names(
     }
     let mut names: Vec<String> = Vec::with_capacity(archive.len());
     let mut sizes: HashMap<String, u64> = HashMap::new();
+    let mut folded_names: HashSet<String> = HashSet::new();
     let mut total: u64 = 0;
     for i in 0..archive.len() {
         let entry = archive.by_index(i).map_err(|e| e.to_string())?;
@@ -159,13 +210,42 @@ fn checked_member_names(
         }
         let name = entry.name().to_string();
         let size = entry.size();
+        let compressed = entry.compressed_size();
         drop(entry);
+        if size >= RATIO_CHECK_MIN_BYTES
+            && (compressed == 0 || size > compressed.saturating_mul(MAX_COMPRESSION_RATIO))
+        {
+            return Err(format!("نسبت فشرده‌سازی غیرعادی در عضو بسته: {name}"));
+        }
         if sizes.insert(name.clone(), size).is_some() {
+            return Err(format!("عضو تکراری در بسته: {name}"));
+        }
+        if !folded_names.insert(name.to_lowercase()) {
             return Err(format!("عضو تکراری در بسته: {name}"));
         }
         names.push(name);
     }
     Ok((names, sizes))
+}
+
+/// Problem when a manifest carries a version other than the one
+/// this build writes and reads.
+fn manifest_version_problem(value: &serde_json::Value) -> Option<String> {
+    if value.get("version").and_then(|v| v.as_i64()) != Some(VERSION) {
+        Some("نسخه‌ی بسته پشتیبانی نمی‌شود".to_string())
+    } else {
+        None
+    }
+}
+
+/// Keep a verification problem list bounded, noting the count of
+/// problems past the limit instead of listing each one.
+fn cap_problems(problems: &mut Vec<String>) {
+    if problems.len() > MAX_VERIFY_PROBLEMS {
+        let extra = problems.len() - MAX_VERIFY_PROBLEMS;
+        problems.truncate(MAX_VERIFY_PROBLEMS);
+        problems.push(format!("موارد دیگر نیز یافت شد: {extra} مورد"));
+    }
 }
 
 fn manifest_entry_over_bound(entry: &ManifestEntry) -> bool {
@@ -174,20 +254,17 @@ fn manifest_entry_over_bound(entry: &ManifestEntry) -> bool {
         || entry
             .subject
             .as_deref()
-            .map_or(false, |s| s.chars().count() > MAX_SUBJECT_CHARS)
+            .is_some_and(|s| s.chars().count() > MAX_SUBJECT_CHARS)
         || entry
             .school_year
             .as_deref()
-            .map_or(false, |s| s.chars().count() > MAX_SCHOOL_YEAR_CHARS)
+            .is_some_and(|s| s.chars().count() > MAX_SCHOOL_YEAR_CHARS)
         || entry
             .kind
             .as_deref()
-            .map_or(false, |s| s.chars().count() > MAX_KIND_CHARS)
+            .is_some_and(|s| s.chars().count() > MAX_KIND_CHARS)
         || entry.tags.len() > MAX_TAGS_PER_ENTRY
-        || entry
-            .tags
-            .iter()
-            .any(|t| t.chars().count() > MAX_TAG_CHARS)
+        || entry.tags.iter().any(|t| t.chars().count() > MAX_TAG_CHARS)
 }
 
 fn verify_entry_over_bound(entry: &serde_json::Value) -> bool {
@@ -195,7 +272,7 @@ fn verify_entry_over_bound(entry: &serde_json::Value) -> bool {
         entry
             .get(key)
             .and_then(|v| v.as_str())
-            .map_or(false, |s| s.chars().count() > max)
+            .is_some_and(|s| s.chars().count() > max)
     };
     if over("name", MAX_ENTRY_NAME_CHARS)
         || over("path", MAX_ENTRY_PATH_CHARS)
@@ -210,28 +287,90 @@ fn verify_entry_over_bound(entry: &serde_json::Value) -> bool {
             tags.len() > MAX_TAGS_PER_ENTRY
                 || tags.iter().any(|t| {
                     t.as_str()
-                        .map_or(false, |s| s.chars().count() > MAX_TAG_CHARS)
+                        .is_some_and(|s| s.chars().count() > MAX_TAG_CHARS)
                 })
         }
         None => false,
     }
 }
 
+/// Compare catalog rows `(stored_name, size, sha256, available)` with
+/// manifest entries `(path, size, sha256)`. Rows marked available
+/// with a stored name claim exactly one manifest entry at
+/// `files/<stored_name>` with matching size and hash; every manifest
+/// entry must be claimed by exactly one such row. Rows that are
+/// unavailable or have no stored name need no entry.
+fn catalog_manifest_problems(
+    rows: &[(String, i64, String, i64)],
+    manifest: &[(String, i64, String)],
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut by_path: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+    for (path, size, sha) in manifest {
+        by_path
+            .entry(path.clone())
+            .or_default()
+            .push((*size, sha.clone()));
+    }
+    let mut claims: HashSet<String> = HashSet::new();
+    for (stored_name, size, sha, available) in rows {
+        if *available == 0 || stored_name.is_empty() {
+            continue;
+        }
+        if !is_plain_stored_name(stored_name) {
+            problems.push(format!("نام ذخیره‌شده ناامن در کاتالوگ بسته: {stored_name}"));
+            continue;
+        }
+        if !claims.insert(stored_name.clone()) {
+            problems.push(format!(
+                "نام ذخیره‌شده تکراری در کاتالوگ بسته: {stored_name}"
+            ));
+            continue;
+        }
+        let key = format!("files/{stored_name}");
+        match by_path.get(&key) {
+            None => problems.push(format!("گم‌شده در بسته: {key}")),
+            Some(entries) if entries.len() != 1 => {
+                problems.push(format!("مسیر تکراری در فهرست بسته: {key}"))
+            }
+            Some(entries) => {
+                let (manifest_size, manifest_sha) = &entries[0];
+                if *manifest_size != *size || !manifest_sha.eq_ignore_ascii_case(sha) {
+                    problems.push(format!("اندازه یا هش فایل با کاتالوگ بسته نمی‌خواند: {key}"));
+                }
+            }
+        }
+    }
+    for path in by_path.keys() {
+        let claimed = path
+            .strip_prefix("files/")
+            .is_some_and(|stored| claims.contains(stored));
+        if !claimed {
+            problems.push(format!("عضو فهرست بسته در کاتالوگ نیست: {path}"));
+        }
+    }
+    problems
+}
+
 /// Extract the `catalog.db` member to a private temp file and check
 /// that it parses as a catalog of the expected shape and schema
-/// version. Returns a problem description, or `None` when the
-/// member is absent or acceptable. The temp file is removed on
-/// every path.
-fn catalog_member_problem(archive: &mut zip::ZipArchive<std::fs::File>) -> Option<String> {
-    let mut member = archive.by_name("catalog.db").ok()?;
+/// version, and that its rows match the manifest entries. Returns
+/// problem descriptions; an absent member yields none. The temp
+/// file is removed on every path.
+fn catalog_member_problems(
+    archive: &mut zip::ZipArchive<std::fs::File>,
+    manifest: &[(String, i64, String)],
+) -> Vec<String> {
+    let mut member = match archive.by_name("catalog.db") {
+        Ok(m) => m,
+        Err(_) => return Vec::new(),
+    };
     if member.size() > MAX_CATALOG_BYTES {
-        return Some("catalog.db در بسته بیش از اندازه‌ی مجاز است".to_string());
+        return vec!["catalog.db در بسته بیش از اندازه‌ی مجاز است".to_string()];
     }
-    let temp_path = std::env::temp_dir().join(format!(
-        ".darspack-catcheck-{}.db",
-        unique_temp_suffix()
-    ));
-    let result = (|| -> Result<(), String> {
+    let temp_path =
+        std::env::temp_dir().join(format!(".darspack-catcheck-{}.db", unique_temp_suffix()));
+    let result = (|| -> Result<Vec<String>, String> {
         let mut out = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -240,23 +379,220 @@ fn catalog_member_problem(archive: &mut zip::ZipArchive<std::fs::File>) -> Optio
         copy_capped(&mut member, &mut out, MAX_CATALOG_BYTES)?;
         drop(out);
         let conn = db::open_existing(&temp_path).map_err(|e| e.to_string())?;
-        db::validate_expected_columns(&conn)
+        db::validate_expected_columns(&conn)?;
+        let mut problems: Vec<String> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare("PRAGMA integrity_check")
+                .map_err(|e| e.to_string())?;
+            let lines: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            if lines.is_empty() || lines.iter().any(|line| line != "ok") {
+                problems.push(
+                    "catalog.db در بسته معتبر نیست: بررسی یکپارچگی پایگاه داده موفق نبود"
+                        .to_string(),
+                );
+                return Ok(problems);
+            }
+        }
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT type, name FROM sqlite_master \
+                     WHERE type IN ('trigger', 'view') ORDER BY type, name",
+                )
+                .map_err(|e| e.to_string())?;
+            let extras: Vec<String> = stmt
+                .query_map([], |r| {
+                    Ok(format!(
+                        "{}:{}",
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?
+                    ))
+                })
+                .map_err(|e| e.to_string())?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?;
+            if !extras.is_empty() {
+                problems.push(format!(
+                    "catalog.db در بسته معتبر نیست: عضو اضافی در پایگاه داده: {}",
+                    extras.join(", ")
+                ));
+            }
+        }
+        let mistyped: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE typeof(stored_name) <> 'text' \
+                 OR typeof(original_name) <> 'text' OR typeof(name_norm) <> 'text' \
+                 OR typeof(size_bytes) <> 'integer' OR typeof(sha256) <> 'text' \
+                 OR typeof(imported_at) <> 'text' OR typeof(available) <> 'integer' \
+                 OR (subject_id IS NOT NULL AND typeof(subject_id) <> 'integer') \
+                 OR (teacher_id IS NOT NULL AND typeof(teacher_id) <> 'integer') \
+                 OR (chapter IS NOT NULL AND typeof(chapter) <> 'integer') \
+                 OR (lesson IS NOT NULL AND typeof(lesson) <> 'integer') \
+                 OR (school_year IS NOT NULL AND typeof(school_year) <> 'text') \
+                 OR (kind IS NOT NULL AND typeof(kind) <> 'text') \
+                 OR (note IS NOT NULL AND typeof(note) <> 'text')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if mistyped > 0 {
+            problems
+                .push("catalog.db در بسته معتبر نیست: نوع ستون‌های فایل‌ها معتبر نیست".to_string());
+        }
+        let out_of_bounds: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE length(stored_name) > 255 \
+                 OR length(original_name) > 500 OR length(name_norm) > 1000 \
+                 OR length(sha256) > 128 OR length(imported_at) > 64 \
+                 OR (school_year IS NOT NULL AND length(school_year) > 32) \
+                 OR length(COALESCE(note, '')) > 5000 \
+                 OR (kind IS NOT NULL AND length(kind) > 64) \
+                 OR (chapter IS NOT NULL AND (chapter < 1 OR chapter > 40)) \
+                 OR (lesson IS NOT NULL AND (lesson < 1 OR lesson > 40))",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let bad_names: i64 = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM subjects \
+                         WHERE typeof(name) <> 'text' OR length(name) > 120) \
+                 + (SELECT COUNT(*) FROM teachers \
+                         WHERE typeof(name) <> 'text' OR length(name) > 120) \
+                 + (SELECT COUNT(*) FROM tags \
+                         WHERE typeof(name) <> 'text' OR length(name) > 100)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if out_of_bounds > 0 || bad_names > 0 {
+            problems.push(
+                "catalog.db در بسته معتبر نیست: متن یا مقدار یک ردیف از محدوده‌ی مجاز خارج است"
+                    .to_string(),
+            );
+        }
+        let dangling: i64 = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM files \
+                         WHERE (subject_id IS NOT NULL AND NOT EXISTS \
+                                 (SELECT 1 FROM subjects WHERE id = files.subject_id)) \
+                            OR (teacher_id IS NOT NULL AND NOT EXISTS \
+                                 (SELECT 1 FROM teachers WHERE id = files.teacher_id))) \
+                 + (SELECT COUNT(*) FROM file_tags \
+                         WHERE NOT EXISTS (SELECT 1 FROM files WHERE id = file_tags.file_id) \
+                            OR NOT EXISTS (SELECT 1 FROM tags WHERE id = file_tags.tag_id))",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if dangling > 0 {
+            problems.push("catalog.db در بسته معتبر نیست: ارجاع به ردیف ناموجود دارد".to_string());
+        }
+        let mut stmt = conn
+            .prepare("SELECT stored_name, size_bytes, sha256, available FROM files ORDER BY id")
+            .map_err(|e| e.to_string())?;
+        let raw_rows: Vec<(
+            rusqlite::types::Value,
+            rusqlite::types::Value,
+            rusqlite::types::Value,
+            rusqlite::types::Value,
+        )> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        drop(stmt);
+        let mut rows: Vec<(String, i64, String, i64)> = Vec::new();
+        for (stored_name, size, sha, available) in raw_rows {
+            if let (
+                rusqlite::types::Value::Text(stored_name),
+                rusqlite::types::Value::Integer(size),
+                rusqlite::types::Value::Text(sha),
+                rusqlite::types::Value::Integer(available),
+            ) = (stored_name, size, sha, available)
+            {
+                rows.push((stored_name, size, sha, available));
+            }
+        }
+        problems.extend(catalog_manifest_problems(&rows, manifest));
+        Ok(problems)
     })();
     drop(member);
     let _ = std::fs::remove_file(&temp_path);
     let _ = std::fs::remove_file(format!("{}-wal", temp_path.to_string_lossy()));
     let _ = std::fs::remove_file(format!("{}-shm", temp_path.to_string_lossy()));
-    result
-        .err()
-        .map(|e| format!("catalog.db در بسته معتبر نیست: {e}"))
+    match result {
+        Ok(problems) => problems,
+        Err(e) => vec![format!("catalog.db در بسته معتبر نیست: {e}")],
+    }
 }
 
-/// Best-effort flush of a directory entry after a claim inside it.
-fn sync_parent_dir(path: &Path) {
-    if let Some(parent) = path.parent() {
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
+/// Read one ZIP member into memory under a hard byte cap.
+fn member_bytes_capped(
+    archive: &mut zip::ZipArchive<std::fs::File>,
+    name: &str,
+    cap: u64,
+) -> Result<Vec<u8>, String> {
+    let mut member = archive.by_name(name).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    copy_capped(&mut member, &mut out, cap)?;
+    Ok(out)
+}
+
+/// Problem when a JSON member cannot be parsed within its cap.
+fn json_member_problem(
+    archive: &mut zip::ZipArchive<std::fs::File>,
+    name: &str,
+    cap: u64,
+) -> Option<String> {
+    match member_bytes_capped(archive, name, cap) {
+        Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(_) => None,
+            Err(_) => Some(format!("{name} در بسته معتبر نیست")),
+        },
+        Err(_) => Some(format!("{name} در بسته معتبر نیست")),
+    }
+}
+
+/// Problem when a JSON-lines member has a line that cannot be parsed.
+fn feedback_lines_problem(
+    archive: &mut zip::ZipArchive<std::fs::File>,
+    name: &str,
+    cap: u64,
+) -> Option<String> {
+    let bytes = match member_bytes_capped(archive, name, cap) {
+        Ok(bytes) => bytes,
+        Err(_) => return Some(format!("{name} در بسته معتبر نیست")),
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    for (index, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
         }
+        if serde_json::from_str::<serde_json::Value>(line).is_err() {
+            return Some(format!("{name} در بسته معتبر نیست: خط {}", index + 1));
+        }
+    }
+    None
+}
+
+fn sync_dir(path: &Path) -> Result<(), String> {
+    match std::fs::File::open(path) {
+        Ok(dir) => dir.sync_all().map_err(err_text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Ok(()),
+    }
+}
+
+fn sync_parent_dir(path: &Path) -> Result<(), String> {
+    match path.parent() {
+        Some(parent) => sync_dir(parent),
+        None => Ok(()),
     }
 }
 
@@ -265,10 +601,10 @@ fn is_known_extra_member(name: &str) -> bool {
         || FEEDBACK_MEMBER_NAMES.contains(&name)
         || name
             .strip_prefix("files/.trash/")
-            .map_or(false, is_plain_stored_name)
+            .is_some_and(is_plain_stored_name)
         || name
             .strip_prefix("files/.trash_meta/")
-            .map_or(false, is_plain_stored_name)
+            .is_some_and(is_plain_stored_name)
 }
 
 fn has_blocked_extension(name: &str) -> bool {
@@ -286,10 +622,7 @@ fn sanitized_extension(original_name: &str) -> String {
     match original_name.rfind('.') {
         Some(dot) if dot > 0 => {
             let ext = &original_name[dot + 1..];
-            if !ext.is_empty()
-                && ext.len() <= 32
-                && ext.chars().all(|c| c.is_alphanumeric())
-            {
+            if !ext.is_empty() && ext.len() <= 32 && ext.chars().all(|c| c.is_alphanumeric()) {
                 format!(".{ext}")
             } else {
                 String::new()
@@ -301,11 +634,7 @@ fn sanitized_extension(original_name: &str) -> String {
 
 /// Copy at most `cap` bytes; a longer stream is an error, and the
 /// over-cap chunk is never written.
-fn copy_capped<R: Read, W: Write>(
-    reader: &mut R,
-    writer: &mut W,
-    cap: u64,
-) -> Result<u64, String> {
+fn copy_capped<R: Read, W: Write>(reader: &mut R, writer: &mut W, cap: u64) -> Result<u64, String> {
     let mut limited = reader.take(cap.saturating_add(1));
     let mut total: u64 = 0;
     let mut buffer = [0u8; 64 * 1024];
@@ -353,13 +682,208 @@ fn extract_member_capped<R: Read, W: Write>(
     Ok((digest, total))
 }
 
+/// Outcome of a failed destination claim: the destination is
+/// already occupied, or the move failed for another reason.
+#[derive(Debug)]
+enum ClaimFailure {
+    AlreadyExists,
+    Other(String),
+}
+
+/// Classify a failed claim by whether the destination is present.
+fn claim_failure(dest_exists: bool, error: String) -> ClaimFailure {
+    if dest_exists {
+        ClaimFailure::AlreadyExists
+    } else {
+        ClaimFailure::Other(error)
+    }
+}
+
+/// Move `src` to `dest` without overwriting, classifying failures
+/// for callers that retry on an occupied destination.
+fn claim_move_package(src: &Path, dest: &Path) -> Result<(), ClaimFailure> {
+    match claim_move_no_overwrite(src, dest) {
+        Ok(()) => Ok(()),
+        Err(e) => Err(claim_failure(std::fs::symlink_metadata(dest).is_ok(), e)),
+    }
+}
+
+/// Whether a failed row insert reports its primary key as taken.
+fn insert_conflict_is_pk(message: &str) -> bool {
+    message.contains("UNIQUE constraint failed: files.id")
+}
+
+fn nearest_existing_path(path: &Path) -> PathBuf {
+    let mut current = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    while !current.exists() {
+        if !current.pop() {
+            return PathBuf::from(".");
+        }
+    }
+    current
+}
+
+#[cfg(windows)]
+fn available_bytes_at(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory_name: *const u16,
+            free_bytes_available: *mut u64,
+            total_bytes: *mut u64,
+            total_free_bytes: *mut u64,
+        ) -> i32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut available: u64 = 0;
+    // SAFETY: the wide buffer is a live NUL-terminated UTF-16 path, and the
+    // available-bytes output pointer is valid for one u64 write.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 {
+        Some(available)
+    } else {
+        None
+    }
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn available_bytes_at(path: &Path) -> Option<u64> {
+    use std::ffi::{c_char, CString};
+    use std::os::unix::ffi::OsStrExt;
+    #[repr(C)]
+    struct StatVfs {
+        f_bsize: u64,
+        f_frsize: u64,
+        _f_blocks: u64,
+        _f_bfree: u64,
+        f_bavail: u64,
+        _f_files: u64,
+        _f_ffree: u64,
+        _f_favail: u64,
+        _f_fsid: u64,
+        _f_flag: u64,
+        _f_namemax: u64,
+        _spare: [u32; 6],
+    }
+    extern "C" {
+        fn statvfs(path: *const c_char, buf: *mut StatVfs) -> i32;
+    }
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut buf = std::mem::MaybeUninit::<StatVfs>::zeroed();
+    // SAFETY: the C path is NUL-terminated and buf is writable storage
+    // of the C struct layout declared above.
+    let rc = unsafe { statvfs(c_path.as_ptr(), buf.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: statvfs returned 0, so the buffer was initialized.
+    let buf = unsafe { buf.assume_init() };
+    let block = if buf.f_frsize > 0 {
+        buf.f_frsize
+    } else {
+        buf.f_bsize
+    };
+    Some(buf.f_bavail.saturating_mul(block))
+}
+
+#[cfg(not(any(windows, all(target_os = "linux", target_pointer_width = "64"))))]
+fn available_bytes_at(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// Refuse a write when the filesystem holding path reports less free
+/// space than needed plus a fixed headroom. Platforms without a free
+/// space query skip this check instead of guessing.
+fn ensure_free_space(path: &Path, needed: u64) -> Result<(), String> {
+    if needed == 0 {
+        return Ok(());
+    }
+    let Some(free) = available_bytes_at(&nearest_existing_path(path)) else {
+        return Ok(());
+    };
+    let required = needed.saturating_add(FREE_SPACE_MARGIN_BYTES);
+    if free < required {
+        return Err(err_text("فضای خالی دیسک برای نوشتن این حجم کافی نیست"));
+    }
+    Ok(())
+}
+
+/// Per-member ceiling applied when a package member is imported,
+/// matching the ceiling applied when a backup member is restored.
+fn import_member_cap(declared_size: u64) -> u64 {
+    declared_size.min(MAX_RESTORED_MEMBER_BYTES)
+}
+
+/// Refuse, before writing, an archive whose measurable members
+/// would pass the ceilings that verification and restore enforce:
+/// member count, total size, and per-member size by member kind.
+fn creation_ceiling_error(members: &[(String, u64)]) -> Option<String> {
+    if members.len() > MAX_PACKAGE_MEMBERS {
+        return Some(err_text(
+            "بسته‌ای که ساخته شود بیش از حد مجاز عضو دارد و قابل بازیابی نخواهد بود",
+        ));
+    }
+    let mut total: u64 = 0;
+    for (name, size) in members {
+        total = total.saturating_add(*size);
+        if total > MAX_PACKAGE_TOTAL_BYTES {
+            return Some(err_text(
+                "بسته‌ای که ساخته شود از اندازه‌ی مجاز بزرگ‌تر است و قابل بازیابی نخواهد بود",
+            ));
+        }
+        let cap = if name == "catalog.db" {
+            MAX_CATALOG_BYTES
+        } else if FEEDBACK_MEMBER_NAMES.contains(&name.as_str()) {
+            MAX_FEEDBACK_BYTES
+        } else {
+            MAX_RESTORED_MEMBER_BYTES
+        };
+        if *size > cap {
+            return Some(err_text(format!(
+                "{name} در بسته‌ای که ساخته می‌شود بیش از اندازه‌ی مجاز است و قابل بازیابی نخواهد بود"
+            )));
+        }
+    }
+    None
+}
+
+/// Read a whole stream up to `cap` bytes. A longer stream is an
+/// error even when a header declared a smaller size, because the
+/// cap is enforced on the bytes actually read.
+fn read_manifest_bytes_capped<R: Read>(reader: &mut R, cap: u64) -> Result<Vec<u8>, String> {
+    let mut limited = reader.take(cap.saturating_add(1));
+    let mut bytes = Vec::new();
+    limited.read_to_end(&mut bytes).map_err(err_text)?;
+    if bytes.len() as u64 > cap {
+        return Err("manifest.json غیرعادی بزرگ است — بسته معتبر نیست".to_string());
+    }
+    Ok(bytes)
+}
+
 /// Turn a filename into a safe ZIP member name (Persian kept):
 /// runs of `\/:*?"<>|` and control chars become a single `_`.
 pub fn safe_name(name: &str) -> String {
     let mut out = String::new();
     let mut last_was_unsafe = false;
     for ch in name.chars() {
-        let unsafe_ch = matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\r' | '\n');
+        let unsafe_ch = matches!(
+            ch,
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\r' | '\n'
+        );
         if unsafe_ch {
             if !last_was_unsafe {
                 out.push('_');
@@ -394,7 +918,7 @@ fn html_escape(text: &str) -> String {
 }
 
 /// Small RTL HTML table so any browser can list the package contents.
-pub fn make_index_html(manifest: &Manifest) -> String {
+fn make_index_html(manifest: &Manifest) -> String {
     let mut rows = String::new();
     for e in &manifest.files {
         let chapter = match e.chapter {
@@ -424,62 +948,90 @@ struct FetchRow {
     stored_name: String,
 }
 
+/// Ids with repeats removed, keeping the first occurrence order.
+fn dedupe_ids(file_ids: &[i64]) -> Vec<i64> {
+    let mut seen: HashSet<i64> = HashSet::new();
+    file_ids
+        .iter()
+        .copied()
+        .filter(|id| seen.insert(*id))
+        .collect()
+}
+
+/// Deduped ids split into chunks of at most `chunk_size`.
+fn id_chunks(file_ids: &[i64], chunk_size: usize) -> Vec<Vec<i64>> {
+    dedupe_ids(file_ids)
+        .chunks(chunk_size.max(1))
+        .map(|chunk| chunk.to_vec())
+        .collect()
+}
+
+/// Keep the first row per stored name, so one stored file is
+/// emitted once even when several rows point at it.
+fn dedupe_rows_by_stored_name(rows: Vec<FetchRow>) -> Vec<FetchRow> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for row in rows {
+        if !row.stored_name.is_empty() && !seen.insert(row.stored_name.clone()) {
+            continue;
+        }
+        out.push(row);
+    }
+    out
+}
+
 /// Manifest entries for `file_ids`, in the order given.
-fn fetch_entries(
-    conn: &Connection,
-    file_ids: &[i64],
-) -> Result<Vec<FetchRow>, String> {
-    if file_ids.is_empty() {
+fn fetch_entries(conn: &Connection, file_ids: &[i64]) -> Result<Vec<FetchRow>, String> {
+    let chunks = id_chunks(file_ids, FETCH_ID_CHUNK);
+    if chunks.is_empty() {
         return Ok(Vec::new());
     }
-    let placeholders = file_ids
-        .iter()
-        .map(|_| "?")
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!(
-        "SELECT f.id, f.original_name, f.sha256, f.size_bytes, s.name, \
-         f.chapter, f.lesson, f.school_year, f.kind, f.stored_name \
-         FROM files f LEFT JOIN subjects s ON s.id = f.subject_id \
-         WHERE f.id IN ({placeholders})"
-    );
-    let mut stmt = conn.prepare(&sql).map_err(err_text)?;
-    let param_list: Vec<rusqlite::types::Value> =
-        file_ids.iter().map(|id| rusqlite::types::Value::Integer(*id)).collect();
-    let rows = stmt
-        .query_map(rusqlite::params_from_iter(param_list.iter()), |r| {
-            let row_id: i64 = r.get(0)?;
-            Ok((
-                row_id,
-                FetchRow {
-                    id: row_id,
-                    entry: ManifestEntry {
-                        name: r.get(1)?,
-                        sha256: r.get(2)?,
-                        size: r.get(3)?,
-                        subject: r.get(4)?,
-                        chapter: r.get(5)?,
-                        lesson: r.get(6)?,
-                        school_year: r.get(7)?,
-                        kind: r.get(8)?,
-                        tags: Vec::new(),
-                        path: String::new(),
+    let mut by_id: std::collections::HashMap<i64, FetchRow> = std::collections::HashMap::new();
+    for chunk in &chunks {
+        let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT f.id, f.original_name, f.sha256, f.size_bytes, s.name, \
+             f.chapter, f.lesson, f.school_year, f.kind, f.stored_name \
+             FROM files f LEFT JOIN subjects s ON s.id = f.subject_id \
+             WHERE f.id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(err_text)?;
+        let param_list: Vec<rusqlite::types::Value> = chunk
+            .iter()
+            .map(|id| rusqlite::types::Value::Integer(*id))
+            .collect();
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(param_list.iter()), |r| {
+                let row_id: i64 = r.get(0)?;
+                Ok((
+                    row_id,
+                    FetchRow {
+                        id: row_id,
+                        entry: ManifestEntry {
+                            name: r.get(1)?,
+                            sha256: r.get(2)?,
+                            size: r.get(3)?,
+                            subject: r.get(4)?,
+                            chapter: r.get(5)?,
+                            lesson: r.get(6)?,
+                            school_year: r.get(7)?,
+                            kind: r.get(8)?,
+                            tags: Vec::new(),
+                            path: String::new(),
+                        },
+                        stored_name: r.get(9)?,
                     },
-                    stored_name: r.get(9)?,
-                },
-            ))
-        })
-        .map_err(err_text)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(err_text)?;
-    drop(stmt);
-
-    let by_id: std::collections::HashMap<i64, FetchRow> =
-        rows.into_iter().map(|(id, row)| (id, row)).collect();
+                ))
+            })
+            .map_err(err_text)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(err_text)?;
+        drop(stmt);
+        by_id.extend(rows);
+    }
 
     // Tags per file (small IN queries would also do; one pass is fine).
-    let mut tag_map: std::collections::HashMap<i64, Vec<String>> =
-        std::collections::HashMap::new();
+    let mut tag_map: std::collections::HashMap<i64, Vec<String>> = std::collections::HashMap::new();
     {
         let mut stmt = conn
             .prepare(
@@ -488,9 +1040,7 @@ fn fetch_entries(
             )
             .map_err(err_text)?;
         let tag_rows = stmt
-            .query_map([], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
             .map_err(err_text)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(err_text)?;
@@ -500,15 +1050,33 @@ fn fetch_entries(
     }
 
     let mut out = Vec::new();
-    for id in file_ids {
-        let mut row = by_id
-            .get(id)
-            .cloned()
-            .ok_or_else(|| format!("فایل پیدا نشد: {id}"))?;
-        row.entry.tags = tag_map.get(id).cloned().unwrap_or_default();
-        out.push(row);
+    for chunk in &chunks {
+        for id in chunk {
+            let mut row = by_id
+                .get(id)
+                .cloned()
+                .ok_or_else(|| format!("فایل پیدا نشد: {id}"))?;
+            row.entry.tags = tag_map.get(id).cloned().unwrap_or_default();
+            out.push(row);
+        }
     }
     Ok(out)
+}
+
+type RepairTarget = (
+    i64,
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+);
+
+struct ExportOptions {
+    stored_names: bool,
+    skip_missing: bool,
+    sync_catalog_hashes: bool,
+    extra_missing: Vec<String>,
 }
 
 enum ExtraSource {
@@ -538,11 +1106,13 @@ pub fn export_package(
         files_dir,
         file_ids,
         out_path,
-        stored_names,
-        skip_missing,
         &[],
-        false,
-        Vec::new(),
+        ExportOptions {
+            stored_names,
+            skip_missing,
+            sync_catalog_hashes: false,
+            extra_missing: Vec::new(),
+        },
     )
 }
 
@@ -551,13 +1121,62 @@ fn export_with_extras(
     files_dir: &Path,
     file_ids: &[i64],
     out_path: &Path,
-    stored_names: bool,
-    skip_missing: bool,
     extras: &[(String, ExtraSource)],
-    sync_catalog_hashes: bool,
-    extra_missing: Vec<String>,
+    options: ExportOptions,
 ) -> Result<ExportInfo, String> {
-    let entries = fetch_entries(conn, file_ids)?;
+    let ExportOptions {
+        stored_names,
+        skip_missing,
+        sync_catalog_hashes,
+        extra_missing,
+    } = options;
+    let entries = dedupe_rows_by_stored_name(fetch_entries(conn, file_ids)?);
+    {
+        let mut measurable: Vec<(String, u64)> = Vec::new();
+        for row in &entries {
+            if is_plain_stored_name(&row.stored_name) {
+                let src = files_dir.join(&row.stored_name);
+                let is_link = std::fs::symlink_metadata(&src)
+                    .map(|md| md.file_type().is_symlink())
+                    .unwrap_or(false);
+                if !is_link {
+                    if let Ok(md) = std::fs::metadata(&src) {
+                        if md.is_file() {
+                            measurable.push((format!("files/{}", row.stored_name), md.len()));
+                        }
+                    }
+                }
+            }
+        }
+        measurable.push(("manifest.json".to_string(), 0));
+        measurable.push(("index.html".to_string(), 0));
+        for (arc_name, source) in extras {
+            match source {
+                ExtraSource::Bytes(bytes) => {
+                    measurable.push((arc_name.clone(), bytes.len() as u64));
+                }
+                ExtraSource::File(path) => {
+                    let is_link = std::fs::symlink_metadata(path)
+                        .map(|md| md.file_type().is_symlink())
+                        .unwrap_or(false);
+                    if !is_link {
+                        if let Ok(md) = std::fs::metadata(path) {
+                            if md.is_file() {
+                                measurable.push((arc_name.clone(), md.len()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(e) = creation_ceiling_error(&measurable) {
+            return Err(e);
+        }
+        let needed = measurable
+            .iter()
+            .fold(0u64, |acc, (_, size)| acc.saturating_add(*size));
+        ensure_free_space(out_path, needed)?;
+    }
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent).map_err(err_text)?;
     }
@@ -636,14 +1255,12 @@ fn export_with_extras(
             let mut written: u64 = 0;
             let mut buffer = [0u8; 64 * 1024];
             loop {
-                let read = src_file.read(&mut buffer).map_err(|e| err_text(e))?;
+                let read = src_file.read(&mut buffer).map_err(err_text)?;
                 if read == 0 {
                     break;
                 }
                 hasher.update(&buffer[..read]);
-                writer
-                    .write_all(&buffer[..read])
-                    .map_err(|e| err_text(e))?;
+                writer.write_all(&buffer[..read]).map_err(err_text)?;
                 written += read as u64;
             }
             let row_id = row.id;
@@ -665,15 +1282,14 @@ fn export_with_extras(
             manifest.files.push(entry);
         }
 
-        let manifest_bytes =
-            serde_json::to_string_pretty(&manifest).map_err(err_text)?;
+        let manifest_bytes = serde_json::to_string_pretty(&manifest).map_err(err_text)?;
         writer
             .start_file("manifest.json", options)
             .map_err(err_text)?;
-        writer.write_all(manifest_bytes.as_bytes()).map_err(err_text)?;
         writer
-            .start_file("index.html", options)
+            .write_all(manifest_bytes.as_bytes())
             .map_err(err_text)?;
+        writer.start_file("index.html", options).map_err(err_text)?;
         writer
             .write_all(make_index_html(&manifest).as_bytes())
             .map_err(err_text)?;
@@ -698,8 +1314,7 @@ fn export_with_extras(
                             path.to_string_lossy()
                         )));
                     }
-                    let mut extra_file =
-                        std::fs::File::open(path).map_err(err_text)?;
+                    let mut extra_file = std::fs::File::open(path).map_err(err_text)?;
                     std::io::copy(&mut extra_file, &mut writer).map_err(err_text)?;
                 }
             };
@@ -717,23 +1332,21 @@ fn export_with_extras(
             return Err(e);
         }
     };
-    // Claim the destination without overwriting: the staged file
-    // is hard-linked into place, so an existing destination is
-    // never replaced, whatever appears there after the early check.
-    match std::fs::hard_link(&tmp_path, out_path) {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&tmp_path);
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+    // Claim the destination without overwriting, so an existing
+    // destination is never replaced, whatever appears there after
+    // the early check.
+    match claim_move_package(&tmp_path, out_path) {
+        Ok(()) => {}
+        Err(ClaimFailure::AlreadyExists) => {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(err_text("فایل مقصد از قبل وجود دارد"));
         }
-        Err(e) => {
+        Err(ClaimFailure::Other(e)) => {
             let _ = std::fs::remove_file(&tmp_path);
-            return Err(err_text(e));
+            return Err(e);
         }
     }
-    sync_parent_dir(out_path);
+    sync_parent_dir(out_path)?;
     let mut missing = missing;
     missing.extend(extra_missing);
     Ok(ExportInfo {
@@ -760,7 +1373,13 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
         Ok(a) => a,
         Err(_) => return invalid(),
     };
-    let (names, member_sizes) = match checked_member_names(&mut archive) {
+    verify_archive(&mut archive)
+}
+
+/// Verification over an already open archive, so a caller that
+/// extracts afterwards reads the same bytes it checked.
+fn verify_archive(archive: &mut zip::ZipArchive<std::fs::File>) -> VerifyReport {
+    let (names, member_sizes) = match checked_member_names(archive) {
         Ok(v) => v,
         Err(p) => {
             return VerifyReport {
@@ -778,9 +1397,7 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
             Err(_) => {
                 return VerifyReport {
                     ok: false,
-                    problems: vec![
-                        "manifest.json در بسته نیست — بسته معتبر نیست".to_string()
-                    ],
+                    problems: vec!["manifest.json در بسته نیست — بسته معتبر نیست".to_string()],
                 }
             }
         };
@@ -790,13 +1407,21 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
                 problems: vec!["manifest.json غیرعادی بزرگ است — بسته معتبر نیست".to_string()],
             };
         }
-        let mut bytes = Vec::new();
-        if entry.read_to_end(&mut bytes).is_err() {
-            return VerifyReport {
-                ok: false,
-                problems: vec!["manifest.json مخدوش است — بسته معتبر نیست".to_string()],
-            };
-        }
+        let bytes = match read_manifest_bytes_capped(&mut entry, MAX_MANIFEST_BYTES) {
+            Ok(v) => v,
+            Err(e) if e == "manifest.json غیرعادی بزرگ است — بسته معتبر نیست" => {
+                return VerifyReport {
+                    ok: false,
+                    problems: vec![e],
+                }
+            }
+            Err(_) => {
+                return VerifyReport {
+                    ok: false,
+                    problems: vec!["manifest.json مخدوش است — بسته معتبر نیست".to_string()],
+                }
+            }
+        };
         match serde_json::from_slice(&bytes) {
             Ok(v) => v,
             Err(_) => {
@@ -820,6 +1445,12 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
             problems: vec!["این فایل یک بسته‌ی معتبر درس‌پک نیست".to_string()],
         };
     }
+    if let Some(problem) = manifest_version_problem(&manifest_value) {
+        return VerifyReport {
+            ok: false,
+            problems: vec![problem],
+        };
+    }
     let Some(files) = manifest_value.get("files").and_then(|f| f.as_array()) else {
         return VerifyReport {
             ok: false,
@@ -835,6 +1466,8 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
 
     let mut problems: Vec<String> = Vec::new();
     let mut listed: HashSet<String> = HashSet::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut manifest_catalog_entries: Vec<(String, i64, String)> = Vec::new();
     for entry in files {
         if !entry.is_object() {
             problems.push("رکورد نامعتبر در فهرست بسته".to_string());
@@ -851,6 +1484,19 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
             problems.push(format!("گم‌شده: {name} (None)"));
             continue;
         };
+        manifest_catalog_entries.push((
+            arc.to_string(),
+            entry.get("size").and_then(|s| s.as_i64()).unwrap_or(-1),
+            entry
+                .get("sha256")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string(),
+        ));
+        if !seen_paths.insert(arc.to_string()) {
+            problems.push(format!("مسیر تکراری در فهرست بسته: {arc}"));
+            continue;
+        }
         listed.insert(arc.to_string());
         if !is_safe_files_member(arc) {
             problems.push(format!("نام مسیر ناامن است: {name} ({arc})"));
@@ -865,10 +1511,7 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
             continue;
         }
 
-        let member_size = archive
-            .by_name(arc)
-            .map(|f| f.size() as i64)
-            .unwrap_or(-1);
+        let member_size = archive.by_name(arc).map(|f| f.size() as i64).unwrap_or(-1);
         let expected_size = entry.get("size").and_then(|s| s.as_i64());
         if expected_size != Some(member_size) {
             problems.push(format!("اندازه‌ی فایل متفاوت است: {name}"));
@@ -876,9 +1519,7 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
         }
 
         let digest_result = (|| -> Result<String, String> {
-            let mut member = archive
-                .by_name(arc)
-                .map_err(|e| e.to_string())?;
+            let member = archive.by_name(arc).map_err(|e| e.to_string())?;
             let mut hasher = Sha256::new();
             let mut buffer = [0u8; 64 * 1024];
             let cap = u64::try_from(expected_size.unwrap_or(0)).unwrap_or(0);
@@ -904,10 +1545,7 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
         match digest_result {
             Err(_) => problems.push(format!("خراب یا ناخوانا: {name}")),
             Ok(digest) => {
-                let expected = entry
-                    .get("sha256")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("");
+                let expected = entry.get("sha256").and_then(|s| s.as_str()).unwrap_or("");
                 if digest != expected {
                     problems.push(format!("خراب یا تغییرکرده: {name}"));
                 }
@@ -939,8 +1577,27 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
         }
     }
     if name_set.contains("catalog.db") {
-        if let Some(p) = catalog_member_problem(&mut archive) {
-            problems.push(p);
+        problems.extend(catalog_member_problems(archive, &manifest_catalog_entries));
+    }
+
+    for name in &names {
+        let declared = member_sizes.get(name).copied().unwrap_or(0);
+        if name == "feedback.jsonl" {
+            if declared <= MAX_FEEDBACK_BYTES {
+                if let Some(problem) = feedback_lines_problem(archive, name, MAX_FEEDBACK_BYTES) {
+                    problems.push(problem);
+                }
+            }
+        } else if name == "feedback_pending.json" || name == "feedback_draft.json" {
+            if declared <= MAX_FEEDBACK_BYTES {
+                if let Some(problem) = json_member_problem(archive, name, MAX_FEEDBACK_BYTES) {
+                    problems.push(problem);
+                }
+            }
+        } else if name.starts_with("files/.trash_meta/") && name.ends_with(".json") {
+            if let Some(problem) = json_member_problem(archive, name, MAX_MANIFEST_BYTES) {
+                problems.push(problem);
+            }
         }
     }
 
@@ -958,6 +1615,7 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
         problems.push(format!("فایل اضافه در بسته: {extra}"));
     }
 
+    cap_problems(&mut problems);
     VerifyReport {
         ok: problems.is_empty(),
         problems,
@@ -968,18 +1626,27 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
 fn read_manifest_entries(zip_path: &Path) -> Result<Vec<ManifestEntry>, String> {
     let file = std::fs::File::open(zip_path).map_err(err_text)?;
     let mut archive = zip::ZipArchive::new(file).map_err(err_text)?;
+    read_manifest_entries_from_archive(&mut archive)
+}
+
+/// Manifest entries read from an already open archive.
+fn read_manifest_entries_from_archive(
+    archive: &mut zip::ZipArchive<std::fs::File>,
+) -> Result<Vec<ManifestEntry>, String> {
     let mut entry = archive
         .by_name("manifest.json")
         .map_err(|_| "manifest.json در بسته نیست".to_string())?;
     if entry.size() > MAX_MANIFEST_BYTES {
         return Err("manifest.json غیرعادی بزرگ است — بسته معتبر نیست".to_string());
     }
-    let mut bytes = Vec::new();
-    entry.read_to_end(&mut bytes).map_err(err_text)?;
+    let bytes = read_manifest_bytes_capped(&mut entry, MAX_MANIFEST_BYTES)?;
     let value: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|_| "manifest.json مخدوش است".to_string())?;
     if value.get("format").and_then(|f| f.as_str()) != Some(FORMAT) {
         return Err("این فایل یک بسته‌ی معتبر درس‌پک نیست".to_string());
+    }
+    if let Some(problem) = manifest_version_problem(&value) {
+        return Err(problem);
     }
     let Some(files) = value.get("files").and_then(|f| f.as_array()) else {
         return Err("فهرست فایل‌ها در manifest.json معتبر نیست".to_string());
@@ -992,7 +1659,7 @@ fn read_manifest_entries(zip_path: &Path) -> Result<Vec<ManifestEntry>, String> 
         let v = v?;
         let n = v.as_i64().or_else(|| {
             v.as_f64().and_then(|f| {
-                if f.fract() == 0.0 && f >= 1.0 && f <= 40.0 {
+                if f.fract() == 0.0 && (1.0..=40.0).contains(&f) {
                     Some(f as i64)
                 } else {
                     None
@@ -1077,7 +1744,10 @@ pub fn import_package(
     let mut archive = zip::ZipArchive::new(file).map_err(err_text)?;
     // Whole-archive ceilings from the declared sizes, checked
     // before anything is extracted or stored.
-    checked_member_names(&mut archive).map_err(err_text)?;
+    let (_member_names, member_sizes) = checked_member_names(&mut archive).map_err(err_text)?;
+    let archive_total = member_sizes
+        .values()
+        .fold(0u64, |acc, size| acc.saturating_add(*size));
     let declared_total: u64 = entries
         .iter()
         .filter(|e| e.size >= 0)
@@ -1086,6 +1756,7 @@ pub fn import_package(
     if declared_total > MAX_PACKAGE_TOTAL_BYTES {
         return Err(err_text("اندازه‌ی مجموع فایل‌های بسته بیش از حد مجاز است"));
     }
+    ensure_free_space(files_dir, declared_total.max(archive_total))?;
 
     let active = {
         let mut stmt = conn
@@ -1127,11 +1798,13 @@ pub fn import_package(
             report.failed.push(original_name);
             continue;
         }
+        if declared_size > MAX_RESTORED_MEMBER_BYTES {
+            report.failed.push(original_name);
+            continue;
+        }
         let tmp_path = files_dir.join(format!(".imp_pkg_tmp_{}", unique_temp_suffix()));
         let extract_result = (|| -> Result<(String, i64), String> {
-            let mut member = archive
-                .by_name(&entry.path)
-                .map_err(|e| e.to_string())?;
+            let mut member = archive.by_name(&entry.path).map_err(|e| e.to_string())?;
             if member.size() != declared_size {
                 return Err(err_text("اندازه‌ی عضو بسته با فهرست نمی‌خواند"));
             }
@@ -1140,8 +1813,11 @@ pub fn import_package(
                 .create_new(true)
                 .open(&tmp_path)
                 .map_err(err_text)?;
-            let (digest, written) =
-                extract_member_capped(&mut member, &mut out_file, declared_size)?;
+            let (digest, written) = extract_member_capped(
+                &mut member,
+                &mut out_file,
+                import_member_cap(declared_size),
+            )?;
             Ok((digest, i64::try_from(written).unwrap_or(i64::MAX)))
         })();
         let (sha, written) = match extract_result {
@@ -1158,8 +1834,7 @@ pub fn import_package(
             continue;
         }
 
-        extracted_total =
-            extracted_total.saturating_add(u64::try_from(written).unwrap_or(0));
+        extracted_total = extracted_total.saturating_add(u64::try_from(written).unwrap_or(0));
 
         let entry_kind = entry
             .kind
@@ -1173,20 +1848,21 @@ pub fn import_package(
         let stem = super::suggest::stem_of(&original_name);
         let base = super::suggest::suggest_from_filename(stem, &active, &learned);
         let det = if detect {
-            let sample = super::detect::sample_text(&tmp_path);
+            let sample = super::detect::sample_text_named(&tmp_path, &original_name);
             super::detect::detect(&sample, stem, &active)
         } else {
             super::detect::Detection::default()
         };
-        let det_chapter = det.chapter.filter(|_| {
-            det.field_confidence.get("chapter").copied().unwrap_or(0.0) >= 0.75
-        });
-        let det_lesson = det.lesson.filter(|_| {
-            det.field_confidence.get("lesson").copied().unwrap_or(0.0) >= 0.75
-        });
-        let det_kind = det.kind.clone().filter(|_| {
-            det.field_confidence.get("kind").copied().unwrap_or(0.0) >= 0.65
-        });
+        let det_chapter = det
+            .chapter
+            .filter(|_| det.field_confidence.get("chapter").copied().unwrap_or(0.0) >= 0.75);
+        let det_lesson = det
+            .lesson
+            .filter(|_| det.field_confidence.get("lesson").copied().unwrap_or(0.0) >= 0.75);
+        let det_kind = det
+            .kind
+            .clone()
+            .filter(|_| det.field_confidence.get("kind").copied().unwrap_or(0.0) >= 0.65);
         let final_chapter = entry.chapter.or(det_chapter).or(base.chapter);
         let final_lesson = entry.lesson.or(det_lesson).or(base.lesson);
         let final_kind = entry_kind
@@ -1222,24 +1898,93 @@ pub fn import_package(
         enum ClaimOutcome {
             Claimed(i64, String, PathBuf),
             Duplicate(String),
+            Repair {
+                id: i64,
+                stored_name: String,
+                subject: Option<String>,
+                chapter: Option<i64>,
+                lesson: Option<i64>,
+                kind: Option<String>,
+            },
             Failed,
+        }
+        enum AllocDecision {
+            Claim(i64),
+            Duplicate(String),
+            Repair {
+                id: i64,
+                stored_name: String,
+                subject: Option<String>,
+                chapter: Option<i64>,
+                lesson: Option<i64>,
+                kind: Option<String>,
+            },
+        }
+        enum InsertDecision {
+            Inserted,
+            Duplicate(String),
+            Retry,
         }
         let ext = sanitized_extension(&original_name);
         let mut outcome = ClaimOutcome::Failed;
+        let mut source_path = tmp_path.clone();
         for _attempt in 0..MAX_CLAIM_ATTEMPTS {
-            let decision = (|| -> Result<Result<i64, String>, String> {
+            let decision = (|| -> Result<AllocDecision, String> {
                 let tx = conn
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                     .map_err(err_text)?;
-                let existing: Option<String> = tx
-                    .query_row(
-                        "SELECT original_name FROM files WHERE sha256 = ?1 LIMIT 1",
-                        params![sha],
-                        |r| r.get(0),
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT f.id, f.stored_name, f.original_name, s.name, f.chapter, \
+                         f.lesson, f.kind FROM files f \
+                         LEFT JOIN subjects s ON s.id = f.subject_id \
+                         WHERE f.sha256 = ?1 ORDER BY f.id",
                     )
-                    .optional()
                     .map_err(err_text)?;
-                if let Some(name) = existing {
+                let rows = stmt
+                    .query_map(params![sha], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, Option<i64>>(4)?,
+                            r.get::<_, Option<i64>>(5)?,
+                            r.get::<_, Option<String>>(6)?,
+                        ))
+                    })
+                    .map_err(err_text)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(err_text)?;
+                drop(stmt);
+                let mut duplicate_of: Option<String> = None;
+                let mut repair_target: Option<RepairTarget> = None;
+                for (rid, rstored, rorig, rsubject, rchapter, rlesson, rkind) in &rows {
+                    if rstored.is_empty() {
+                        // A same-hash placeholder is an import still
+                        // in flight; package import never duplicates.
+                        duplicate_of = Some(rorig.clone());
+                        break;
+                    }
+                    if !is_plain_stored_name(rstored) {
+                        continue;
+                    }
+                    if stored_file_present(files_dir, rstored) {
+                        duplicate_of = Some(rorig.clone());
+                        break;
+                    }
+                    if repair_target.is_none() {
+                        repair_target = Some((
+                            *rid,
+                            rstored.clone(),
+                            rsubject.clone(),
+                            *rchapter,
+                            *rlesson,
+                            rkind.clone(),
+                        ));
+                    }
+                }
+                if let Some(duplicate_of) = duplicate_of {
                     tx.execute(
                         "INSERT INTO import_skips(ts, sha256, size_bytes, original_name) \
                          VALUES (?1, ?2, ?3, ?4)",
@@ -1247,102 +1992,167 @@ pub fn import_package(
                     )
                     .map_err(err_text)?;
                     tx.commit().map_err(err_text)?;
-                    return Ok(Err(name));
+                    return Ok(AllocDecision::Duplicate(duplicate_of));
+                }
+                if let Some((id, stored_name, subject, chapter, lesson, kind)) = repair_target {
+                    tx.commit().map_err(err_text)?;
+                    return Ok(AllocDecision::Repair {
+                        id,
+                        stored_name,
+                        subject,
+                        chapter,
+                        lesson,
+                        kind,
+                    });
                 }
                 let id = next_free_file_id(&tx, files_dir)?;
                 tx.commit().map_err(err_text)?;
-                Ok(Ok(id))
+                Ok(AllocDecision::Claim(id))
             })();
             let id = match decision {
                 Err(_) => break,
-                Ok(Err(dup)) => {
+                Ok(AllocDecision::Duplicate(dup)) => {
                     outcome = ClaimOutcome::Duplicate(dup);
                     break;
                 }
-                Ok(Ok(id)) => id,
+                Ok(AllocDecision::Repair {
+                    id,
+                    stored_name,
+                    subject,
+                    chapter,
+                    lesson,
+                    kind,
+                }) => {
+                    outcome = ClaimOutcome::Repair {
+                        id,
+                        stored_name,
+                        subject,
+                        chapter,
+                        lesson,
+                        kind,
+                    };
+                    break;
+                }
+                Ok(AllocDecision::Claim(id)) => id,
             };
             let stored_name = format!("{id:06}{ext}");
             let dest_path = files_dir.join(&stored_name);
             // Claim the destination without overwriting: only the
-            // attempt that links the name owns the path.
-            match std::fs::hard_link(&tmp_path, &dest_path) {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    outcome = ClaimOutcome::Claimed(id, stored_name, dest_path);
-                    break;
+            // attempt that claims the name owns the path. The claimed
+            // path becomes the source for a later retry, so the bytes
+            // survive a lost insert; a retry that lands on the same
+            // name is already at its destination.
+            if source_path != dest_path {
+                match claim_move_package(&source_path, &dest_path) {
+                    Ok(()) => {
+                        source_path = dest_path.clone();
+                    }
+                    Err(ClaimFailure::AlreadyExists) => continue,
+                    Err(ClaimFailure::Other(_)) => break,
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(_) => break,
             }
-        }
-        let (id, stored_name, dest_path) = match outcome {
-            ClaimOutcome::Claimed(id, name, path) => (id, name, path),
-            ClaimOutcome::Duplicate(duplicate_of) => {
-                let _ = std::fs::remove_file(&tmp_path);
-                report.skipped.push(SkippedDuplicate {
-                    name: original_name,
-                    duplicate_of,
-                });
-                continue;
+            if sync_file_and_parent(&dest_path).is_err() {
+                let _ = std::fs::remove_file(&dest_path);
+                break;
             }
-            ClaimOutcome::Failed => {
-                let _ = std::fs::remove_file(&tmp_path);
-                report.failed.push(original_name);
-                continue;
-            }
-        };
 
-        // Short inserting transaction: the duplicate check runs
-        // again under the write lock, so two concurrent imports
-        // of the same bytes cannot both insert. On any failure
-        // here only this attempt's claimed path is removed.
-        let insert_outcome = (|| -> Result<Option<String>, String> {
-            let tx = conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(err_text)?;
-            let existing: Option<String> = tx
-                .query_row(
-                    "SELECT original_name FROM files WHERE sha256 = ?1 LIMIT 1",
-                    params![sha],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(err_text)?;
-            if let Some(name) = existing {
+            // Short inserting transaction: the duplicate/repair
+            // decision runs again under the write lock, so two
+            // imports of the same bytes cannot both insert. When the
+            // allocated id was taken by another writer in between,
+            // the claimed path stays as the source and allocation
+            // runs again for a fresh id.
+            let insert_outcome: Result<InsertDecision, String> = (|| {
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(err_text)?;
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT stored_name, original_name FROM files \
+                         WHERE sha256 = ?1 ORDER BY id",
+                    )
+                    .map_err(err_text)?;
+                let rows = stmt
+                    .query_map(params![sha], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .map_err(err_text)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(err_text)?;
+                drop(stmt);
+                let mut duplicate_of: Option<String> = None;
+                let mut missing_row = false;
+                for (rstored, rorig) in &rows {
+                    if rstored.is_empty() {
+                        duplicate_of = Some(rorig.clone());
+                        break;
+                    }
+                    if !is_plain_stored_name(rstored) {
+                        continue;
+                    }
+                    if stored_file_present(files_dir, rstored) {
+                        duplicate_of = Some(rorig.clone());
+                        break;
+                    }
+                    missing_row = true;
+                }
+                if let Some(name) = duplicate_of {
+                    tx.execute(
+                        "INSERT INTO import_skips(ts, sha256, size_bytes, original_name) \
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![now_iso(), sha, written, original_name],
+                    )
+                    .map_err(err_text)?;
+                    tx.commit().map_err(err_text)?;
+                    return Ok(InsertDecision::Duplicate(name));
+                }
+                if missing_row {
+                    return Ok(InsertDecision::Retry);
+                }
                 tx.execute(
-                    "INSERT INTO import_skips(ts, sha256, size_bytes, original_name) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![now_iso(), sha, written, original_name],
+                    "INSERT INTO files(id, stored_name, original_name, name_norm, size_bytes, \
+                     sha256, imported_at, subject_id, chapter, lesson, school_year, kind, \
+                     note, available) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?11, '', 1)",
+                    params![
+                        id,
+                        stored_name,
+                        original_name,
+                        match_key(&original_name),
+                        written,
+                        sha,
+                        now_iso(),
+                        final_chapter,
+                        final_lesson,
+                        entry.school_year.clone(),
+                        final_kind.clone(),
+                    ],
                 )
                 .map_err(err_text)?;
                 tx.commit().map_err(err_text)?;
-                return Ok(Some(name));
+                Ok(InsertDecision::Inserted)
+            })();
+            match insert_outcome {
+                Ok(InsertDecision::Inserted) => {
+                    outcome = ClaimOutcome::Claimed(id, stored_name, dest_path);
+                    break;
+                }
+                Ok(InsertDecision::Duplicate(duplicate_of)) => {
+                    outcome = ClaimOutcome::Duplicate(duplicate_of);
+                    break;
+                }
+                Ok(InsertDecision::Retry) => continue,
+                Err(e) if insert_conflict_is_pk(&e) => {
+                    continue;
+                }
+                Err(_) => {
+                    outcome = ClaimOutcome::Failed;
+                    break;
+                }
             }
-            tx.execute(
-                "INSERT INTO files(id, stored_name, original_name, name_norm, size_bytes, \
-                 sha256, imported_at, subject_id, chapter, lesson, school_year, kind, \
-                 note, available) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, ?11, '', 1)",
-                params![
-                    id,
-                    stored_name,
-                    original_name,
-                    match_key(&original_name),
-                    written,
-                    sha,
-                    now_iso(),
-                    final_chapter,
-                    final_lesson,
-                    entry.school_year,
-                    final_kind,
-                ],
-            )
-            .map_err(err_text)?;
-            tx.commit().map_err(err_text)?;
-            Ok(None)
-        })();
-        match insert_outcome {
-            Ok(None) => {
+        }
+        match outcome {
+            ClaimOutcome::Claimed(id, _stored_name, _dest_path) => {
                 report.imported.push(ImportSuggestion {
                     file_id: id,
                     subject: suggestion_subject,
@@ -1354,15 +2164,54 @@ pub fn import_package(
                     source: suggestion_source,
                 });
             }
-            Ok(Some(duplicate_of)) => {
-                let _ = std::fs::remove_file(&dest_path);
+            ClaimOutcome::Duplicate(duplicate_of) => {
+                let _ = std::fs::remove_file(&source_path);
                 report.skipped.push(SkippedDuplicate {
                     name: original_name,
                     duplicate_of,
                 });
             }
-            Err(_) => {
-                let _ = std::fs::remove_file(&dest_path);
+            ClaimOutcome::Repair {
+                id,
+                stored_name,
+                subject,
+                chapter,
+                lesson,
+                kind,
+            } => {
+                let dest = files_dir.join(&stored_name);
+                if claim_move_package(&source_path, &dest).is_err() {
+                    let _ = std::fs::remove_file(&source_path);
+                    report.failed.push(original_name);
+                } else if sync_file_and_parent(&dest).is_err() {
+                    let _ = std::fs::remove_file(&dest);
+                    report.failed.push(original_name);
+                } else {
+                    match conn.execute(
+                        "UPDATE files SET available = 1 WHERE id = ?1 AND stored_name = ?2",
+                        params![id, stored_name],
+                    ) {
+                        Ok(1) => {
+                            report.imported.push(ImportSuggestion {
+                                file_id: id,
+                                subject,
+                                chapter,
+                                lesson,
+                                kind,
+                                tags: Vec::new(),
+                                subject_confidence: None,
+                                source: None,
+                            });
+                        }
+                        _ => {
+                            let _ = std::fs::remove_file(&dest);
+                            report.failed.push(original_name);
+                        }
+                    }
+                }
+            }
+            ClaimOutcome::Failed => {
+                let _ = std::fs::remove_file(&source_path);
                 report.failed.push(original_name);
             }
         }
@@ -1486,10 +2335,12 @@ pub fn backup_library(lib: &Library, out_path: &Path) -> Result<ExportInfo, Stri
     let snapshot_result = (|| -> Result<ExportInfo, String> {
         {
             let conn = lib.connect()?;
+            lib.reconcile_available(&conn)?;
             let escaped = snapshot.to_string_lossy().replace('\'', "''");
             conn.execute_batch(&format!("VACUUM INTO '{escaped}'"))
                 .map_err(err_text)?;
         }
+        sync_file_and_parent(&snapshot).map_err(err_text)?;
         let snap_conn = db::connect(&snapshot).map_err(err_text)?;
         let ids: Vec<i64> = {
             let mut stmt = snap_conn
@@ -1503,7 +2354,10 @@ pub fn backup_library(lib: &Library, out_path: &Path) -> Result<ExportInfo, Stri
             collected
         };
         let mut extras = vec![
-            ("catalog.db".to_string(), ExtraSource::File(snapshot.clone())),
+            (
+                "catalog.db".to_string(),
+                ExtraSource::File(snapshot.clone()),
+            ),
             (
                 "RESTORE-راهنما.txt".to_string(),
                 ExtraSource::Bytes(RESTORE_GUIDE.as_bytes().to_vec()),
@@ -1537,11 +2391,13 @@ pub fn backup_library(lib: &Library, out_path: &Path) -> Result<ExportInfo, Stri
             &files_dir,
             &ids,
             out_path,
-            true,
-            true,
             &extras,
-            true,
-            missing_extras,
+            ExportOptions {
+                stored_names: true,
+                skip_missing: true,
+                sync_catalog_hashes: true,
+                extra_missing: missing_extras,
+            },
         )
     })();
 
@@ -1549,6 +2405,71 @@ pub fn backup_library(lib: &Library, out_path: &Path) -> Result<ExportInfo, Stri
         let _ = std::fs::remove_dir_all(dir);
     }
     snapshot_result
+}
+
+/// Remove only the paths tracked during an extraction attempt:
+/// tracked files first, then tracked directories deepest first.
+/// A directory that gained other content is left in place.
+fn cleanup_tracked(created: &[PathBuf]) {
+    for path in created {
+        let _ = std::fs::remove_file(path);
+    }
+    for path in created.iter().rev() {
+        let _ = std::fs::remove_dir(path);
+    }
+}
+
+/// Refuse when any existing component of `dir` below `dest_dir` is
+/// a symbolic link, so extraction never writes through one.
+fn reject_symlink_components(dest_dir: &Path, dir: &Path) -> Result<(), String> {
+    let Ok(rel) = dir.strip_prefix(dest_dir) else {
+        return Ok(());
+    };
+    let mut current = dest_dir.to_path_buf();
+    for part in rel.components() {
+        current.push(part.as_os_str());
+        match std::fs::symlink_metadata(&current) {
+            Ok(md) if md.file_type().is_symlink() => {
+                return Err(err_text("مسیر مقصد پیوند است"));
+            }
+            Ok(md) if !md.is_dir() => {
+                return Err(err_text("مسیر مقصد نامعتبر است"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Create `dir`, refusing symbolic-link components below `dest_dir`
+/// before and after creation, and track every directory that this
+/// call brought into being.
+fn ensure_dir_tracked(
+    dest_dir: &Path,
+    dir: &Path,
+    created: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    reject_symlink_components(dest_dir, dir)?;
+    let mut missing: Vec<PathBuf> = Vec::new();
+    let mut current = Some(dir);
+    while let Some(path) = current {
+        if path.as_os_str().is_empty() || std::fs::symlink_metadata(path).is_ok() {
+            break;
+        }
+        missing.push(path.to_path_buf());
+        current = path.parent();
+    }
+    std::fs::create_dir_all(dir).map_err(err_text)?;
+    reject_symlink_components(dest_dir, dir)?;
+    for path in missing.into_iter().rev() {
+        let fresh = std::fs::symlink_metadata(&path)
+            .map(|md| md.is_dir() && !md.file_type().is_symlink())
+            .unwrap_or(false);
+        if fresh && !created.contains(&path) {
+            created.push(path);
+        }
+    }
+    Ok(())
 }
 
 /// Restore a backup ZIP into an empty destination folder: verifies the
@@ -1561,43 +2482,33 @@ pub fn backup_library(lib: &Library, out_path: &Path) -> Result<ExportInfo, Stri
 /// setting at the result.
 /// Returns how many library files were extracted.
 pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String> {
-    fn cleanup_dest(dest_dir: &Path, dest_existed: bool) {
-        if !dest_existed {
-            let _ = std::fs::remove_dir_all(dest_dir);
-        } else {
-            let _ = std::fs::remove_dir_all(dest_dir.join("files"));
-            let _ = std::fs::remove_file(dest_dir.join("catalog.db"));
-            for name in FEEDBACK_MEMBER_NAMES {
-                let _ = std::fs::remove_file(dest_dir.join(name));
-            }
-        }
-    }
     fn unsafe_err(name: &str) -> String {
         format!("مسیر ناامن در بسته: {name}")
     }
 
-    // Pre-flight, before the destination is touched: the archive
-    // must respect the whole-archive ceilings and must carry a
-    // catalog member. A plain package has no catalog to restore,
-    // so switching to its folder would open an empty library.
-    {
-        let file = std::fs::File::open(zip_path).map_err(err_text)?;
-        let mut archive = zip::ZipArchive::new(file).map_err(err_text)?;
-        let (names, _sizes) = checked_member_names(&mut archive).map_err(err_text)?;
-        if !names.iter().any(|n| n == "catalog.db") {
-            return Err(err_text(
-                "این فایل یک بسته‌ی معمولی است و catalog.db ندارد؛ فقط پشتیبان کامل کتابخانه بازیابی می‌شود",
-            ));
-        }
-    }
-
-    let report = verify_package(zip_path);
-    if !report.ok {
-        return Err(format!(
-            "بسته بررسی نشد: {}",
-            report.problems.join("؛ ")
+    // Pre-flight and verification, before the destination is
+    // touched, over the same archive handle used for extraction:
+    // the archive must respect the whole-archive ceilings and must
+    // carry a catalog member. A plain package has no catalog to
+    // restore, so switching to its folder would open an empty
+    // library.
+    let file = std::fs::File::open(zip_path).map_err(err_text)?;
+    let mut archive = zip::ZipArchive::new(file).map_err(err_text)?;
+    let (names, sizes) = checked_member_names(&mut archive).map_err(err_text)?;
+    if !names.iter().any(|n| n == "catalog.db") {
+        return Err(err_text(
+            "این فایل یک بسته‌ی معمولی است و catalog.db ندارد؛ فقط پشتیبان کامل کتابخانه بازیابی می‌شود",
         ));
     }
+
+    let report = verify_archive(&mut archive);
+    if !report.ok {
+        return Err(format!("بسته بررسی نشد: {}", report.problems.join("؛ ")));
+    }
+    let needed = sizes
+        .values()
+        .fold(0u64, |acc, size| acc.saturating_add(*size));
+    ensure_free_space(dest_dir, needed)?;
     let dest_existed = dest_dir.exists();
     if dest_existed {
         let mut entries = std::fs::read_dir(dest_dir).map_err(err_text)?;
@@ -1605,41 +2516,28 @@ pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
             return Err("پوشه‌ی مقصد خالی نیست".to_string());
         }
     }
-    if let Err(e) = std::fs::create_dir_all(dest_dir.join("files")) {
-        cleanup_dest(dest_dir, dest_existed);
-        return Err(err_text(e));
+    let mut created: Vec<PathBuf> = Vec::new();
+    if let Err(e) = ensure_dir_tracked(dest_dir, &dest_dir.join("files"), &mut created) {
+        cleanup_tracked(&created);
+        return Err(e);
     }
-    let manifest_sizes: HashMap<String, i64> = match read_manifest_entries(zip_path) {
-        Ok(entries) => entries
-            .into_iter()
-            .map(|e| (e.path, e.size))
-            .collect(),
-        Err(e) => {
-            cleanup_dest(dest_dir, dest_existed);
-            return Err(e);
-        }
-    };
+    let manifest_entries: HashMap<String, (i64, String)> =
+        match read_manifest_entries_from_archive(&mut archive) {
+            Ok(entries) => entries
+                .into_iter()
+                .map(|e| (e.path, (e.size, e.sha256)))
+                .collect(),
+            Err(e) => {
+                cleanup_tracked(&created);
+                return Err(e);
+            }
+        };
     let cap_for = |name: &str| -> u64 {
-        manifest_sizes
+        manifest_entries
             .get(name)
-            .and_then(|s| u64::try_from(*s).ok())
+            .and_then(|(s, _sha)| u64::try_from(*s).ok())
             .map(|s| s.min(MAX_RESTORED_MEMBER_BYTES))
             .unwrap_or(MAX_RESTORED_MEMBER_BYTES)
-    };
-
-    let file = match std::fs::File::open(zip_path) {
-        Ok(f) => f,
-        Err(e) => {
-            cleanup_dest(dest_dir, dest_existed);
-            return Err(err_text(e));
-        }
-    };
-    let mut archive = match zip::ZipArchive::new(file) {
-        Ok(a) => a,
-        Err(e) => {
-            cleanup_dest(dest_dir, dest_existed);
-            return Err(err_text(e));
-        }
     };
     let mut count = 0usize;
     let mut restored_total: u64 = 0;
@@ -1647,7 +2545,7 @@ pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
         let mut entry = match archive.by_index(i) {
             Ok(e) => e,
             Err(e) => {
-                cleanup_dest(dest_dir, dest_existed);
+                cleanup_tracked(&created);
                 return Err(err_text(e));
             }
         };
@@ -1656,72 +2554,68 @@ pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
             match name.as_str() {
                 "files/" | "files/.trash/" | "files/.trash_meta/" => continue,
                 _ => {
-                    cleanup_dest(dest_dir, dest_existed);
+                    cleanup_tracked(&created);
                     return Err(unsafe_err(&name));
                 }
             }
         }
         if name.contains('\\') || name.contains(':') || name.starts_with('/') {
-            cleanup_dest(dest_dir, dest_existed);
+            cleanup_tracked(&created);
             return Err(unsafe_err(&name));
         }
-        let (target, cap, is_library_file) =
-            if name == "catalog.db" {
-                (dest_dir.join("catalog.db"), MAX_CATALOG_BYTES, false)
-            } else if name == "manifest.json"
-                || name == "index.html"
-                || KNOWN_EXTRA_MEMBERS.contains(&name.as_str())
-            {
-                // manifest.json / index.html / guide are informational.
-                continue;
-            } else if FEEDBACK_MEMBER_NAMES.contains(&name.as_str()) {
-                (dest_dir.join(&name), MAX_FEEDBACK_BYTES, false)
-            } else if let Some(rest) = name.strip_prefix("files/.trash/") {
-                if !is_plain_stored_name(rest) {
-                    cleanup_dest(dest_dir, dest_existed);
-                    return Err(unsafe_err(&name));
-                }
-                (
-                    dest_dir.join("files").join(".trash").join(rest),
-                    cap_for(&name),
-                    false,
-                )
-            } else if let Some(rest) = name.strip_prefix("files/.trash_meta/") {
-                if !is_plain_stored_name(rest) {
-                    cleanup_dest(dest_dir, dest_existed);
-                    return Err(unsafe_err(&name));
-                }
-                (
-                    dest_dir.join("files").join(".trash_meta").join(rest),
-                    cap_for(&name),
-                    false,
-                )
-            } else if let Some(rest) = name.strip_prefix("files/") {
-                if rest == ".trash"
-                    || rest == ".trash_meta"
-                    || !is_plain_stored_name(rest)
-                {
-                    cleanup_dest(dest_dir, dest_existed);
-                    return Err(unsafe_err(&name));
-                }
-                (
-                    dest_dir.join("files").join(rest),
-                    cap_for(&name),
-                    true,
-                )
-            } else {
-                cleanup_dest(dest_dir, dest_existed);
+        let (target, cap, is_library_file) = if name == "catalog.db" {
+            (dest_dir.join("catalog.db"), MAX_CATALOG_BYTES, false)
+        } else if name == "manifest.json"
+            || name == "index.html"
+            || KNOWN_EXTRA_MEMBERS.contains(&name.as_str())
+        {
+            // manifest.json / index.html / guide are informational.
+            continue;
+        } else if FEEDBACK_MEMBER_NAMES.contains(&name.as_str()) {
+            (dest_dir.join(&name), MAX_FEEDBACK_BYTES, false)
+        } else if let Some(rest) = name.strip_prefix("files/.trash/") {
+            if !is_plain_stored_name(rest) {
+                cleanup_tracked(&created);
                 return Err(unsafe_err(&name));
-            };
+            }
+            (
+                dest_dir.join("files").join(".trash").join(rest),
+                cap_for(&name),
+                false,
+            )
+        } else if let Some(rest) = name.strip_prefix("files/.trash_meta/") {
+            if !is_plain_stored_name(rest) {
+                cleanup_tracked(&created);
+                return Err(unsafe_err(&name));
+            }
+            (
+                dest_dir.join("files").join(".trash_meta").join(rest),
+                cap_for(&name),
+                false,
+            )
+        } else if let Some(rest) = name.strip_prefix("files/") {
+            if rest == ".trash" || rest == ".trash_meta" || !is_plain_stored_name(rest) {
+                cleanup_tracked(&created);
+                return Err(unsafe_err(&name));
+            }
+            (dest_dir.join("files").join(rest), cap_for(&name), true)
+        } else {
+            cleanup_tracked(&created);
+            return Err(unsafe_err(&name));
+        };
         let effective_cap = cap.min(MAX_PACKAGE_TOTAL_BYTES.saturating_sub(restored_total));
         if entry.size() > effective_cap {
-            cleanup_dest(dest_dir, dest_existed);
+            cleanup_tracked(&created);
             return Err(err_text("عضو پشتیبان از اندازه‌ی مجاز بزرگ‌تر است"));
         }
         if let Some(parent) = target.parent() {
-            if let Err(e) = std::fs::create_dir_all(parent) {
-                cleanup_dest(dest_dir, dest_existed);
-                return Err(err_text(e));
+            if let Err(e) = ensure_dir_tracked(dest_dir, parent, &mut created) {
+                cleanup_tracked(&created);
+                return Err(e);
+            }
+            if let Err(e) = reject_symlink_components(dest_dir, parent) {
+                cleanup_tracked(&created);
+                return Err(e);
             }
         }
         let mut out = match std::fs::OpenOptions::new()
@@ -1731,22 +2625,52 @@ pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
         {
             Ok(f) => f,
             Err(e) => {
-                cleanup_dest(dest_dir, dest_existed);
+                cleanup_tracked(&created);
                 return Err(err_text(e));
             }
         };
-        match copy_capped(&mut entry, &mut out, effective_cap) {
-            Ok(written_now) => {
+        created.push(target.clone());
+        match extract_member_capped(&mut entry, &mut out, effective_cap) {
+            Ok((digest, written_now)) => {
+                if let Err(e) = out.sync_all() {
+                    drop(out);
+                    cleanup_tracked(&created);
+                    return Err(err_text(e));
+                }
+                if let Some((manifest_size, manifest_sha)) = manifest_entries.get(&name) {
+                    let expected_size = u64::try_from(*manifest_size).unwrap_or(u64::MAX);
+                    if written_now != expected_size || !digest.eq_ignore_ascii_case(manifest_sha) {
+                        drop(out);
+                        cleanup_tracked(&created);
+                        return Err("استخراج پشتیبان ناموفق بود".to_string());
+                    }
+                }
+                drop(out);
+                if let Err(e) = sync_file_and_parent(&target) {
+                    cleanup_tracked(&created);
+                    return Err(e);
+                }
                 restored_total = restored_total.saturating_add(written_now);
             }
             Err(_) => {
                 drop(out);
-                cleanup_dest(dest_dir, dest_existed);
+                cleanup_tracked(&created);
                 return Err("استخراج پشتیبان ناموفق بود".to_string());
             }
         }
         if is_library_file {
             count += 1;
+        }
+    }
+    for path in &created {
+        let is_dir = std::fs::symlink_metadata(path)
+            .map(|md| md.is_dir() && !md.file_type().is_symlink())
+            .unwrap_or(false);
+        if is_dir {
+            if let Err(e) = sync_dir(path) {
+                cleanup_tracked(&created);
+                return Err(e);
+            }
         }
     }
     Ok(count)
@@ -1758,10 +2682,8 @@ mod tests {
     use crate::core::library::Library;
 
     fn setup(label: &str) -> (PathBuf, Library, rusqlite::Connection) {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-pkgtest-{label}-{}",
-            unique_temp_suffix()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("darspack-pkgtest-{label}-{}", unique_temp_suffix()));
         let _ = std::fs::remove_dir_all(&base);
         let lib = Library::new(base.join("library"));
         let mut conn = lib.connect().unwrap();
@@ -1911,7 +2833,8 @@ mod tests {
 
         let lib2 = Library::new(base.join("library2"));
         let mut conn2 = lib2.connect().unwrap();
-        let report = import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false).unwrap();
+        let report =
+            import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false).unwrap();
         // The sample library holds one exact-duplicate pair, so the
         // second copy is dedup-skipped at import (like the Python app).
         assert_eq!(report.imported.len(), ids.len() - 1);
@@ -1929,7 +2852,8 @@ mod tests {
         assert!(!math.tags.is_empty());
 
         // importing again skips everything as duplicates
-        let again = import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false).unwrap();
+        let again =
+            import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false).unwrap();
         assert_eq!(again.imported.len(), 0);
         assert_eq!(again.skipped.len(), ids.len());
         let _ = std::fs::remove_dir_all(&base);
@@ -1964,23 +2888,15 @@ mod tests {
             "files/sub/evil.txt",
         ];
         for (idx, arc) in cases.iter().enumerate() {
-            let base = std::env::temp_dir().join(format!(
-                "darspack-pkgslips-{idx}-{}",
-                unique_temp_suffix()
-            ));
+            let base = std::env::temp_dir()
+                .join(format!("darspack-pkgslips-{idx}-{}", unique_temp_suffix()));
             std::fs::create_dir_all(&base).unwrap();
             let data = b"evil-bytes".to_vec();
             let zip_path = base.join("crafted.zip");
             write_package_zip(
                 &zip_path,
                 &[(arc.to_string(), data.clone())],
-                serde_json::json!([package_entry(
-                    "evil.txt",
-                    arc,
-                    &data,
-                    None,
-                    None
-                )]),
+                serde_json::json!([package_entry("evil.txt", arc, &data, None, None)]),
             );
             let dest = base.join("restored");
             let result = restore_backup(&zip_path, &dest);
@@ -2029,13 +2945,8 @@ mod tests {
                 Some(4)
             )]),
         );
-        let report2 = import_package(
-            &mut conn2,
-            &lib2.root().join("files"),
-            &big_zip,
-            false,
-        )
-        .unwrap();
+        let report2 =
+            import_package(&mut conn2, &lib2.root().join("files"), &big_zip, false).unwrap();
         assert_eq!(report2.failed, vec!["big.txt".to_string()]);
         assert!(report2.imported.is_empty());
 
@@ -2052,13 +2963,8 @@ mod tests {
                 None
             )]),
         );
-        let report3 = import_package(
-            &mut conn2,
-            &lib2.root().join("files"),
-            &exe_zip,
-            false,
-        )
-        .unwrap();
+        let report3 =
+            import_package(&mut conn2, &lib2.root().join("files"), &exe_zip, false).unwrap();
         assert_eq!(report3.failed, vec!["evil.exe".to_string()]);
         assert!(report3.imported.is_empty());
         assert_eq!(lib2.summary(&conn2).unwrap().total, 0);
@@ -2088,13 +2994,8 @@ mod tests {
                 None
             )]),
         );
-        let report = import_package(
-            &mut conn2,
-            &lib2.root().join("files"),
-            &zip_path,
-            false,
-        )
-        .unwrap();
+        let report =
+            import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false).unwrap();
         assert_eq!(report.imported.len(), 1);
         assert_eq!(report.imported[0].chapter, None);
         let stored_chapter: Option<i64> = conn2
@@ -2131,19 +3032,17 @@ mod tests {
                 None
             )]),
         );
-        let report = import_package(
-            &mut conn2,
-            &lib2.root().join("files"),
-            &zip_path,
-            false,
-        )
-        .unwrap();
+        let report =
+            import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false).unwrap();
         assert!(report.failed.is_empty(), "failed: {:?}", report.failed);
         assert_eq!(report.imported.len(), 1);
         assert_eq!(report.imported[0].file_id, 2);
         assert_eq!(lib2.summary(&conn2).unwrap().total, 1);
         assert!(blocking.is_dir(), "the blocking directory must stay");
-        for entry in std::fs::read_dir(lib2.root().join("files")).unwrap().flatten() {
+        for entry in std::fs::read_dir(lib2.root().join("files"))
+            .unwrap()
+            .flatten()
+        {
             let name = entry.file_name().to_string_lossy().into_owned();
             assert!(!name.starts_with(".imp_pkg_tmp_"), "leftover temp: {name}");
         }
@@ -2175,13 +3074,8 @@ mod tests {
                 None
             )]),
         );
-        let report = import_package(
-            &mut conn2,
-            &lib2.root().join("files"),
-            &zip_path,
-            false,
-        )
-        .unwrap();
+        let report =
+            import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false).unwrap();
         assert_eq!(report.imported.len(), 1);
         assert!(report.failed.is_empty());
         assert_eq!(report.imported[0].file_id, 2);
@@ -2346,11 +3240,39 @@ mod tests {
         assert!(!report.ok);
         assert!(
             report.problems.iter().any(|p| p.contains("catalog.db")),
-            "problems: {:?}", report.problems
+            "problems: {:?}",
+            report.problems
         );
         let dest = base.join("restored");
         assert!(restore_backup(&zip_path, &dest).is_err());
         assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn verify_rejects_bad_catalog_references_and_bounds() {
+        let (base, lib, conn) = setup("badcatalogrefs");
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute(
+            "UPDATE files SET subject_id = 999999, note = ?1 \
+             WHERE id = (SELECT MIN(id) FROM files)",
+            params!["x".repeat(6000)],
+        )
+        .unwrap();
+        let zip_path = base.join("tampered-catalog.zip");
+        backup_library(&lib, &zip_path).unwrap();
+        let report = verify_package(&zip_path);
+        assert!(!report.ok);
+        assert!(
+            report.problems.iter().any(|p| p.contains("ارجاع")),
+            "problems: {:?}",
+            report.problems
+        );
+        assert!(
+            report.problems.iter().any(|p| p.contains("محدوده")),
+            "problems: {:?}",
+            report.problems
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2401,9 +3323,7 @@ mod tests {
                 Some(MAX_PACKAGE_TOTAL_BYTES as i64 + 1),
             )]),
         );
-        assert!(
-            import_package(&mut conn2, &lib2.root().join("files"), &big_zip, false).is_err()
-        );
+        assert!(import_package(&mut conn2, &lib2.root().join("files"), &big_zip, false).is_err());
         assert_eq!(lib2.summary(&conn2).unwrap().total, 0);
 
         // Duplicate manifest path: first imports, second fails.
@@ -2416,13 +3336,8 @@ mod tests {
                 package_entry("b.txt", "files/001 - a.txt", &data, None, None),
             ]),
         );
-        let report = import_package(
-            &mut conn2,
-            &lib2.root().join("files"),
-            &dup_zip,
-            false,
-        )
-        .unwrap();
+        let report =
+            import_package(&mut conn2, &lib2.root().join("files"), &dup_zip, false).unwrap();
         assert_eq!(report.imported.len(), 1);
         assert_eq!(report.failed, vec!["b.txt".to_string()]);
         let _ = std::fs::remove_dir_all(&base);
@@ -2471,13 +3386,8 @@ mod tests {
                 None
             )]),
         );
-        let report = import_package(
-            &mut conn2,
-            &lib2.root().join("files"),
-            &zip_path,
-            false,
-        )
-        .unwrap();
+        let report =
+            import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false).unwrap();
         assert_eq!(report.failed, vec!["evil.txt".to_string()]);
         assert!(report.imported.is_empty());
         assert!(!lib2.root().join("files").join("sub").exists());
@@ -2499,13 +3409,8 @@ mod tests {
             &[("files/001 - note.txt".to_string(), data.clone())],
             serde_json::json!([entry]),
         );
-        let report = import_package(
-            &mut conn2,
-            &lib2.root().join("files"),
-            &zip_path,
-            false,
-        )
-        .unwrap();
+        let report =
+            import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false).unwrap();
         assert_eq!(report.failed, vec!["note.txt".to_string()]);
         assert!(report.imported.is_empty());
         assert!(!verify_package(&zip_path).ok);
@@ -2516,16 +3421,15 @@ mod tests {
             &zip_path2,
             &[("files/001 - note.txt".to_string(), data.clone())],
             serde_json::json!([package_entry(
-                &long_name, "files/001 - note.txt", &data, None, None
+                &long_name,
+                "files/001 - note.txt",
+                &data,
+                None,
+                None
             )]),
         );
-        let report2 = import_package(
-            &mut conn2,
-            &lib2.root().join("files"),
-            &zip_path2,
-            false,
-        )
-        .unwrap();
+        let report2 =
+            import_package(&mut conn2, &lib2.root().join("files"), &zip_path2, false).unwrap();
         assert_eq!(report2.failed, vec![long_name]);
         assert!(report2.imported.is_empty());
         let _ = std::fs::remove_dir_all(&base);
@@ -2554,13 +3458,8 @@ mod tests {
                 None
             )]),
         );
-        let report = import_package(
-            &mut conn2,
-            &lib2.root().join("files"),
-            &zip_path,
-            false,
-        )
-        .unwrap();
+        let report =
+            import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false).unwrap();
         assert!(report.failed.is_empty(), "failed: {:?}", report.failed);
         assert_eq!(report.imported.len(), 1);
         assert_eq!(report.imported[0].file_id, 2);
@@ -2570,7 +3469,10 @@ mod tests {
             0,
             "the blocking directory must stay empty and untouched"
         );
-        for entry in std::fs::read_dir(lib2.root().join("files")).unwrap().flatten() {
+        for entry in std::fs::read_dir(lib2.root().join("files"))
+            .unwrap()
+            .flatten()
+        {
             let name = entry.file_name().to_string_lossy().into_owned();
             assert!(!name.starts_with(".imp_pkg_tmp_"), "leftover temp: {name}");
         }
@@ -2583,25 +3485,765 @@ mod tests {
         // A directory where a trash file would be, and a directory
         // where a feedback file would be: neither can ship, and
         // both must be reported instead of dropped silently.
-        std::fs::create_dir_all(
-            lib.root()
-                .join("files")
-                .join(".trash")
-                .join("000009.pdf"),
-        )
-        .unwrap();
+        std::fs::create_dir_all(lib.root().join("files").join(".trash").join("000009.pdf"))
+            .unwrap();
         std::fs::create_dir_all(lib.root().join("feedback.jsonl")).unwrap();
         let backup_path = base.join("backup.zip");
         let info = backup_library(&lib, &backup_path).unwrap();
         assert!(
             info.missing.iter().any(|m| m == "files/.trash/000009.pdf"),
-            "missing: {:?}", info.missing
+            "missing: {:?}",
+            info.missing
         );
         assert!(
             info.missing.iter().any(|m| m == "feedback.jsonl"),
-            "missing: {:?}", info.missing
+            "missing: {:?}",
+            info.missing
         );
         assert_eq!(info.missing_count, info.missing.len());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn manifest_reader_rejects_stream_past_cap() {
+        let mut lying = std::io::Cursor::new(vec![b'x'; 32]);
+        assert!(read_manifest_bytes_capped(&mut lying, 8).is_err());
+        let mut exact = std::io::Cursor::new(vec![b'x'; 8]);
+        assert_eq!(read_manifest_bytes_capped(&mut exact, 8).unwrap().len(), 8);
+        let mut small = std::io::Cursor::new(b"abc".to_vec());
+        assert_eq!(
+            read_manifest_bytes_capped(&mut small, 8).unwrap(),
+            b"abc".to_vec()
+        );
+    }
+
+    #[test]
+    fn verify_rejects_duplicate_manifest_path() {
+        let (base, lib, _conn) = setup("dupmanifest");
+        let data = b"some-bytes".to_vec();
+        let catalog_bytes = std::fs::read(lib.root().join("catalog.db")).unwrap();
+        let zip_path = base.join("dup.zip");
+        write_package_zip(
+            &zip_path,
+            &[
+                ("catalog.db".to_string(), catalog_bytes),
+                ("files/001 - a.txt".to_string(), data.clone()),
+            ],
+            serde_json::json!([
+                package_entry("a.txt", "files/001 - a.txt", &data, None, None),
+                package_entry("b.txt", "files/001 - a.txt", &data, None, None),
+            ]),
+        );
+        let report = verify_package(&zip_path);
+        assert!(!report.ok);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.contains("تکراری") && p.contains("files/001 - a.txt")),
+            "problems: {:?}",
+            report.problems
+        );
+        let dest = base.join("restored");
+        let err = restore_backup(&zip_path, &dest).unwrap_err();
+        assert!(err.contains("تکراری"), "err: {err}");
+        assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn catalog_with_rows(base: &Path, label: &str, insert_sql: &str) -> Vec<u8> {
+        let lib0 = Library::new(base.join(format!("craft-{label}")));
+        let conn0 = lib0.connect().unwrap();
+        if !insert_sql.is_empty() {
+            conn0.execute_batch(insert_sql).unwrap();
+        }
+        conn0
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        drop(conn0);
+        std::fs::read(lib0.db_path()).unwrap()
+    }
+
+    fn row_insert(id: i64, stored: &str, size: i64, sha: &str, available: i64) -> String {
+        format!(
+            "INSERT INTO files(id, stored_name, original_name, name_norm, size_bytes, \
+             sha256, imported_at, available) VALUES ({id}, '{stored}', 'note.txt', \
+             'note', {size}, '{sha}', '2026-01-01T00:00:00', {available});"
+        )
+    }
+
+    #[test]
+    fn catalog_manifest_cross_check_refuses_mismatches() {
+        let (base, _lib, _conn) = setup("catalogcross");
+        let data = b"note-body".to_vec();
+        let data_sha = sha256_hex(&data);
+        let other_sha = sha256_hex(b"other-body");
+        let size = data.len() as i64;
+
+        // Empty catalog carrying a plain-package-shaped manifest.
+        let empty_catalog = catalog_with_rows(&base, "empty", "");
+        let zip_empty = base.join("emptycat.zip");
+        write_package_zip(
+            &zip_empty,
+            &[
+                ("catalog.db".to_string(), empty_catalog),
+                ("files/001 - note.txt".to_string(), data.clone()),
+            ],
+            serde_json::json!([package_entry(
+                "note.txt",
+                "files/001 - note.txt",
+                &data,
+                None,
+                None
+            )]),
+        );
+        let report = verify_package(&zip_empty);
+        assert!(!report.ok);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.contains("در کاتالوگ نیست")),
+            "problems: {:?}",
+            report.problems
+        );
+        let dest_empty = base.join("restored-empty");
+        assert!(restore_backup(&zip_empty, &dest_empty).is_err());
+        assert!(!dest_empty.exists());
+
+        // Catalog row points at a stored name absent from the manifest.
+        let absent_catalog = catalog_with_rows(
+            &base,
+            "absent",
+            &row_insert(1, "000777.txt", size, &data_sha, 1),
+        );
+        let zip_absent = base.join("absent.zip");
+        write_package_zip(
+            &zip_absent,
+            &[
+                ("catalog.db".to_string(), absent_catalog),
+                ("files/000001.txt".to_string(), data.clone()),
+            ],
+            serde_json::json!([package_entry(
+                "note.txt",
+                "files/000001.txt",
+                &data,
+                None,
+                None
+            )]),
+        );
+        let report = verify_package(&zip_absent);
+        assert!(!report.ok);
+        assert!(
+            report.problems.iter().any(|p| p.contains("000777")),
+            "problems: {:?}",
+            report.problems
+        );
+
+        // Same stored name, different bytes in the manifest.
+        let drift_catalog = catalog_with_rows(
+            &base,
+            "drift",
+            &row_insert(1, "000001.txt", size, &other_sha, 1),
+        );
+        let zip_drift = base.join("drift.zip");
+        write_package_zip(
+            &zip_drift,
+            &[
+                ("catalog.db".to_string(), drift_catalog),
+                ("files/000001.txt".to_string(), data.clone()),
+            ],
+            serde_json::json!([package_entry(
+                "note.txt",
+                "files/000001.txt",
+                &data,
+                None,
+                None
+            )]),
+        );
+        let report = verify_package(&zip_drift);
+        assert!(!report.ok);
+        assert!(
+            report.problems.iter().any(|p| p.contains("نمی‌خواند")),
+            "problems: {:?}",
+            report.problems
+        );
+
+        // Two catalog claims for one stored name.
+        let dup_sql = format!(
+            "{}{}",
+            row_insert(1, "000001.txt", size, &data_sha, 1),
+            row_insert(2, "000001.txt", size, &data_sha, 1)
+        );
+        let dup_catalog = catalog_with_rows(&base, "dupstored", &dup_sql);
+        let zip_dup = base.join("dupstored.zip");
+        write_package_zip(
+            &zip_dup,
+            &[
+                ("catalog.db".to_string(), dup_catalog),
+                ("files/000001.txt".to_string(), data.clone()),
+            ],
+            serde_json::json!([package_entry(
+                "note.txt",
+                "files/000001.txt",
+                &data,
+                None,
+                None
+            )]),
+        );
+        let report = verify_package(&zip_dup);
+        assert!(!report.ok);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.contains("تکراری در کاتالوگ")),
+            "problems: {:?}",
+            report.problems
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn backup_with_unavailable_row_restores() {
+        let (base, _lib, _conn) = setup("catalogmissingrow");
+        let data = b"note-body".to_vec();
+        let data_sha = sha256_hex(&data);
+        let size = data.len() as i64;
+        let sql = format!(
+            "{}{}",
+            row_insert(1, "000001.txt", size, &data_sha, 1),
+            row_insert(2, "000002.txt", size, &data_sha, 0)
+        );
+        let catalog = catalog_with_rows(&base, "missingrow", &sql);
+        let zip_path = base.join("missingrow.zip");
+        write_package_zip(
+            &zip_path,
+            &[
+                ("catalog.db".to_string(), catalog),
+                ("files/000001.txt".to_string(), data.clone()),
+            ],
+            serde_json::json!([package_entry(
+                "note.txt",
+                "files/000001.txt",
+                &data,
+                None,
+                None
+            )]),
+        );
+        let report = verify_package(&zip_path);
+        assert!(report.ok, "problems: {:?}", report.problems);
+        let dest = base.join("restored");
+        assert_eq!(restore_backup(&zip_path, &dest).unwrap(), 1);
+        assert!(dest.join("catalog.db").is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn backup_reconciles_missing_file_before_snapshot() {
+        let (base, lib, conn) = setup("backupreconcile");
+        let files = lib.list_files(&conn).unwrap();
+        std::fs::remove_file(lib.root().join("files").join(&files[0].stored_name)).unwrap();
+        drop(conn);
+        let backup_path = base.join("backup.zip");
+        let info = backup_library(&lib, &backup_path).unwrap();
+        assert_eq!(info.count, files.len() - 1);
+        let report = verify_package(&backup_path);
+        assert!(report.ok, "problems: {:?}", report.problems);
+        let dest = base.join("restored");
+        assert_eq!(restore_backup(&backup_path, &dest).unwrap(), info.count);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn catalog_with_extra_database_object_is_refused() {
+        let (base, _lib, _conn) = setup("catalogtrigger");
+        let data = b"note-body".to_vec();
+        let data_sha = sha256_hex(&data);
+        let size = data.len() as i64;
+        let sql = format!(
+            "{}CREATE TRIGGER extra_check AFTER INSERT ON files BEGIN SELECT 1; END;",
+            row_insert(1, "000001.txt", size, &data_sha, 1)
+        );
+        let catalog = catalog_with_rows(&base, "trigger", &sql);
+        let zip_path = base.join("trigger.zip");
+        write_package_zip(
+            &zip_path,
+            &[
+                ("catalog.db".to_string(), catalog),
+                ("files/000001.txt".to_string(), data.clone()),
+            ],
+            serde_json::json!([package_entry(
+                "note.txt",
+                "files/000001.txt",
+                &data,
+                None,
+                None
+            )]),
+        );
+        let report = verify_package(&zip_path);
+        assert!(!report.ok);
+        assert!(
+            report.problems.iter().any(|p| p.contains("catalog.db")),
+            "problems: {:?}",
+            report.problems
+        );
+        let dest = base.join("restored");
+        assert!(restore_backup(&zip_path, &dest).is_err());
+        assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn catalog_with_mistyped_file_columns_is_refused() {
+        let (base, _lib, _conn) = setup("catalogtypes");
+        let data = b"note-body".to_vec();
+        let data_sha = sha256_hex(&data);
+        let sql = format!(
+            "INSERT INTO files(id, stored_name, original_name, name_norm, size_bytes, \
+             sha256, imported_at, available) VALUES (1, '000001.txt', 'note.txt', \
+             'note', 'bad', '{data_sha}', '2026-01-01T00:00:00', 1);"
+        );
+        let catalog = catalog_with_rows(&base, "types", &sql);
+        let zip_path = base.join("types.zip");
+        write_package_zip(
+            &zip_path,
+            &[
+                ("catalog.db".to_string(), catalog),
+                ("files/000001.txt".to_string(), data.clone()),
+            ],
+            serde_json::json!([package_entry(
+                "note.txt",
+                "files/000001.txt",
+                &data,
+                None,
+                None
+            )]),
+        );
+        let report = verify_package(&zip_path);
+        assert!(!report.ok);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.contains("catalog.db") && p.contains("نوع ستون")),
+            "problems: {:?}",
+            report.problems
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn corrupt_json_members_are_refused() {
+        let (base, lib, mut conn) = setup("badjson");
+        let files = lib.list_files(&conn).unwrap();
+        lib.delete_files(&mut conn, &[files[0].id]).unwrap();
+        std::fs::write(lib.root().join("feedback.jsonl"), "{\"x\":1}\n").unwrap();
+        drop(conn);
+        let backup_path = base.join("backup.zip");
+        backup_library(&lib, &backup_path).unwrap();
+        assert!(verify_package(&backup_path).ok);
+
+        let broken = base.join("broken.zip");
+        {
+            let src = std::fs::File::open(&backup_path).unwrap();
+            let mut archive = zip::ZipArchive::new(src).unwrap();
+            let out = std::fs::File::create(&broken).unwrap();
+            let mut writer = zip::ZipWriter::new(out);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i).unwrap();
+                let name = entry.name().to_string();
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).unwrap();
+                if name.starts_with("files/.trash_meta/") {
+                    data = b"not json".to_vec();
+                } else if name == "feedback.jsonl" {
+                    data = b"not json\n".to_vec();
+                }
+                writer.start_file(&name, options).unwrap();
+                writer.write_all(&data).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let report = verify_package(&broken);
+        assert!(!report.ok);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.contains("files/.trash_meta/")),
+            "problems: {:?}",
+            report.problems
+        );
+        assert!(
+            report.problems.iter().any(|p| p.contains("feedback.jsonl")),
+            "problems: {:?}",
+            report.problems
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn claim_failure_classification() {
+        assert!(matches!(
+            claim_failure(true, "occupied".to_string()),
+            ClaimFailure::AlreadyExists
+        ));
+        match claim_failure(false, "boom".to_string()) {
+            ClaimFailure::Other(error) => assert_eq!(error, "boom"),
+            ClaimFailure::AlreadyExists => panic!("expected an other failure"),
+        }
+    }
+
+    #[test]
+    fn claim_onto_existing_destination_refuses_overwrite() {
+        let base =
+            std::env::temp_dir().join(format!("darspack-claimtest-{}", unique_temp_suffix()));
+        std::fs::create_dir_all(&base).unwrap();
+        let src = base.join("source.tmp");
+        let dest = base.join("dest.bin");
+        std::fs::write(&src, b"new-bytes").unwrap();
+        std::fs::write(&dest, b"sentinel").unwrap();
+        let result = claim_move_package(&src, &dest);
+        assert!(matches!(result, Err(ClaimFailure::AlreadyExists)));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"sentinel");
+        assert!(src.is_file());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn package_import_detects_subject_from_text_body() {
+        let (base, _lib, _conn) = setup("pkgdetect");
+        let lib2 = Library::new(base.join("library2"));
+        let mut conn2 = lib2.connect().unwrap();
+        let data = "علوم تجربی فصل ۳ — مقدمه. در این فصل علوم تجربی درباره‌ی گیاهان صحبت می‌کند. علوم تجربی فصل ۳"
+            .as_bytes()
+            .to_vec();
+        let zip_path = base.join("detect.zip");
+        write_package_zip(
+            &zip_path,
+            &[("files/001 - note.txt".to_string(), data.clone())],
+            serde_json::json!([package_entry(
+                "note.txt",
+                "files/001 - note.txt",
+                &data,
+                None,
+                None
+            )]),
+        );
+        let report =
+            import_package(&mut conn2, &lib2.root().join("files"), &zip_path, true).unwrap();
+        assert!(report.failed.is_empty(), "failed: {:?}", report.failed);
+        assert_eq!(report.imported.len(), 1);
+        assert_eq!(report.imported[0].subject.as_deref(), Some("علوم تجربی"));
+        assert_eq!(report.imported[0].chapter, Some(3));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn insert_conflict_classification() {
+        assert!(insert_conflict_is_pk(
+            "خطا در بسته: UNIQUE constraint failed: files.id"
+        ));
+        assert!(!insert_conflict_is_pk(
+            "UNIQUE constraint failed: subjects.name"
+        ));
+        assert!(!insert_conflict_is_pk("database is locked"));
+    }
+
+    #[test]
+    fn tracked_cleanup_leaves_foreign_content() {
+        let base =
+            std::env::temp_dir().join(format!("darspack-cleanuptest-{}", unique_temp_suffix()));
+        let dir = base.join("tracked");
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let tracked_file = sub.join("mine.txt");
+        std::fs::write(&tracked_file, b"mine").unwrap();
+        let foreign = dir.join("foreign.txt");
+        std::fs::write(&foreign, b"keep").unwrap();
+        let created = vec![dir.clone(), sub.clone(), tracked_file.clone()];
+        cleanup_tracked(&created);
+        assert!(!tracked_file.exists());
+        assert!(!sub.exists());
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"keep");
+        assert!(dir.is_dir());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_component_below_destination_is_refused() {
+        let base = std::env::temp_dir().join(format!("darspack-linktest-{}", unique_temp_suffix()));
+        let dest = base.join("dest");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dest.join("files")).unwrap();
+        assert!(reject_symlink_components(&dest, &dest.join("files").join(".trash")).is_err());
+        let plain = base.join("plain");
+        std::fs::create_dir_all(plain.join("files")).unwrap();
+        assert!(reject_symlink_components(&plain, &plain.join("files")).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn manifest_version_and_problem_cap_helpers() {
+        assert!(manifest_version_problem(&serde_json::json!({"version": 1})).is_none());
+        assert!(manifest_version_problem(&serde_json::json!({"version": 2})).is_some());
+        assert!(manifest_version_problem(&serde_json::json!({})).is_some());
+        assert!(manifest_version_problem(&serde_json::json!({"version": "1"})).is_some());
+
+        let mut problems: Vec<String> = (0..600).map(|i| format!("p{i}")).collect();
+        cap_problems(&mut problems);
+        assert_eq!(problems.len(), MAX_VERIFY_PROBLEMS + 1);
+        assert_eq!(problems[0], "p0");
+        assert!(problems.last().unwrap().contains("100"));
+    }
+
+    #[test]
+    fn case_folded_duplicate_members_are_refused() {
+        let (base, _lib, _conn) = setup("foldeddup");
+        let data = b"some-bytes".to_vec();
+        let zip_path = base.join("folded.zip");
+        write_package_zip(
+            &zip_path,
+            &[
+                ("files/A.txt".to_string(), data.clone()),
+                ("files/a.txt".to_string(), data.clone()),
+            ],
+            serde_json::json!([package_entry("a.txt", "files/A.txt", &data, None, None)]),
+        );
+        let report = verify_package(&zip_path);
+        assert!(!report.ok);
+        assert!(
+            report.problems.iter().any(|p| p.contains("تکراری")),
+            "problems: {:?}",
+            report.problems
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn id_chunks_dedupe_and_bound_each_chunk() {
+        assert_eq!(
+            id_chunks(&[1, 2, 2, 3, 1, 4], 2),
+            vec![vec![1, 2], vec![3, 4]]
+        );
+        assert!(id_chunks(&[], 4).is_empty());
+        let many: Vec<i64> = (0..33_005).map(|i| i % 33_000).collect();
+        let chunks = id_chunks(&many, 1000);
+        assert!(chunks.iter().all(|chunk| chunk.len() <= 1000));
+        assert_eq!(
+            chunks.iter().map(|chunk| chunk.len()).sum::<usize>(),
+            33_000
+        );
+    }
+
+    #[test]
+    fn rows_dedupe_by_stored_name_keeps_first() {
+        fn row(id: i64, stored: &str) -> FetchRow {
+            FetchRow {
+                id,
+                entry: ManifestEntry::default(),
+                stored_name: stored.to_string(),
+            }
+        }
+        let deduped = dedupe_rows_by_stored_name(vec![
+            row(1, "000001.txt"),
+            row(2, "000001.txt"),
+            row(3, "000002.txt"),
+            row(4, ""),
+            row(5, ""),
+        ]);
+        let ids: Vec<i64> = deduped.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![1, 3, 4, 5]);
+    }
+
+    #[test]
+    fn import_member_cap_matches_restore_ceiling() {
+        assert_eq!(import_member_cap(5), 5);
+        assert_eq!(
+            import_member_cap(MAX_RESTORED_MEMBER_BYTES + 1),
+            MAX_RESTORED_MEMBER_BYTES
+        );
+    }
+
+    #[test]
+    fn creation_ceilings_refuse_unrestorable_sizes() {
+        let small = vec![("files/a.txt".to_string(), 5u64)];
+        assert!(creation_ceiling_error(&small).is_none());
+        let at_catalog_cap = vec![("catalog.db".to_string(), MAX_CATALOG_BYTES)];
+        assert!(creation_ceiling_error(&at_catalog_cap).is_none());
+        let big_member = vec![("files/a.txt".to_string(), MAX_RESTORED_MEMBER_BYTES + 1)];
+        assert!(creation_ceiling_error(&big_member).is_some());
+        let big_catalog = vec![("catalog.db".to_string(), MAX_CATALOG_BYTES + 1)];
+        assert!(creation_ceiling_error(&big_catalog).is_some());
+        let big_feedback = vec![("feedback.jsonl".to_string(), MAX_FEEDBACK_BYTES + 1)];
+        assert!(creation_ceiling_error(&big_feedback).is_some());
+        let many_at_cap = (0..33)
+            .map(|i| (format!("files/{i}"), MAX_RESTORED_MEMBER_BYTES))
+            .collect::<Vec<_>>();
+        let total_error = creation_ceiling_error(&many_at_cap).unwrap();
+        assert!(total_error.contains("قابل بازیابی نخواهد بود"));
+        let too_many = (0..MAX_PACKAGE_MEMBERS + 1)
+            .map(|i| (format!("files/{i}"), 1u64))
+            .collect::<Vec<_>>();
+        assert!(creation_ceiling_error(&too_many).is_some());
+    }
+
+    #[test]
+    fn import_package_repairs_missing_file_row() {
+        let (base, lib, conn) = setup("importrepair");
+        let files = lib.list_files(&conn).unwrap();
+        let ids: Vec<i64> = files.iter().map(|f| f.id).collect();
+        let zip_path = base.join("pkg.zip");
+        export_package(
+            &conn,
+            &lib.root().join("files"),
+            &ids,
+            &zip_path,
+            false,
+            false,
+        )
+        .unwrap();
+        let lib2 = Library::new(base.join("library2"));
+        let mut conn2 = lib2.connect().unwrap();
+        let first =
+            import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false).unwrap();
+        assert!(first.failed.is_empty());
+        let target: i64 = conn2
+            .query_row(
+                "SELECT id FROM files GROUP BY sha256 HAVING COUNT(*) = 1 ORDER BY id LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let stored: String = conn2
+            .query_row(
+                "SELECT stored_name FROM files WHERE id = ?1",
+                params![target],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let path = lib2.root().join("files").join(&stored);
+        std::fs::remove_file(&path).unwrap();
+        conn2
+            .execute(
+                "UPDATE files SET available = 0 WHERE id = ?1",
+                params![target],
+            )
+            .unwrap();
+        let before: i64 = conn2
+            .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
+            .unwrap();
+        let second =
+            import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false).unwrap();
+        assert!(second.failed.is_empty(), "failed: {:?}", second.failed);
+        assert!(path.is_file());
+        let after: i64 = conn2
+            .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(before, after);
+        let available: i64 = conn2
+            .query_row(
+                "SELECT available FROM files WHERE id = ?1",
+                params![target],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(available, 1);
+        assert!(second.imported.iter().any(|s| s.file_id == target));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_package_skips_same_hash_placeholder_as_duplicate() {
+        let (base, _lib, _conn) = setup("pkgplaceholder");
+        let data = b"placeholder-body".to_vec();
+        let sha = sha256_hex(&data);
+        let zip_path = base.join("pkg.zip");
+        write_package_zip(
+            &zip_path,
+            &[("files/000001.txt".to_string(), data.clone())],
+            serde_json::json!([package_entry(
+                "note.txt",
+                "files/000001.txt",
+                &data,
+                None,
+                None
+            )]),
+        );
+        let lib2 = Library::new(base.join("library2"));
+        let mut conn2 = lib2.connect().unwrap();
+        conn2
+            .execute(
+                "INSERT INTO files(id, stored_name, original_name, name_norm, \
+                 size_bytes, sha256, imported_at, available) \
+                 VALUES (1, '', 'inflight.txt', 'inflight.txt', ?1, ?2, \
+                 '2026-01-01T00:00:00', 0)",
+                params![data.len() as i64, sha],
+            )
+            .unwrap();
+        std::fs::create_dir_all(lib2.root().join("files")).unwrap();
+        let report =
+            import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false).unwrap();
+        assert!(report.imported.is_empty());
+        assert_eq!(report.skipped.len(), 1);
+        assert_eq!(report.skipped[0].duplicate_of, "inflight.txt");
+        let count: i64 = conn2
+            .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn verify_rejects_extreme_compression_ratio() {
+        let (base, _lib, _conn) = setup("ratio");
+        let zip_path = base.join("bomb.zip");
+        let out = std::fs::File::create(&zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(out);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let data = vec![0u8; RATIO_CHECK_MIN_BYTES as usize + 1024 * 1024];
+        writer.start_file("files/000001.txt", options).unwrap();
+        writer.write_all(&data).unwrap();
+        writer.finish().unwrap();
+        let report = verify_package(&zip_path);
+        assert!(!report.ok);
+        assert!(
+            report.problems.iter().any(|p| p.contains("نسبت فشرده‌سازی")),
+            "problems: {:?}",
+            report.problems
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_declared_member_past_restore_ceiling_fails() {
+        let (base, _lib, _conn) = setup("importcap");
+        let lib2 = Library::new(base.join("library2"));
+        let mut conn2 = lib2.connect().unwrap();
+        let data = b"note-body".to_vec();
+        let zip_path = base.join("cap.zip");
+        write_package_zip(
+            &zip_path,
+            &[("files/001 - note.txt".to_string(), data.clone())],
+            serde_json::json!([package_entry(
+                "note.txt",
+                "files/001 - note.txt",
+                &data,
+                None,
+                Some(MAX_RESTORED_MEMBER_BYTES as i64 + 1)
+            )]),
+        );
+        let report =
+            import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false).unwrap();
+        assert_eq!(report.failed, vec!["note.txt".to_string()]);
+        assert!(report.imported.is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

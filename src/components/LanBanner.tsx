@@ -2,7 +2,7 @@
 // banner, so the app shell does not re-render every second while
 // sharing is on. The one-second timer runs only while an expiry is
 // armed.
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Icon from './Icon';
 import { formatRemaining } from '../lib/format';
 import type { Strings } from '../i18n';
@@ -15,6 +15,7 @@ export default function LanBanner({
   busy,
   onView,
   onStop,
+  onExpire,
 }: {
   t: Strings;
   fa: boolean;
@@ -23,8 +24,13 @@ export default function LanBanner({
   busy: boolean;
   onView: () => void;
   onStop: () => void;
+  /** Called once when the displayed countdown reaches zero. */
+  onExpire?: () => void;
 }) {
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+  const onExpireRef = useRef(onExpire);
+  onExpireRef.current = onExpire;
+  const firedForExpiryRef = useRef<number | null>(null);
 
   // One-second tick so the auto-off countdown visibly counts.
   useEffect(() => {
@@ -35,6 +41,16 @@ export default function LanBanner({
     );
     return () => window.clearInterval(id);
   }, [expiresAt, autoStop]);
+
+  // Refresh status as soon as the countdown reaches zero instead of
+  // waiting for the next shell poll tick.
+  useEffect(() => {
+    if (expiresAt == null || !autoStop || !onExpireRef.current) return;
+    const current = Math.floor(Date.now() / 1000);
+    if (current < expiresAt || firedForExpiryRef.current === expiresAt) return;
+    firedForExpiryRef.current = expiresAt;
+    onExpireRef.current();
+  }, [nowSec, expiresAt, autoStop]);
 
   return (
     <div className="lan-banner" role="status">

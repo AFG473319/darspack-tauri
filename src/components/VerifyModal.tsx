@@ -43,12 +43,15 @@ export default function VerifyModal({
                 {t.verifyProblems}
               </div>
               <ul className="verify-list">
-                {report.problems.map((problem, i) => (
+                {report.problems.slice(0, 20).map((problem, i) => (
                   <li key={i} dir="auto">
                     {problem}
                   </li>
                 ))}
               </ul>
+              {report.problems.length > 20 && (
+                <p>+{report.problems.length - 20} {t.moreItems}</p>
+              )}
             </div>
           )}
         </div>

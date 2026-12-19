@@ -108,7 +108,11 @@ mod tests {
 
     #[test]
     fn exact_duplicates_flag_each_other() {
-        let rows = vec![row(1, "aa", "کاربرگ"), row(2, "aa", "کاربرگ"), row(3, "bb", "جزوه")];
+        let rows = vec![
+            row(1, "aa", "کاربرگ"),
+            row(2, "aa", "کاربرگ"),
+            row(3, "bb", "جزوه"),
+        ];
         let issues = compute_issues(&rows);
         assert_eq!(issues[&1].duplicate_ids, vec![2]);
         assert_eq!(issues[&2].duplicate_ids, vec![1]);
@@ -149,7 +153,10 @@ mod tests {
 
     #[test]
     fn same_name_different_content_is_a_conflict() {
-        let rows = vec![row(1, "aa", "نمونه سوال ریاضی"), row(2, "bb", "نمونه سوال ریاضی")];
+        let rows = vec![
+            row(1, "aa", "نمونه سوال ریاضی"),
+            row(2, "bb", "نمونه سوال ریاضی"),
+        ];
         let issues = compute_issues(&rows);
         assert_eq!(issues[&1].conflict_ids, vec![2]);
         assert_eq!(issues[&2].conflict_ids, vec![1]);

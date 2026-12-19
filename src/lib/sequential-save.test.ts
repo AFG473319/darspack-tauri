@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { bulkMetaPayload, runSequentially, unappliedIds } from './sequential-save';
-import type { LibraryFile } from './types';
+import {
+  applyBulkPatch,
+  bulkMetaPayload,
+  runSequentially,
+  unappliedIds,
+} from './sequential-save';
+import type { LibraryFile, UpdateFileMetaPayload } from './types';
 
 function makeFile(patch: Partial<LibraryFile> = {}): LibraryFile {
   return {
@@ -100,6 +105,76 @@ describe('bulkMetaPayload', () => {
     const payload = bulkMetaPayload(fresh, {});
     payload.tags.push('x');
     expect(fresh.tags).toEqual(['old']);
+  });
+});
+
+describe('applyBulkPatch', () => {
+  it('loads the catalog exactly once for the whole batch', async () => {
+    let loads = 0;
+    const saved: UpdateFileMetaPayload[] = [];
+    const batch = [makeFile({ id: 1 }), makeFile({ id: 2 }), makeFile({ id: 3 })];
+    const failures = await applyBulkPatch(
+      [1, 2, 3],
+      { chapter: 9 },
+      async () => {
+        loads += 1;
+        return batch;
+      },
+      async (payload) => {
+        saved.push(payload);
+      },
+    );
+    expect(loads).toBe(1);
+    expect(failures).toEqual([]);
+    expect(saved.map((p) => p.fileId)).toEqual([1, 2, 3]);
+    expect(saved.every((p) => p.chapter === 9)).toBe(true);
+  });
+
+  it('fails only the id missing from the snapshot', async () => {
+    const saved: number[] = [];
+    const batch = [makeFile({ id: 7 }), makeFile({ id: 8 })];
+    const failures = await applyBulkPatch(
+      [7, 99, 8],
+      { chapter: 1 },
+      async () => batch,
+      async (payload) => {
+        saved.push(payload.fileId);
+      },
+    );
+    expect(saved).toEqual([7, 8]);
+    expect(failures).toEqual([{ id: 99, name: '#99', message: '#99' }]);
+  });
+
+  it('merges into the snapshot taken at apply time, not an older record', async () => {
+    const fresh = makeFile({ id: 7, note: 'edited elsewhere', tags: ['new'] });
+    const saved: UpdateFileMetaPayload[] = [];
+    const failures = await applyBulkPatch(
+      [7],
+      { subjectName: 'فیزیک' },
+      async () => [fresh],
+      async (payload) => {
+        saved.push(payload);
+      },
+    );
+    expect(failures).toEqual([]);
+    expect(saved[0]?.subjectName).toBe('فیزیک');
+    expect(saved[0]?.note).toBe('edited elsewhere');
+    expect(saved[0]?.tags).toEqual(['new']);
+  });
+
+  it('reports every id when the batch load itself fails', async () => {
+    const failures = await applyBulkPatch(
+      [1, 2],
+      { chapter: 1 },
+      async () => {
+        throw new Error('catalog locked');
+      },
+      async () => undefined,
+    );
+    expect(failures).toEqual([
+      { id: 1, name: '#1', message: 'catalog locked' },
+      { id: 2, name: '#2', message: 'catalog locked' },
+    ]);
   });
 });
 

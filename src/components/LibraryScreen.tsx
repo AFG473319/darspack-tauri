@@ -1,6 +1,6 @@
 // The library: header, ledger strip, search + filters, the file list,
 // selection dock, context menu, and the detail inspector.
-import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import Icon from './Icon';
 import FileRow from './FileRow';
@@ -13,7 +13,11 @@ import { KINDS } from '../theme';
 import { persianDigits } from '../lib/normalize';
 import { formatCount, formatSize } from '../lib/format';
 import { buildSearchIndex, filterPreparedFiles } from '../lib/search';
-import { duplicateSelectionIds } from '../lib/selection';
+import {
+  checkedNotShownCount,
+  duplicateSelectionIds,
+} from '../lib/selection';
+import { detailNavigationAllowed } from '../lib/detail-guard';
 import type { Strings } from '../i18n';
 import type {
   LibraryFile,
@@ -48,13 +52,14 @@ export default function LibraryScreen({
   onExportBackup,
   onExportPackage,
   onNavigate,
-  query,
-  setQuery,
+  resetKey = 0,
   sortKey,
   setSortKey,
   onDropFiles,
   nativeDragOver = false,
   busy = false,
+  focusSearch = false,
+  onSearchFocused,
 }: {
   t: Strings;
   fa: boolean;
@@ -77,22 +82,28 @@ export default function LibraryScreen({
   onExportBackup: () => void;
   onExportPackage: (ids: number[]) => Promise<boolean>;
   onNavigate: (v: ViewId) => void;
-  query: string;
-  setQuery: (q: string) => void;
+  /** Bumped when a different library is opened; clears the local search text. */
+  resetKey?: number;
   sortKey: SortKey;
   setSortKey: (s: SortKey) => void;
   onDropFiles: (files: File[]) => Promise<void>;
   nativeDragOver?: boolean;
   /** A package/import operation is running; its triggers stay disabled. */
   busy?: boolean;
+  /** Focus the search box on mount/change, after the view transition. */
+  focusSearch?: boolean;
+  onSearchFocused?: () => void;
 }) {
   const { kindColors } = useTheme();
+  const [query, setQuery] = useState('');
+  const resetKeyRef = useRef(resetKey);
   const [kindFilter, setKindFilter] = useState<string>('all');
   const [subjectFilter, setSubjectFilter] = useState<string>('all');
   const [checked, setChecked] = useState<Set<number>>(() => new Set());
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [dragOver, setDragOver] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const [confirmDockDelete, setConfirmDockDelete] = useState(false);
   const dockTimer = useRef<number | undefined>(undefined);
   const [confirmMenuDelete, setConfirmMenuDelete] = useState(false);
@@ -106,6 +117,12 @@ export default function LibraryScreen({
   }, []);
 
   useEffect(() => {
+    if (resetKeyRef.current === resetKey) return;
+    resetKeyRef.current = resetKey;
+    setQuery('');
+  }, [resetKey]);
+
+  useEffect(() => {
     setConfirmMenuDelete(false);
     if (menuDeleteTimer.current) window.clearTimeout(menuDeleteTimer.current);
   }, [menu]);
@@ -114,6 +131,15 @@ export default function LibraryScreen({
     setConfirmDockDelete(false);
     if (dockTimer.current) window.clearTimeout(dockTimer.current);
   }, [checked]);
+
+  useEffect(() => {
+    if (!focusSearch) return;
+    const input = searchInputRef.current;
+    if (!input) return;
+    input.focus();
+    input.select();
+    onSearchFocused?.();
+  }, [focusSearch, onSearchFocused]);
 
   useEffect(() => {
     setVisibleCount(PAGE_SIZE);
@@ -172,31 +198,53 @@ export default function LibraryScreen({
     return sorted;
   }, [searchIndex, view, kindFilter, subjectFilter, debouncedQuery, sortKey, fa]);
 
-  // Selection is scoped to the rows the current filters show, so dock
-  // actions can never act on hidden files after a filter change.
+  // Selection survives filter and page changes; only ids that no longer
+  // exist in the loaded library are dropped. The dock reports how many
+  // checked files are outside the rows currently shown.
   useEffect(() => {
-    const visibleIds = new Set(filtered.map((f) => f.id));
+    const knownIds = new Set(files.map((f) => f.id));
     setChecked((prev) => {
       let changed = false;
       const next = new Set<number>();
       for (const id of prev) {
-        if (visibleIds.has(id)) next.add(id);
+        if (knownIds.has(id)) next.add(id);
         else changed = true;
       }
       return changed ? next : prev;
     });
-  }, [filtered]);
+  }, [files]);
 
   const visible = filtered.slice(0, visibleCount);
+  const notShownCount = checkedNotShownCount(
+    checked,
+    visible.map((f) => f.id),
+  );
+  const selectionText =
+    notShownCount > 0
+      ? `${formatCount(checked.size, fa)} ${t.selected} (${formatCount(
+          notShownCount,
+          fa,
+        )} ${t.notShown})`
+      : `${formatCount(checked.size, fa)} ${t.selected}`;
 
-  const toggleCheck = (id: number): void => {
+  // Opening another file replaces the pane content, so it passes
+  // through the pane's discard guard like every other navigation.
+  const openDetail = useCallback(
+    (file: LibraryFile): void => {
+      if (detailFile && file.id !== detailFile.id && !detailNavigationAllowed()) return;
+      onOpenFile(file);
+    },
+    [detailFile, onOpenFile],
+  );
+
+  const toggleCheck = useCallback((id: number): void => {
     setChecked((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
-  };
+  }, []);
 
   const uncheck = (ids: number[]): void => {
     setChecked((prev) => {
@@ -224,12 +272,12 @@ export default function LibraryScreen({
     if (ok) setChecked(new Set());
   };
 
-  const openMenu = (file: LibraryFile, e: ReactMouseEvent): void => {
+  const openMenu = useCallback((file: LibraryFile, e: ReactMouseEvent): void => {
     e.preventDefault();
     const x = Math.min(e.clientX, window.innerWidth - 260);
     const y = Math.min(e.clientY, window.innerHeight - 290);
     setMenu({ x: Math.max(8, x), y: Math.max(8, y), fileId: file.id });
-  };
+  }, []);
 
   const menuFile = menu ? files.find((f) => f.id === menu.fileId) ?? null : null;
 
@@ -322,7 +370,12 @@ export default function LibraryScreen({
           <StatCard label={t.totalSubjects}>
             {formatCount(summary.subjects.length, fa)}
           </StatCard>
-          <StatCard label={t.navUnclassified} onClick={() => onNavigate('unclassified')}>
+          <StatCard
+            label={t.navUnclassified}
+            onClick={() => {
+              if (detailNavigationAllowed()) onNavigate('unclassified');
+            }}
+          >
             {formatCount(summary.unclassified, fa)}
           </StatCard>
           <StatCard label={t.wastedBytes}>
@@ -336,6 +389,7 @@ export default function LibraryScreen({
           <div className="search-box">
             <Icon name="search" size={17} />
             <input
+              ref={searchInputRef}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder={t.searchPlaceholder}
@@ -432,7 +486,7 @@ export default function LibraryScreen({
                 checked={checked.has(file.id)}
                 active={detailFile?.id === file.id}
                 onToggleCheck={toggleCheck}
-                onOpen={onOpenFile}
+                onOpen={openDetail}
                 onOpenExternal={onOpenFileExternal}
                 onContextMenu={openMenu}
               />
@@ -466,9 +520,7 @@ export default function LibraryScreen({
             exit={{ y: 16, opacity: 0 }}
             transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
           >
-            <span className="dock-count">
-              {formatCount(checked.size, fa)} {t.selected}
-            </span>
+            <span className="dock-count">{selectionText}</span>
             <button type="button" className="dock-btn" onClick={selectDuplicates}>
               <Icon name="copy" size={15} />
               {t.selectDuplicates}
@@ -485,6 +537,7 @@ export default function LibraryScreen({
             <button
               type="button"
               className="dock-btn"
+              disabled={busy}
               onClick={() => onBulkEdit([...checked])}
             >
               <Icon name="grid" size={15} />
@@ -493,10 +546,17 @@ export default function LibraryScreen({
             <button
               type="button"
               className={`dock-btn danger${confirmDockDelete ? ' armed' : ''}`}
+              disabled={busy}
               onClick={() => void handleDockDelete()}
             >
               <Icon name="trash-2" size={15} />
-              {confirmDockDelete ? `${t.confirmAction} ${t.deleteToTrash}` : t.deleteToTrash}
+              {confirmDockDelete
+                ? `${t.confirmAction} ${t.deleteToTrash}${
+                    notShownCount > 0
+                      ? ` (${formatCount(notShownCount, fa)} ${t.notShown})`
+                      : ''
+                  }`
+                : t.deleteToTrash}
             </button>
             <button
               type="button"
@@ -554,7 +614,7 @@ export default function LibraryScreen({
               type="button"
               role="menuitem" className="ctx-item"
               onClick={() => {
-                onOpenFile(menuFile);
+                openDetail(menuFile);
                 setMenu(null);
               }}
             >
@@ -576,10 +636,12 @@ export default function LibraryScreen({
               type="button"
               role="menuitem" className="ctx-item"
               onClick={() => {
-                const visibleIds = new Set(filtered.map((f) => f.id));
-                setChecked(
-                  new Set(menuFile.issue.duplicateIds.filter((id) => visibleIds.has(id))),
-                );
+                const duplicateIds = menuFile.issue.duplicateIds;
+                if (duplicateIds.length === 0) {
+                  onNotify(t.noResults);
+                } else {
+                  setChecked(new Set(duplicateIds));
+                }
                 setMenu(null);
               }}
             >

@@ -103,9 +103,7 @@ pub(crate) const NUMBER_WORDS: [(&str, i64); 23] = [
 const GRADES: [&str; 3] = ["نهم", "هشتم", "هفتم"];
 const MAX_CHAPTER: i64 = 40;
 
-const CAMERA_PREFIXES: [&str; 7] = [
-    "img", "dsc", "scan", "photo", "screenshot", "vid", "doc",
-];
+const CAMERA_PREFIXES: [&str; 7] = ["img", "dsc", "scan", "photo", "screenshot", "vid", "doc"];
 
 #[derive(Debug, Clone, Default)]
 pub struct Suggestion {
@@ -144,12 +142,15 @@ pub fn has_phrase(haystack: &str, phrase: &str) -> bool {
     let mut from = 0;
     while let Some(rel) = haystack[from..].find(phrase) {
         let idx = from + rel;
-        let before_ok = haystack[..idx].chars().last().map_or(true, |c| !is_word_char(c));
+        let before_ok = haystack[..idx]
+            .chars()
+            .last()
+            .is_none_or(|c| !is_word_char(c));
         let after_idx = idx + phrase.len();
         let after_ok = haystack[after_idx..]
             .chars()
             .next()
-            .map_or(true, |c| !is_word_char(c));
+            .is_none_or(|c| !is_word_char(c));
         if before_ok && after_ok {
             return true;
         }
@@ -167,12 +168,15 @@ pub(crate) fn find_phrase_positions(haystack: &str, phrase: &str) -> Vec<(usize,
     let mut from = 0;
     while let Some(rel) = haystack[from..].find(phrase) {
         let idx = from + rel;
-        let before_ok = haystack[..idx].chars().last().map_or(true, |c| !is_word_char(c));
+        let before_ok = haystack[..idx]
+            .chars()
+            .last()
+            .is_none_or(|c| !is_word_char(c));
         let after_idx = idx + phrase.len();
         let after_ok = haystack[after_idx..]
             .chars()
             .next()
-            .map_or(true, |c| !is_word_char(c));
+            .is_none_or(|c| !is_word_char(c));
         if before_ok && after_ok {
             out.push((idx, after_idx));
         }
@@ -192,9 +196,11 @@ fn scan_digit_numbers(key: &str, label: &str) -> Vec<i64> {
     let mut out = Vec::new();
     let mut from = 0;
     while from < key.len() {
-        let Some(rel) = key[from..].find(label) else { break };
+        let Some(rel) = key[from..].find(label) else {
+            break;
+        };
         let pos = from + rel;
-        let before_ok = key[..pos].chars().last().map_or(true, |c| !is_word_char(c));
+        let before_ok = key[..pos].chars().last().is_none_or(|c| !is_word_char(c));
         if before_ok {
             let after = key[pos + label.len()..].trim_start_matches(' ');
             let digits_len = after.chars().take_while(|c| c.is_ascii_digit()).count();
@@ -237,7 +243,11 @@ pub(crate) fn parse_number(key: &str, label: &str) -> Option<i64> {
 pub fn active_subjects(library_names: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for name in library_names.iter().map(|s| s.as_str()).chain(DEFAULT_SUBJECTS.iter().copied()) {
+    for name in library_names
+        .iter()
+        .map(|s| s.as_str())
+        .chain(DEFAULT_SUBJECTS.iter().copied())
+    {
         let key = match_key(name);
         if key.is_empty() || !seen.insert(key) {
             continue;
@@ -337,7 +347,7 @@ pub fn load_learned_hints(
     }
     let mut out = HashMap::new();
     for (token, mut entries) in tallies {
-        entries.sort_by(|a, b| b.1.cmp(&a.1));
+        entries.sort_by_key(|a| std::cmp::Reverse(a.1));
         if let Some(top) = entries.first() {
             let runner_up = entries.get(1).map(|e| e.1).unwrap_or(0);
             let lead = top.1 - runner_up;
@@ -488,13 +498,19 @@ mod tests {
         let mut learned = HashMap::new();
         learned.insert(
             "شیمی".to_string(),
-            LearnedHint { subject: "شیمی".to_string(), hits: 2 },
+            LearnedHint {
+                subject: "شیمی".to_string(),
+                hits: 2,
+            },
         );
         // «شیمی» is itself a default subject, so use a token the fixed
         // list misses: the hint subject here stands in for a custom one.
         learned.insert(
             "ازمونک".to_string(),
-            LearnedHint { subject: "مطالعات اجتماعی".to_string(), hits: 2 },
+            LearnedHint {
+                subject: "مطالعات اجتماعی".to_string(),
+                hits: 2,
+            },
         );
         let s = suggest_from_filename("جزوه ازمونک", &defaults(), &learned);
         assert_eq!(s.subject.as_deref(), Some("مطالعات اجتماعی"));
@@ -513,10 +529,7 @@ mod tests {
 
     #[test]
     fn vote_tokens_bounds_tokens_per_filename() {
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-votebounds-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("darspack-votebounds-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut conn = crate::core::db::connect(&dir.join("catalog.db")).unwrap();

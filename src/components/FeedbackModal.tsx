@@ -168,12 +168,18 @@ export default function FeedbackModal({
         contact,
         sentAt: new Date().toISOString().slice(0, 19),
       });
-      // Cancel any pending draft save first so it cannot recreate the
-      // draft that is about to be cleared.
-      cancelTimer();
-      await api.clearFeedbackDraft();
+      // Mark the feedback submitted before clearing the draft, so a
+      // pending draft flush can never recreate it; a failed clear
+      // changes nothing about the submitted feedback.
       submittedRef.current = true;
       dirtyRef.current = false;
+      cancelTimer();
+      try {
+        await api.clearFeedbackDraft();
+      } catch {
+        // The submitted feedback stands; a leftover draft is cleared
+        // by the next successful submit.
+      }
       onDone(result.message);
       onClose();
     } catch (e) {
@@ -203,6 +209,7 @@ export default function FeedbackModal({
               <p>{error}</p>
             </div>
           )}
+          <fieldset disabled={saving}>
           <div className="bulk-fields">
             <div className="bulk-field">
               <span className="field-label">{t.feedbackRating}</span>
@@ -213,7 +220,8 @@ export default function FeedbackModal({
                     type="button"
                     className={`star-btn ${n <= rating ? 'on' : ''}`}
                     onClick={() => editRating(n)}
-                    aria-label={`${n}`}
+                    aria-label={`${t.feedbackRating}: ${n} / 5`}
+                    aria-pressed={rating === n}
                   >
                     <Icon name="star" size={24} />
                   </motion.button>
@@ -239,6 +247,7 @@ export default function FeedbackModal({
               <input value={contact} onChange={(e) => editContact(e.target.value)} dir="auto" />
             </label>
           </div>
+          </fieldset>
         </div>
         <div className="modal-foot">
           <button type="button" className="btn btn-ghost" onClick={closeModal} disabled={saving}>{t.later}</button>

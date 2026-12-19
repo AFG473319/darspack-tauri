@@ -1,8 +1,9 @@
 // Small shared widgets: stat figures, kind tiles/badges, flag pills, dialogs.
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useRef, type CSSProperties, type ReactNode } from 'react';
 import { motion } from 'motion/react';
 import Icon from './Icon';
 import { useTheme } from '../lib/theme-context';
+import { useKeyLayer } from '../lib/key-layers';
 import type { Strings } from '../i18n';
 import type { FileKind, LibraryFile } from '../lib/types';
 
@@ -81,18 +82,13 @@ export function MissingBadge({ t }: { t: Strings }) {
   );
 }
 
-// Open dialog ids, in mount order. Only the topmost dialog answers
-// Escape, so stacked dialogs close one layer at a time.
-const modalStack: number[] = [];
-let modalSeq = 0;
-
 /**
  * Shared dialog shell: backdrop, panel, focus handling, and a guarded
  * close. While `saving` is set, backdrop clicks, Escape and the close
  * affordances built on `attemptClose` are refused. While `dirty` is
  * set, closing first asks with `discardConfirm` when one is given.
- * Focus moves into the panel on open and returns to the previously
- * focused element on close.
+ * Focus moves to the panel on open, Tab stays inside the panel, and
+ * focus returns to the previously focused element on close.
  */
 export function Modal({
   label,
@@ -113,7 +109,6 @@ export function Modal({
   children: ReactNode;
 }) {
   const panelRef = useRef<HTMLDivElement | null>(null);
-  const [id] = useState(() => ++modalSeq);
   const stateRef = useRef({ saving, dirty, discardConfirm });
   const onCloseRef = useRef(onClose);
   useEffect(() => {
@@ -131,35 +126,52 @@ export function Modal({
   useEffect(() => {
     attemptCloseRef.current = attemptClose;
   });
+  const layerRef = useKeyLayer('modal', () => attemptCloseRef.current());
 
   useEffect(() => {
-    modalStack.push(id);
     const panel = panelRef.current;
     const previousFocus =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const focusable = panel?.querySelector<HTMLElement>(
-      'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])',
-    );
-    (focusable ?? panel)?.focus({ preventScroll: true });
+    panel?.focus({ preventScroll: true });
+
+    const focusableItems = (): HTMLElement[] => {
+      if (!panel) return [];
+      return Array.from(
+        panel.querySelectorAll<HTMLElement>(
+          'a[href]:not([disabled]), button:not([disabled]), input:not([disabled]), ' +
+            'select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((el) => el.getClientRects().length > 0);
+    };
 
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key !== 'Escape' && e.code !== 'Escape') return;
-      // Only the topmost dialog answers; a dropdown open inside it
-      // answers first and closes itself instead.
-      if (modalStack[modalStack.length - 1] !== id) return;
-      if (panelRef.current?.querySelector('.dropdown-pop')) return;
-      e.preventDefault();
-      e.stopPropagation();
-      attemptCloseRef.current();
+      if (e.key !== 'Tab') return;
+      if (!layerRef.current?.isTop()) return;
+      const items = focusableItems();
+      if (items.length === 0) {
+        e.preventDefault();
+        panel?.focus({ preventScroll: true });
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement;
+      if (e.shiftKey) {
+        if (active === first || active === panel || !panel?.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (active === last || !panel?.contains(active)) {
+        e.preventDefault();
+        first.focus();
+      }
     };
     window.addEventListener('keydown', onKey, true);
     return () => {
       window.removeEventListener('keydown', onKey, true);
-      const at = modalStack.indexOf(id);
-      if (at >= 0) modalStack.splice(at, 1);
       if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
     };
-  }, [id]);
+  }, [layerRef]);
 
   return (
     <motion.div

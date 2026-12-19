@@ -77,7 +77,23 @@ export default function HistoryScreen({
     );
   }
 
-  if (entries.length === 0) {
+  const staleNotice = loadError ? (
+    <div className="flag-box flag-box-warn" role="alert" style={{ marginTop: 0 }}>
+      <div className="flag-box-title">
+        <Icon name="triangle-alert" size={15} />
+        {t.staleDataNotice}
+      </div>
+      <p className="mono" dir="auto">{loadError}</p>
+      {onRetry && (
+        <button type="button" className="btn btn-ghost btn-sm" onClick={onRetry}>
+          <Icon name="refresh-cw" size={14} />
+          {t.retry}
+        </button>
+      )}
+    </div>
+  ) : null;
+
+  if (entries.length === 0 && !loadError) {
     return (
       <div className="screen-pad">
         <h1 className="screen-title">{t.historyTitle}</h1>
@@ -96,19 +112,13 @@ export default function HistoryScreen({
   return (
     <div className="screen-pad">
       <h1 className="screen-title">{t.historyTitle}</h1>
-      {loadError && (
-        <div className="flag-box flag-box-warn" role="alert" style={{ marginTop: 0 }}>
-          <div className="flag-box-title">
-            <Icon name="triangle-alert" size={15} />
-            {t.staleDataNotice}
-          </div>
-          <p className="mono" dir="auto">{loadError}</p>
-          {onRetry && (
-            <button type="button" className="btn btn-ghost btn-sm" onClick={onRetry}>
-              <Icon name="refresh-cw" size={14} />
-              {t.retry}
-            </button>
-          )}
+      {staleNotice}
+      {entries.length === 0 && (
+        <div className="empty-box">
+          <span className="empty-box-icon">
+            <Icon name="history" size={26} />
+          </span>
+          <h2>{t.historyEmpty}</h2>
         </div>
       )}
       <ul className="history-list">

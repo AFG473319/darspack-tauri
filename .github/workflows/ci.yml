@@ -2,10 +2,18 @@ name: CI
 
 on:
   push:
+    branches:
+      - '**'
   pull_request:
 
 permissions:
   contents: read
+
+# One active run per ref; a newer push to the same ref cancels the
+# run it supersedes. Tag pushes are covered by release.yml, not here.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   check:
@@ -16,17 +24,26 @@ jobs:
         with:
           persist-credentials: false
 
-      # Frozen installs are used whenever the lockfiles are present
-      # (`npm ci`, `cargo --locked`); until `package-lock.json` and
-      # `Cargo.lock` are committed, npm caching stays off (its cache
-      # key needs the lockfile) and the fallback install resolves
-      # from the recorded version ranges.
+      - name: Check version consistency
+        run: python3 scripts/check_release_tag.py
+
+      - name: Test release version check
+        run: python3 scripts/test_check_release_tag.py
+
+      # Installs are frozen: `npm ci` and `cargo --locked` resolve
+      # dependencies only from the committed lockfiles.
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
 
       - name: Install frontend dependencies
-        run: if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+        run: npm ci --no-fund
+
+      - name: Audit frontend dependencies (report only)
+        continue-on-error: true
+        run: npm audit --audit-level=high
 
       - name: Test (frontend)
         run: npm test
@@ -45,6 +62,17 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Cache Cargo registry and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
       # Tauri's Linux prerequisites (webview + GTK stack), per Tauri docs.
       - name: Install Tauri Linux prerequisites
         run: |
@@ -58,28 +86,23 @@ jobs:
       - name: Test (Rust core)
         working-directory: src-tauri
         run: |
-          if [ -f Cargo.lock ]; then cargo test --locked; else cargo test; fi
+          cargo test --locked
 
-      # Format drift is reported without failing the job, until the
-      # tree is formatted throughout; clippy runs without
-      # `-D warnings` for the same reason.
-      - name: Format check (non-blocking)
-        continue-on-error: true
+      - name: Format check
         run: cargo fmt --all --manifest-path src-tauri/Cargo.toml -- --check
 
       - name: Clippy
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml
+        run: cargo clippy --all-targets --locked --manifest-path src-tauri/Cargo.toml -- -D warnings
 
       - name: Smoke test MCP sidecar over stdio
         run: |
-          if [ -f src-tauri/Cargo.lock ]; then cargo build --locked --bin darspack-mcp --manifest-path src-tauri/Cargo.toml; else cargo build --bin darspack-mcp --manifest-path src-tauri/Cargo.toml; fi
+          cargo build --locked --bin darspack-mcp --manifest-path src-tauri/Cargo.toml
           python3 scripts/mcp_smoke.py src-tauri/target/debug/darspack-mcp
-
-      - name: Check version consistency
-        run: python3 scripts/check_release_tag.py
 
   # Plays every state of the interface on the real build and captures it.
   # Chrome is on the runner already; the harness needs nothing else.
+  # This job only reads the repository: posting a pull request comment
+  # is the separate screenshots-comment job below.
   screenshots:
     name: UI screenshots
     runs-on: ubuntu-latest
@@ -88,7 +111,6 @@ jobs:
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     permissions:
       contents: read
-      pull-requests: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -97,9 +119,11 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
 
       - name: Install frontend dependencies
-        run: if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+        run: npm ci --no-fund
 
       - name: Build frontend
         run: npm run build
@@ -120,8 +144,39 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  # Posts the pull request comment from the downloaded screenshots
+  # artifact. The only write permission in this job is
+  # pull-requests: write, so the comment script is checked out from
+  # the base branch, never from the pull request head.
+  screenshots-comment:
+    name: UI screenshots comment
+    needs: screenshots
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Download screenshots
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: screenshots
+          path: dist-screenshots
+
+      # Fork pull requests receive a read-only token, so the comment
+      # step is skipped there and the job still succeeds.
       - name: Point the pull request at the screenshots
-        if: github.event_name == 'pull_request' && hashFiles('dist-screenshots/summary.md') != ''
+        if: github.event.pull_request.head.repo.full_name == github.repository && hashFiles('dist-screenshots/summary.md') != ''
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -143,14 +198,39 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
+      - name: Cache Cargo registry and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
       - name: Install frontend dependencies
         shell: pwsh
         run: |
-          if (Test-Path package-lock.json) { npm ci --no-audit --no-fund } else { npm install --no-audit --no-fund }
+          npm ci --no-fund
+
+      # The frontend build puts dist/ in place for Tauri's build
+      # script, as in the check job. The Rust tests then exercise
+      # the Windows code paths on a Windows runner.
+      - name: Build frontend
+        shell: pwsh
+        run: npm run build
+
+      - name: Test (Rust core)
+        working-directory: src-tauri
+        shell: pwsh
+        run: cargo test --locked --all-targets
 
       # The bundler includes every bin target of the package, so the
       # sidecar ships beside the main app; this pre-build feeds the
@@ -158,14 +238,14 @@ jobs:
       - name: Build MCP sidecar
         shell: pwsh
         run: |
-          if (Test-Path src-tauri/Cargo.lock) { cargo build --locked --release --bin darspack-mcp --manifest-path src-tauri/Cargo.toml } else { cargo build --release --bin darspack-mcp --manifest-path src-tauri/Cargo.toml }
+          cargo build --locked --release --bin darspack-mcp --manifest-path src-tauri/Cargo.toml
 
       - name: Smoke test MCP sidecar over stdio
         shell: pwsh
         run: python scripts/mcp_smoke.py src-tauri/target/release/darspack-mcp.exe
 
       - name: Build installers (NSIS + MSI)
-        run: npm run tauri -- build --bundles nsis,msi
+        run: npm run tauri -- build --bundles nsis,msi -- --locked
 
       - name: Stage release assets (installer + portable zip + checksums)
         shell: pwsh
@@ -209,9 +289,22 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo registry and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
 
       - name: Install Tauri Linux prerequisites
         run: |
@@ -221,19 +314,19 @@ jobs:
             libgtk-3-dev patchelf
 
       - name: Install frontend dependencies
-        run: if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+        run: npm ci --no-fund
 
       # The bundler includes every bin target of the package, so the
       # sidecar ships beside the main app; this pre-build feeds the
       # smoke test below.
       - name: Build MCP sidecar
-        run: if [ -f src-tauri/Cargo.lock ]; then cargo build --locked --release --bin darspack-mcp --manifest-path src-tauri/Cargo.toml; else cargo build --release --bin darspack-mcp --manifest-path src-tauri/Cargo.toml; fi
+        run: cargo build --locked --release --bin darspack-mcp --manifest-path src-tauri/Cargo.toml
 
       - name: Smoke test MCP sidecar over stdio
         run: python3 scripts/mcp_smoke.py src-tauri/target/release/darspack-mcp
 
       - name: Build packages (deb + AppImage)
-        run: npm run tauri -- build --bundles deb,appimage
+        run: npm run tauri -- build --bundles deb,appimage -- --locked
 
       - name: Stage release assets (packages + portable tarball + checksums)
         run: |

@@ -23,7 +23,7 @@ pub fn school_year_label(jalali_year: i32, jalali_month: u32) -> String {
 const LEAP_RESIDUES: [i32; 8] = [1, 5, 9, 13, 17, 22, 26, 30];
 
 pub fn is_leap_jalali(year: i32) -> bool {
-    let r = ((year % 33) + 33) % 33;
+    let r = year.rem_euclid(33);
     LEAP_RESIDUES.contains(&r)
 }
 
@@ -32,8 +32,8 @@ pub fn is_leap_jalali(year: i32) -> bool {
 /// Used to stamp the current school year at import time, exactly like
 /// the Python app does.
 const JALALI_BREAKS: [i64; 26] = [
-    -61, 9, 38, 199, 422, 1550, 1766, 2020, 2037, 2070, 2105, 2246, 2353, 2404, 2431, 2480,
-    2489, 2525, 2548, 2565, 2578, 2586, 2593, 2615, 2635, 2684,
+    -61, 9, 38, 199, 422, 1550, 1766, 2020, 2037, 2070, 2105, 2246, 2353, 2404, 2431, 2480, 2489,
+    2525, 2548, 2565, 2578, 2586, 2593, 2615, 2635, 2684,
 ];
 
 fn jdiv(a: i64, b: i64) -> i64 {
@@ -83,10 +83,9 @@ fn jal_cal(jy: i64) -> JalCal {
 }
 
 fn gregorian_day_number(gy: i64, gm: i64, gd: i64) -> i64 {
-    let d = jdiv((gy + jdiv(gm - 8, 6) + 100100) * 1461, 4)
-        + jdiv(153 * jmod(gm + 9, 12) + 2, 5)
-        + gd
-        - 34840408;
+    let d =
+        jdiv((gy + jdiv(gm - 8, 6) + 100100) * 1461, 4) + jdiv(153 * jmod(gm + 9, 12) + 2, 5) + gd
+            - 34840408;
     d - jdiv(jdiv(gy + 100100 + jdiv(gm - 8, 6), 100) * 3, 4) + 752
 }
 

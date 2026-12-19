@@ -41,7 +41,7 @@ export default function EmptyState({
           type="button"
           className="btn btn-ghost btn-hero"
           onClick={onSeed}
-          disabled={seeding}
+          disabled={seeding || busy}
         >
           <Icon name="sparkles" size={18} />
           {seeding ? t.opening : t.seedSample}

@@ -11,13 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
 /// Keep in lockstep with the CHECK constraint on `files.kind`.
-pub const ALLOWED_KINDS: [&str; 5] = [
-    "جزوه",
-    "نمونه\u{200C}سوال",
-    "کاربرگ",
-    "تکلیف",
-    "سایر",
-];
+pub const ALLOWED_KINDS: [&str; 5] = ["جزوه", "نمونه\u{200C}سوال", "کاربرگ", "تکلیف", "سایر"];
 
 pub const SCHEMA_VERSION: i64 = 2;
 
@@ -203,7 +197,7 @@ pub fn connect(db_path: &Path) -> Result<Connection, String> {
     let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
     check_schema_version(&conn)?;
     conn.execute_batch(
-        "PRAGMA journal_mode=WAL;\nPRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;",
+        "PRAGMA journal_mode=WAL;\nPRAGMA synchronous=FULL;\nPRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;",
     )
     .map_err(|e| e.to_string())?;
     Ok(conn)
@@ -224,14 +218,13 @@ pub fn open_existing(db_path: &Path) -> Result<Connection, rusqlite::Error> {
 /// error here, so a vanished file can never be silently recreated
 /// by opening it. Callers validate the expected columns next.
 pub fn open_existing_readwrite(db_path: &Path) -> Result<Connection, String> {
-    let conn = Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(|e| e.to_string())?;
+    check_schema_version(&conn)?;
+    conn.execute_batch(
+        "PRAGMA synchronous=FULL;\nPRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;",
     )
     .map_err(|e| e.to_string())?;
-    check_schema_version(&conn)?;
-    conn.execute_batch("PRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;")
-        .map_err(|e| e.to_string())?;
     Ok(conn)
 }
 
@@ -239,15 +232,20 @@ pub fn open_existing_readwrite(db_path: &Path) -> Result<Connection, String> {
 /// A catalog from a newer schema is refused before anything is
 /// created or altered.
 pub fn init_schema(conn: &mut Connection) -> Result<(), String> {
-    check_schema_version(conn)?;
+    // A catalog already at the current version needs no DDL and
+    // no migration: running the creation batch again would only
+    // rewrite catalog pages on every open. The expected columns
+    // are still validated, so a current-version file missing
+    // part of the schema refuses instead of being rebuilt.
+    if check_schema_version(conn)? == SCHEMA_VERSION {
+        return validate_expected_columns(conn);
+    }
     if let Err(batch_err) = conn.execute_batch(SCHEMA) {
         // A catalog missing a column the schema batch references
         // (an index on files(sha256), say) stops the batch with a
         // raw SQL message. When missing columns are the cause,
         // name them instead; otherwise surface the batch error.
-        if let Err(validation_err) = validate_expected_columns(conn) {
-            return Err(validation_err);
-        }
+        validate_expected_columns(conn)?;
         return Err(batch_err.to_string());
     }
     migrate(conn)?;
@@ -280,9 +278,7 @@ fn migrate(conn: &mut Connection) -> Result<(), String> {
     }
     for target in (version + 1)..=SCHEMA_VERSION {
         let tx = conn.transaction().map_err(|e| e.to_string())?;
-        if target == 1
-            && !has_column(&tx, "files", "lesson").map_err(|e| e.to_string())?
-        {
+        if target == 1 && !has_column(&tx, "files", "lesson").map_err(|e| e.to_string())? {
             tx.execute("ALTER TABLE files ADD COLUMN lesson INTEGER", [])
                 .map_err(|e| e.to_string())?;
         }
@@ -409,11 +405,8 @@ mod tests {
     use std::path::PathBuf;
 
     fn temp_db(label: &str) -> (PathBuf, Connection) {
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-dbtest-{}-{}",
-            std::process::id(),
-            label
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("darspack-dbtest-{}-{}", std::process::id(), label));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("catalog.db");
@@ -422,7 +415,8 @@ mod tests {
     }
 
     fn user_version(conn: &Connection) -> i64 {
-        conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap()
+        conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap()
     }
 
     #[test]
@@ -436,13 +430,35 @@ mod tests {
     }
 
     #[test]
+    fn init_schema_skips_ddl_when_version_is_current() {
+        let (_path, mut conn) = temp_db("skipddl");
+        init_schema(&mut conn).unwrap();
+        assert_eq!(user_version(&conn), SCHEMA_VERSION);
+        // With the version already current, a missing index is
+        // not recreated: the creation batch does not run again.
+        conn.execute("DROP INDEX idx_files_sha", []).unwrap();
+        init_schema(&mut conn).unwrap();
+        let indexes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'index' AND name = 'idx_files_sha'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexes, 0, "current catalogs skip the creation batch");
+    }
+
+    #[test]
     fn get_or_create_matches_by_normalized_key() {
         let (_path, mut conn) = temp_db("getorcreate");
         init_schema(&mut conn).unwrap();
         let a = get_or_create(&conn, "subjects", "ریاضی").unwrap().unwrap();
         let b = get_or_create(&conn, "subjects", "رياضي").unwrap().unwrap(); // Arabic ي
         assert_eq!(a, b);
-        let c = get_or_create(&conn, "subjects", "علوم تجربی").unwrap().unwrap();
+        let c = get_or_create(&conn, "subjects", "علوم تجربی")
+            .unwrap()
+            .unwrap();
         assert_ne!(a, c);
         assert_eq!(get_or_create(&conn, "subjects", "   ").unwrap(), None);
         assert_eq!(get_or_create(&conn, "files", "x").unwrap(), None); // not whitelisted
@@ -496,7 +512,8 @@ mod tests {
         // Build an old (v0) catalog shape by hand: schema without `lesson`,
         // user_version left at 0, one legacy hint rule.
         conn.execute_batch(SCHEMA).unwrap();
-        conn.execute("ALTER TABLE files DROP COLUMN lesson", []).unwrap();
+        conn.execute("ALTER TABLE files DROP COLUMN lesson", [])
+            .unwrap();
         let subject = get_or_create(&conn, "subjects", "ریاضی").unwrap().unwrap();
         conn.execute(
             "INSERT INTO hint_rules(token, subject_id, hits, last_used) \
@@ -589,7 +606,10 @@ mod tests {
         let drifted_id = conn.last_insert_rowid();
 
         let found = get_or_create(&conn, "subjects", "ریاضی").unwrap().unwrap();
-        assert_eq!(found, drifted_id, "the drifted row is repaired, not duplicated");
+        assert_eq!(
+            found, drifted_id,
+            "the drifted row is repaired, not duplicated"
+        );
         let stored_key: String = conn
             .query_row(
                 "SELECT normalized FROM subjects WHERE id = ?1",

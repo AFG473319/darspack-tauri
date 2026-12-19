@@ -63,6 +63,45 @@ export function unappliedIds(
   return ids.filter((id) => failed.has(id));
 }
 
+/**
+ * Apply one bulk patch to many files from a single catalog snapshot
+ * taken at apply time. Each payload merges the patch into the
+ * snapshot record, so fields the patch does not touch keep the
+ * values current when the batch starts. An id missing from the
+ * snapshot fails on its own (`#id`); a failed snapshot load fails
+ * every id with the load error, so a retry resends the whole batch.
+ */
+export async function applyBulkPatch(
+  ids: readonly number[],
+  patch: BulkMetaPatch,
+  loadFiles: () => Promise<LibraryFile[]>,
+  saveMeta: (payload: UpdateFileMetaPayload) => Promise<unknown>,
+  nameOf?: (id: number) => string,
+): Promise<SaveFailure[]> {
+  if (ids.length === 0) return [];
+  const nameFor = (id: number): string => nameOf?.(id) ?? `#${id}`;
+  let snapshot: Map<number, LibraryFile>;
+  try {
+    const fresh = await loadFiles();
+    snapshot = new Map(fresh.map((f) => [f.id, f] as const));
+  } catch (e) {
+    return ids.map((id) => ({ id, name: nameFor(id), message: errorMessage(e) }));
+  }
+  return runSequentially(
+    ids.map((id) => {
+      const current = snapshot.get(id);
+      return {
+        id,
+        name: current?.originalName ?? nameFor(id),
+        run: async () => {
+          if (!current) throw new Error(`#${id}`);
+          await saveMeta(bulkMetaPayload(current, patch));
+        },
+      };
+    }),
+  );
+}
+
 export async function runSequentially(tasks: readonly SaveTask[]): Promise<SaveFailure[]> {
   const failures: SaveFailure[] = [];
   for (const task of tasks) {

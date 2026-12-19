@@ -36,8 +36,10 @@ fn find_bytes(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
 fn decode_pdf_string(raw: &[u8]) -> String {
     if raw.starts_with(&[0xFE, 0xFF]) {
         let units: Vec<u16> = raw[2..]
-            .chunks_exact(2)
-            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_be_bytes(*pair))
             .collect();
         return String::from_utf16_lossy(&units);
     }
@@ -142,7 +144,7 @@ pub fn pdf_title(data: &[u8]) -> String {
                 }
                 let mut bytes = Vec::new();
                 let mut valid = true;
-                for pair in hex_digits.chunks_exact(2) {
+                for pair in hex_digits.as_chunks::<2>().0 {
                     let hi = (pair[0] as char).to_digit(16);
                     let lo = (pair[1] as char).to_digit(16);
                     match (hi, lo) {
@@ -214,9 +216,7 @@ pub fn stream_text(data: &[u8], max_chars: usize) -> String {
             break;
         };
         let mut content_end = end_rel;
-        while content_end > content_start
-            && matches!(data[content_end - 1], b'\r' | b'\n')
-        {
+        while content_end > content_start && matches!(data[content_end - 1], b'\r' | b'\n') {
             content_end -= 1;
         }
         let raw = &data[content_start..content_end];
@@ -244,9 +244,7 @@ pub fn stream_text(data: &[u8], max_chars: usize) -> String {
                 match parse_literal(&body, i) {
                     Some((inner, next)) => {
                         let mut j = next;
-                        while j < body.len()
-                            && matches!(body[j], b' ' | b'\t' | b'\r' | b'\n')
-                        {
+                        while j < body.len() && matches!(body[j], b' ' | b'\t' | b'\r' | b'\n') {
                             j += 1;
                         }
                         if body[j..].starts_with(b"Tj") {
@@ -284,8 +282,7 @@ pub fn stream_text(data: &[u8], max_chars: usize) -> String {
                         if array[k] == b'(' {
                             match parse_literal(array, k) {
                                 Some((inner, next)) => {
-                                    let text =
-                                        String::from_utf8_lossy(&inner).trim().to_string();
+                                    let text = String::from_utf8_lossy(&inner).trim().to_string();
                                     if !text.is_empty() {
                                         total += text.chars().count();
                                         chunks.push(text);
@@ -348,12 +345,15 @@ mod tests {
         // cap is found, text after it never reaches the scan.
         let mut content = Vec::new();
         content.extend_from_slice(b"(early) Tj ");
-        content.extend(std::iter::repeat(b'a').take(MAX_INFLATED_BYTES + 4096));
+        content.extend(std::iter::repeat_n(b'a', MAX_INFLATED_BYTES + 4096));
         content.extend_from_slice(b" (late) Tj");
         let pdf = compressed_pdf(&content, None);
         let text = stream_text(&pdf, 4000);
         assert!(text.contains("early"), "got: {text}");
-        assert!(!text.contains("late"), "picked up text past the cap: {text}");
+        assert!(
+            !text.contains("late"),
+            "picked up text past the cap: {text}"
+        );
     }
 
     #[test]
@@ -436,6 +436,9 @@ mod tests {
         }
         let text = stream_text(&pdf, 4000);
         assert!(text.contains("early"), "got: {text}");
-        assert!(!text.contains("late"), "picked up text past the budget: {text}");
+        assert!(
+            !text.contains("late"),
+            "picked up text past the budget: {text}"
+        );
     }
 }

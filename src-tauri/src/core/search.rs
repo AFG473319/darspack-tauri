@@ -75,7 +75,7 @@ fn parse_phrase_number(key: &str, idx: usize, label: &str) -> Option<(i64, usize
     let digit_len = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
     if (1..=2).contains(&digit_len) {
         let after = trimmed[digit_len..].chars().next();
-        if after.map_or(true, |c| !is_arabic_script(c)) {
+        if after.is_none_or(|c| !is_arabic_script(c)) {
             if let Ok(n) = trimmed[..digit_len].parse::<i64>() {
                 return Some((n, skipped + digit_len));
             }
@@ -83,7 +83,7 @@ fn parse_phrase_number(key: &str, idx: usize, label: &str) -> Option<(i64, usize
     }
     for (word, num) in PHRASE_WORDS {
         if let Some(after_word) = trimmed.strip_prefix(word) {
-            let blocked = after_word.chars().next().map_or(false, is_arabic_script);
+            let blocked = after_word.chars().next().is_some_and(is_arabic_script);
             if !blocked {
                 return Some((num, skipped + word.len()));
             }
@@ -99,7 +99,7 @@ fn tokenize(key: &str) -> Vec<Token> {
     let mut seg_start = 0usize;
     let mut scan = 0usize;
 
-    let mut add_plain = |out: &mut Vec<Token>, text: &str| {
+    let add_plain = |out: &mut Vec<Token>, text: &str| {
         for word in text.split_whitespace() {
             out.push(Token {
                 text: word.chars().take(MAX_TOKEN_LEN).collect(),
@@ -267,9 +267,7 @@ fn fetch_candidates(
             )
             .map_err(|e| e.to_string())?;
         let tag_rows = stmt
-            .query_map([], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
@@ -322,16 +320,13 @@ pub fn search(
     unclassified_only: bool,
     limit: i64,
 ) -> Result<Vec<SearchRow>, String> {
-    let (mut rows, tokens) =
-        filtered_candidates(conn, query, subject_id, kind, unclassified_only)?;
+    let (mut rows, tokens) = filtered_candidates(conn, query, subject_id, kind, unclassified_only)?;
     // Prefix match on the first token ranks first; the stable
     // sort keeps the newest-first order inside each rank.
     let first_text = tokens.first().map(|t| t.text.as_str());
-    rows.sort_by_key(|cand| {
-        match first_text {
-            Some(text) if cand.name_key.starts_with(text) => 0,
-            _ => 1,
-        }
+    rows.sort_by_key(|cand| match first_text {
+        Some(text) if cand.name_key.starts_with(text) => 0,
+        _ => 1,
     });
     let mut out: Vec<SearchRow> = rows.into_iter().map(|cand| cand.row).collect();
     if limit >= 0 {
@@ -347,15 +342,16 @@ pub fn search_total(
     kind: Option<&str>,
     unclassified_only: bool,
 ) -> Result<i64, String> {
-    let (rows, _) =
-        filtered_candidates(conn, query, subject_id, kind, unclassified_only)?;
+    let (rows, _) = filtered_candidates(conn, query, subject_id, kind, unclassified_only)?;
     Ok(rows.len() as i64)
 }
 
 pub fn unclassified_count(conn: &Connection) -> Result<i64, String> {
-    conn.query_row("SELECT COUNT(*) FROM files WHERE subject_id IS NULL", [], |r| {
-        r.get(0)
-    })
+    conn.query_row(
+        "SELECT COUNT(*) FROM files WHERE subject_id IS NULL",
+        [],
+        |r| r.get(0),
+    )
     .map_err(|e| e.to_string())
 }
 
@@ -400,10 +396,12 @@ mod tests {
             [],
         )
         .unwrap();
-        debug_assert!(conn
-            .query_row("SELECT COUNT(*) FROM files WHERE chapter = 5", [], |r| r.get::<_, i64>(0))
-            .unwrap()
-            >= 1);
+        debug_assert!(
+            conn.query_row("SELECT COUNT(*) FROM files WHERE chapter = 5", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap()
+                >= 1
+        );
         let rows = search(&conn, "فصل ۵", None, None, false, 300).unwrap();
         assert!(rows.iter().any(|r| r.chapter == Some(5)));
         let total = search_total(&conn, "فصل ۵", None, None, false).unwrap();
@@ -431,7 +429,11 @@ mod tests {
         }
         long.push_str("نشانویژه");
         let toks = tokenize(&match_key(&long));
-        let joined: String = toks.iter().map(|t| t.text.as_str()).collect::<Vec<_>>().join(" ");
+        let joined: String = toks
+            .iter()
+            .map(|t| t.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
         assert!(
             !joined.contains("نشانویژه"),
             "tokens past the length bound are not carried: {joined}"
@@ -465,9 +467,11 @@ mod tests {
         assert_eq!(unclassified.len(), 1);
         assert_eq!(unclassified_count(&conn).unwrap(), 1);
         let math_subject = conn
-            .query_row("SELECT id FROM subjects WHERE name = 'ریاضی'", [], |r| {
-                r.get::<_, i64>(0)
-            })
+            .query_row(
+                "SELECT id FROM subjects WHERE name = 'ریاضی'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
             .unwrap();
         let math = search(&conn, "", Some(math_subject), None, false, 300).unwrap();
         assert_eq!(math.len(), 3);

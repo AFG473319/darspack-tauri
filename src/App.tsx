@@ -30,13 +30,20 @@ import * as api from './lib/api';
 import { currentSchoolYear, formatCount } from './lib/format';
 import { summarizeBatchFailures, summarizeExportMissing } from './lib/batch';
 import {
-  bulkMetaPayload,
+  applyBulkPatch,
   runSequentially,
   unappliedIds,
   type SaveFailure,
 } from './lib/sequential-save';
-import { importReportIsEmpty, normalizeImportReport } from './lib/import-report';
+import {
+  importReportIsEmpty,
+  normalizeImportReport,
+  reviewItemsFromList,
+} from './lib/import-report';
+import { anyModalOpen, loadBlockForView, tryRefresh } from './lib/operations';
 import { shortcutForEvent } from './lib/shortcuts';
+import { hasBlockingKeyLayer } from './lib/key-layers';
+import { detailNavigationAllowed } from './lib/detail-guard';
 import type {
   BatchOutcome,
   ImportReport,
@@ -131,7 +138,8 @@ export default function App() {
   );
 
   const [view, setView] = useState<ViewId>('library');
-  const [query, setQuery] = useState('');
+  const [libraryResetKey, setLibraryResetKey] = useState(0);
+  const [focusSearchRequest, setFocusSearchRequest] = useState(false);
   const [files, setFiles] = useState<LibraryFile[]>([]);
   const [summary, setSummary] = useState<LibrarySummary | null>(null);
   const [version, setVersion] = useState('');
@@ -148,6 +156,7 @@ export default function App() {
     skipped: SkippedDuplicate[];
     skippedPaths: string[];
     failed: string[];
+    missingCount: number;
   } | null>(null);
   const importStateRef = useRef(importState);
   useEffect(() => {
@@ -234,17 +243,38 @@ export default function App() {
   // the bump carries an older snapshot and is dropped on arrival, so
   // a slow poll cannot resurrect sharing after the user stopped it.
   const lanActionSeqRef = useRef(0);
+  const lanPollInFlightRef = useRef(false);
+  const lanPollQueuedRef = useRef(false);
+  const lanPollFailuresRef = useRef(0);
 
   const refreshLan = useCallback(async (): Promise<void> => {
-    const startedAtAction = lanActionSeqRef.current;
+    if (lanPollInFlightRef.current) {
+      lanPollQueuedRef.current = true;
+      return;
+    }
+    lanPollInFlightRef.current = true;
     try {
-      const next = await api.lanStatus();
-      if (lanActionSeqRef.current !== startedAtAction) return;
-      // Keep the previous object when nothing changed so an unchanged
-      // poll does not re-render the whole shell.
-      setLanInfo((prev) => (prev && sameLanInfo(prev, next) ? prev : next));
-    } catch {
-      // status is informational; the banner simply stays as it was
+      do {
+        lanPollQueuedRef.current = false;
+        const startedAtAction = lanActionSeqRef.current;
+        try {
+          const next = await api.lanStatus();
+          if (lanActionSeqRef.current !== startedAtAction) continue;
+          lanPollFailuresRef.current = 0;
+          // Keep the previous object when nothing changed so an unchanged
+          // poll does not re-render the whole shell.
+          setLanInfo((prev) => (prev && sameLanInfo(prev, next) ? prev : next));
+        } catch {
+          // A single poll failure is transient; repeated failures hide a
+          // banner that may otherwise claim sharing is still running.
+          lanPollFailuresRef.current += 1;
+          if (lanPollFailuresRef.current >= 3) {
+            setLanInfo((prev) => (prev?.running ? { ...prev, running: false } : prev));
+          }
+        }
+      } while (lanPollQueuedRef.current);
+    } finally {
+      lanPollInFlightRef.current = false;
     }
   }, []);
 
@@ -279,6 +309,10 @@ export default function App() {
   }, []);
 
   const handleDetectChange = async (value: boolean): Promise<void> => {
+    if (operationBusyRef.current) {
+      pushToast(t.busyNotice, 'error');
+      return;
+    }
     setDetect(value);
     try {
       const effective = await api.setDetectFromContent(value);
@@ -295,6 +329,25 @@ export default function App() {
     setSummary(sum);
     setFiles(list);
     return list;
+  }, []);
+
+  /**
+   * Drop every value tied to the current library folder. Statistics,
+   * history, the search text and the open detail record all belong
+   * to the folder being left.
+   */
+  const clearLibraryScopedState = useCallback((): void => {
+    setSummary(null);
+    setFiles([]);
+    setStats(null);
+    setStatsError('');
+    setHistory(null);
+    setHistoryError('');
+    setLibraryResetKey((n) => n + 1);
+    setDetailId(null);
+    setTrashEntries(null);
+    setTrashError('');
+    setError('');
   }, []);
 
   // Persist preferences.
@@ -352,36 +405,6 @@ export default function App() {
     };
   }, [view, trashTick]);
 
-  const handleSeed = async (): Promise<void> => {
-    setSeeding(true);
-    try {
-      await api.seedSampleLibrary();
-      const [sum, list] = await Promise.all([api.openLibrary(), api.listFiles()]);
-      setSummary(sum);
-      setFiles(list);
-      pushToast(t.seedDone);
-    } catch (e) {
-      pushToast(e instanceof Error ? e.message : String(e), 'error');
-    } finally {
-      setSeeding(false);
-    }
-  };
-
-  const handleSaveMeta = async (
-    payload: UpdateFileMetaPayload,
-  ): Promise<LibraryFile> => {
-    const updated = await api.updateFileMeta(payload);
-    setFiles((prev) =>
-      prev.map((f) => (f.id === updated.id ? { ...f, ...updated } : f)),
-    );
-    api
-      .openLibrary()
-      .then(setSummary)
-      .catch(() => undefined);
-    pushToast(t.saved);
-    return updated;
-  };
-
   const beginOperation = useCallback((): boolean => {
     if (operationBusyRef.current) {
       pushToast(t.busyNotice, 'error');
@@ -397,43 +420,112 @@ export default function App() {
     setOperationBusy(false);
   }, []);
 
-  /** True (with a localized notice) when a review dialog is already open. */
-  const reviewIsOpen = useCallback((): boolean => {
-    if (!importStateRef.current) return false;
-    pushToast(t.reviewOpenNotice, 'error');
-    return true;
-  }, [pushToast, t]);
+  /**
+   * True (with a localized notice) when a dialog is already open and
+   * the caller must not start another mutating action. The review
+   * dialog has its own notice; every other dialog shares one.
+   */
+  const refuseIfModalOpen = useCallback((): boolean => {
+    if (importStateRef.current) {
+      pushToast(t.reviewOpenNotice, 'error');
+      return true;
+    }
+    if (
+      anyModalOpen({
+        bulkOpen: bulkIds != null,
+        packageOpen,
+        verifyOpen: verifyReport != null,
+        shareOpen,
+        reviewOpen: false,
+        helpOpen,
+        feedbackOpen,
+      })
+    ) {
+      pushToast(t.modalOpenNotice, 'error');
+      return true;
+    }
+    return false;
+  }, [bulkIds, feedbackOpen, helpOpen, packageOpen, pushToast, shareOpen, t, verifyReport]);
+
+  /** Open a dialog only when no operation is running. */
+  const openDialogGuarded = (open: () => void): void => {
+    if (operationBusyRef.current) {
+      pushToast(t.busyNotice, 'error');
+      return;
+    }
+    open();
+  };
+
+  const handleSeed = async (): Promise<void> => {
+    if (!beginOperation()) return;
+    setSeeding(true);
+    try {
+      await api.seedSampleLibrary();
+      const refreshed = await tryRefresh(refreshData);
+      if (!refreshed.ok) pushToast(refreshed.message, 'error');
+      pushToast(t.seedDone);
+    } catch (e) {
+      pushToast(e instanceof Error ? e.message : String(e), 'error');
+    } finally {
+      setSeeding(false);
+      endOperation();
+    }
+  };
+
+  const handleSaveMeta = async (
+    payload: UpdateFileMetaPayload,
+  ): Promise<LibraryFile> => {
+    if (!beginOperation()) throw new Error(t.busyNotice);
+    try {
+      const updated = await api.updateFileMeta(payload);
+      setFiles((prev) =>
+        prev.map((f) => (f.id === updated.id ? { ...f, ...updated } : f)),
+      );
+      api
+        .openLibrary()
+        .then(setSummary)
+        .catch(() => undefined);
+      pushToast(t.saved);
+      return updated;
+    } finally {
+      endOperation();
+    }
+  };
 
   const openReviewForReport = useCallback(
     async (rawReport: ImportReport): Promise<boolean> => {
       const report = normalizeImportReport(rawReport);
-      const list = await refreshData();
+      // A failed refresh is reported on its own and never hides the
+      // report: the review still opens with skipped and failed intact.
+      const refreshed = await tryRefresh(refreshData);
+      if (!refreshed.ok) pushToast(refreshed.message, 'error');
       if (importReportIsEmpty(report)) {
         return false;
       }
       // A review that is already open is never replaced by a new import.
       if (importStateRef.current) return false;
-      const byId = new Map(list.map((f) => [f.id, f] as const));
-      const items = report.imported.flatMap((suggestion) => {
-        const file = byId.get(suggestion.fileId);
-        return file ? [{ file, suggestion }] : [];
-      });
+      const list = refreshed.ok ? refreshed.value : [];
+      const { items, missingCount } = reviewItemsFromList(list, report);
+      if (refreshed.ok && missingCount > 0) {
+        pushToast(`${formatCount(missingCount, fa)} ${t.importedNotShown}`, 'error');
+      }
       setView('library');
       setImportState({
         items,
         skipped: report.skipped,
         skippedPaths: report.skippedPaths,
         failed: report.failed,
+        missingCount,
       });
       return true;
     },
-    [refreshData],
+    [refreshData, pushToast, t, fa],
   );
 
   const handleDropPaths = useCallback(
     async (paths: string[]): Promise<void> => {
       if (paths.length === 0) return;
-      if (reviewIsOpen()) return;
+      if (refuseIfModalOpen()) return;
       if (!beginOperation()) return;
       try {
         const report = await api.importPaths(paths);
@@ -445,7 +537,7 @@ export default function App() {
         endOperation();
       }
     },
-    [beginOperation, endOperation, openReviewForReport, pushToast, reviewIsOpen, t],
+    [beginOperation, endOperation, openReviewForReport, pushToast, refuseIfModalOpen, t],
   );
 
   // File drops arrive as paths from the webview event, not as File
@@ -479,7 +571,7 @@ export default function App() {
 
   const handleImport = useCallback(
     async (mode: 'files' | 'folder'): Promise<void> => {
-      if (reviewIsOpen()) return;
+      if (refuseIfModalOpen()) return;
       if (!beginOperation()) return;
       try {
         const report = await api.importPickedFiles(mode, currentSchoolYear());
@@ -492,7 +584,7 @@ export default function App() {
         endOperation();
       }
     },
-    [beginOperation, endOperation, openReviewForReport, pushToast, reviewIsOpen, t],
+    [beginOperation, endOperation, openReviewForReport, pushToast, refuseIfModalOpen, t],
   );
 
   const handleSaveAllImport = async (
@@ -500,7 +592,8 @@ export default function App() {
   ): Promise<SaveFailure[]> => {
     if (payloads.length === 0) {
       setImportState(null);
-      await refreshData();
+      const refreshed = await tryRefresh(refreshData);
+      if (!refreshed.ok) pushToast(refreshed.message, 'error');
       return [];
     }
     const failures = await runSequentially(
@@ -513,7 +606,10 @@ export default function App() {
         };
       }),
     );
-    await refreshData();
+    // The refresh outcome never replaces the save outcome: failures
+    // keep the review open on the failed items either way.
+    const refreshed = await tryRefresh(refreshData);
+    if (!refreshed.ok) pushToast(refreshed.message, 'error');
     if (failures.length === 0) {
       setImportState(null);
       pushToast(t.saved);
@@ -554,58 +650,56 @@ export default function App() {
   };
 
   const handleDeleteFiles = async (ids: number[]): Promise<boolean> => {
+    if (!beginOperation()) return false;
     let ok = true;
     let outcome: BatchOutcome | null = null;
     try {
-      outcome = await api.deleteFiles(ids);
-      if (outcome.failed.length > 0) {
+      try {
+        outcome = await api.deleteFiles(ids);
+        if (outcome.failed.length > 0) {
+          ok = false;
+        } else {
+          setDetailId((prev) => (prev != null && ids.includes(prev) ? null : prev));
+        }
+      } catch (e) {
         ok = false;
-      } else {
-        setDetailId((prev) => (prev != null && ids.includes(prev) ? null : prev));
+        pushToast(errMsg(e), 'error');
       }
-    } catch (e) {
-      ok = false;
-      pushToast(errMsg(e), 'error');
+      // A batch delete can partly succeed before failing, so the list is
+      // refreshed either way; a failed refresh also counts as failure.
+      try {
+        await refreshData();
+      } catch (e) {
+        ok = false;
+        pushToast(errMsg(e), 'error');
+      }
+      if (ok) pushToast(t.movedToTrash);
+      else if (outcome && outcome.failed.length > 0)
+        pushToast(summarizeBatchFailures(outcome.failed, t.failedTitle, fa), 'error');
+      return ok;
+    } finally {
+      endOperation();
     }
-    // A batch delete can partly succeed before failing, so the list is
-    // refreshed either way; a failed refresh also counts as failure.
-    try {
-      await refreshData();
-    } catch (e) {
-      ok = false;
-      pushToast(errMsg(e), 'error');
-    }
-    if (ok) pushToast(t.movedToTrash);
-    else if (outcome && outcome.failed.length > 0)
-      pushToast(summarizeBatchFailures(outcome.failed, t.failedTitle, fa), 'error');
-    return ok;
   };
 
   const handleBulkApply = async (fields: BulkFields): Promise<SaveFailure[]> => {
     if (!bulkIds) return [];
     const ids = [...bulkIds];
-    // Re-read the list before each write and merge only the patched
-    // fields into that freshest record, so untouched fields (note and
-    // tags in particular) keep their current values instead of the
-    // snapshot from when the dialog opened. After a partial failure
-    // the dialog keeps only the unapplied ids, so a retry resends
-    // just those.
-    const failures = await runSequentially(
-      ids.map((id) => {
-        const known = files.find((f) => f.id === id);
-        return {
-          id,
-          name: known?.originalName ?? `#${id}`,
-          run: async () => {
-            const fresh = await api.listFiles();
-            const cur = fresh.find((f) => f.id === id);
-            if (!cur) throw new Error(`#${id}`);
-            await api.updateFileMeta(bulkMetaPayload(cur, fields));
-          },
-        };
-      }),
+    // One snapshot per batch, taken at apply time: each payload
+    // merges only the patched fields into that record, so untouched
+    // fields (note and tags in particular) keep the values current
+    // when the batch starts, not the ones from when the dialog
+    // opened. After a partial failure the dialog keeps only the
+    // unapplied ids, so a retry resends just those.
+    const failures = await applyBulkPatch(
+      ids,
+      fields,
+      () => api.listFiles(),
+      (payload) => api.updateFileMeta(payload),
+      (id) => files.find((f) => f.id === id)?.originalName ?? `#${id}`,
     );
-    await refreshData();
+    const refreshed = await tryRefresh(refreshData);
+    if (!refreshed.ok) pushToast(refreshed.message, 'error');
     if (failures.length === 0) {
       setBulkIds(null);
       pushToast(t.saved);
@@ -615,62 +709,81 @@ export default function App() {
     return failures;
   };
 
-  const handleRestoreTrash = async (names: string[]): Promise<boolean> => {
+  const handleRestoreTrash = async (
+    names: string[],
+  ): Promise<BatchOutcome | null> => {
+    if (!beginOperation()) return null;
     let ok = true;
     let outcome: BatchOutcome | null = null;
     try {
-      outcome = await api.restoreTrash(names);
-      if (outcome.failed.length > 0) ok = false;
-    } catch (e) {
-      ok = false;
-      pushToast(errMsg(e), 'error');
+      try {
+        outcome = await api.restoreTrash(names);
+        if (outcome.failed.length > 0) ok = false;
+      } catch (e) {
+        ok = false;
+        pushToast(errMsg(e), 'error');
+      }
+      // Refresh even after a failure so a partly applied restore shows.
+      try {
+        await refreshData();
+      } catch (e) {
+        ok = false;
+        pushToast(errMsg(e), 'error');
+      }
+      setTrashTick((n) => n + 1);
+      if (ok) pushToast(t.restoredFromTrash);
+      else if (outcome && outcome.failed.length > 0)
+        pushToast(summarizeBatchFailures(outcome.failed, t.failedTitle, fa), 'error');
+      return outcome;
+    } finally {
+      endOperation();
     }
-    // Refresh even after a failure so a partly applied restore shows.
-    try {
-      await refreshData();
-    } catch (e) {
-      ok = false;
-      pushToast(errMsg(e), 'error');
-    }
-    setTrashTick((n) => n + 1);
-    if (ok) pushToast(t.restoredFromTrash);
-    else if (outcome && outcome.failed.length > 0)
-      pushToast(summarizeBatchFailures(outcome.failed, t.failedTitle, fa), 'error');
-    return ok;
   };
 
-  const handlePurgeTrash = async (names: string[]): Promise<boolean> => {
+  const handlePurgeTrash = async (
+    names: string[],
+  ): Promise<BatchOutcome | null> => {
+    if (!beginOperation()) return null;
     let ok = true;
     let outcome: BatchOutcome | null = null;
     try {
-      outcome = await api.purgeTrash(names);
-      if (outcome.failed.length > 0) ok = false;
-    } catch (e) {
-      ok = false;
-      pushToast(errMsg(e), 'error');
+      try {
+        outcome = await api.purgeTrash(names);
+        if (outcome.failed.length > 0) ok = false;
+      } catch (e) {
+        ok = false;
+        pushToast(errMsg(e), 'error');
+      }
+      setTrashTick((n) => n + 1);
+      if (ok) pushToast(t.purgedFromTrash);
+      else if (outcome && outcome.failed.length > 0)
+        pushToast(summarizeBatchFailures(outcome.failed, t.failedTitle, fa), 'error');
+      return outcome;
+    } finally {
+      endOperation();
     }
-    setTrashTick((n) => n + 1);
-    if (ok) pushToast(t.purgedFromTrash);
-    else if (outcome && outcome.failed.length > 0)
-      pushToast(summarizeBatchFailures(outcome.failed, t.failedTitle, fa), 'error');
-    return ok;
   };
 
-  const handleEmptyTrash = async (): Promise<boolean> => {
+  const handleEmptyTrash = async (): Promise<BatchOutcome | null> => {
+    if (!beginOperation()) return null;
     let ok = true;
     let outcome: BatchOutcome | null = null;
     try {
-      outcome = await api.emptyTrash();
-      if (outcome.failed.length > 0) ok = false;
-    } catch (e) {
-      ok = false;
-      pushToast(errMsg(e), 'error');
+      try {
+        outcome = await api.emptyTrash();
+        if (outcome.failed.length > 0) ok = false;
+      } catch (e) {
+        ok = false;
+        pushToast(errMsg(e), 'error');
+      }
+      setTrashTick((n) => n + 1);
+      if (ok) pushToast(t.trashEmptied);
+      else if (outcome && outcome.failed.length > 0)
+        pushToast(summarizeBatchFailures(outcome.failed, t.failedTitle, fa), 'error');
+      return outcome;
+    } finally {
+      endOperation();
     }
-    setTrashTick((n) => n + 1);
-    if (ok) pushToast(t.trashEmptied);
-    else if (outcome && outcome.failed.length > 0)
-      pushToast(summarizeBatchFailures(outcome.failed, t.failedTitle, fa), 'error');
-    return ok;
   };
 
   const handleExportPackage = async (ids: number[]): Promise<boolean> => {
@@ -710,7 +823,7 @@ export default function App() {
   };
 
   const handleImportPackage = async (): Promise<void> => {
-    if (reviewIsOpen()) return;
+    if (refuseIfModalOpen()) return;
     if (!beginOperation()) return;
     try {
       const report = await api.importPackagePicked();
@@ -750,7 +863,11 @@ export default function App() {
     try {
       const summary = await api.restoreBackup();
       if (summary) {
-        await refreshData();
+        // The restored library is a different folder: drop every value
+        // that described the library being replaced before loading.
+        clearLibraryScopedState();
+        const refreshed = await tryRefresh(refreshData);
+        if (!refreshed.ok) pushToast(refreshed.message, 'error');
         setTrashTick((n) => n + 1);
         setView('library');
         pushToast(t.restoreBackupDone);
@@ -773,23 +890,21 @@ export default function App() {
       // any keyboard layout, not only the Latin one.
       const action = shortcutForEvent(e);
       if (!action) return;
-      const modalOpen =
-        bulkIds != null ||
-        packageOpen ||
-        verifyReport != null ||
-        shareOpen ||
-        importState != null ||
-        helpOpen ||
-        feedbackOpen;
+      const modalOpen = anyModalOpen({
+        bulkOpen: bulkIds != null,
+        packageOpen,
+        verifyOpen: verifyReport != null,
+        shareOpen,
+        reviewOpen: importState != null,
+        helpOpen,
+        feedbackOpen,
+      });
       if (action === 'escape') {
-        // Dialogs and dropdowns answer Escape themselves (capture
-        // phase, topmost layer only) and stop it here. What reaches
-        // this bubble listener is the detail pane layer at most.
-        if (modalOpen) return;
-        setDetailId(null);
+        // Escape is handled by the layer stack (topmost detail pane,
+        // dialog, menu, dropdown or suggestion panel answers it).
         return;
       }
-      // Action shortcuts stay off while typing or while a modal is open.
+      const blockingLayer = hasBlockingKeyLayer();
       const target = e.target instanceof HTMLElement ? e.target : null;
       const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       const isEditable = (el: HTMLElement | null): boolean =>
@@ -798,10 +913,21 @@ export default function App() {
           el.tagName === 'TEXTAREA' ||
           el.tagName === 'SELECT' ||
           el.isContentEditable);
-      if (isEditable(target) || isEditable(active) || modalOpen) return;
+      // Help and refresh stay available while typing, but never while a
+      // dialog, menu, dropdown or suggestion layer is open. Other action
+      // shortcuts also stay off while typing.
+      if (action === 'help' || action === 'refresh') {
+        if (modalOpen || blockingLayer) return;
+      } else if (isEditable(target) || isEditable(active) || modalOpen || blockingLayer) {
+        return;
+      }
       switch (action) {
         case 'help':
           e.preventDefault();
+          if (operationBusyRef.current) {
+            pushToast(t.busyNotice, 'error');
+            return;
+          }
           setHelpOpen(true);
           return;
         case 'refresh':
@@ -811,9 +937,7 @@ export default function App() {
         case 'search':
           e.preventDefault();
           setView('library');
-          window.setTimeout(() => {
-            document.querySelector<HTMLInputElement>('.search-box input')?.focus();
-          }, 50);
+          setFocusSearchRequest(true);
           return;
         case 'addFiles':
           e.preventDefault();
@@ -822,6 +946,10 @@ export default function App() {
         case 'editDetails':
           if (detailFile) {
             e.preventDefault();
+            if (operationBusyRef.current) {
+              pushToast(t.busyNotice, 'error');
+              return;
+            }
             setBulkIds([detailFile.id]);
           }
           return;
@@ -840,7 +968,9 @@ export default function App() {
     helpOpen,
     importState,
     packageOpen,
+    pushToast,
     shareOpen,
+    t,
     verifyReport,
   ]);
 
@@ -872,7 +1002,7 @@ export default function App() {
   // here would handle the same files a second time.
   const handleDropFiles = async (dropped: File[]): Promise<void> => {
     if (api.IS_TAURI) return;
-    if (reviewIsOpen()) return;
+    if (refuseIfModalOpen()) return;
     if (!beginOperation()) return;
     try {
       const report: ImportReport = {
@@ -889,6 +1019,9 @@ export default function App() {
       endOperation();
     }
   };
+  // Settings stays reachable while the library is loading or failed
+  // to open; every other view shows the load state instead.
+  const loadBlock = loadBlockForView(view, loading, error !== '');
   const libraryEmpty = !loading && summary != null && summary.total === 0;
   const libraryPath = summary?.libraryPath ?? '';
   const pathParts = splitPath(libraryPath);
@@ -909,6 +1042,7 @@ export default function App() {
             fa={fa}
             view={view}
             onNavigate={(v: ViewId) => {
+              if (!detailNavigationAllowed()) return;
               setView(v);
               setDetailId(null);
             }}
@@ -919,8 +1053,8 @@ export default function App() {
             onToggleMode={() =>
               setMode(effectiveMode === 'dark' ? 'light' : 'dark')
             }
-            onOpenHelp={() => setHelpOpen(true)}
-            onOpenFeedback={() => setFeedbackOpen(true)}
+            onOpenHelp={() => openDialogGuarded(() => setHelpOpen(true))}
+            onOpenFeedback={() => openDialogGuarded(() => setFeedbackOpen(true))}
           />
 
           <div className="main-col">
@@ -959,7 +1093,8 @@ export default function App() {
               <button
                 type="button"
                 className={`icon-btn${lanRunning ? ' lan-active' : ''}`}
-                onClick={() => setShareOpen(true)}
+                disabled={operationBusy}
+                onClick={() => openDialogGuarded(() => setShareOpen(true))}
                 aria-label={t.shareTitle}
                 title={t.shareTitle}
               >
@@ -993,8 +1128,9 @@ export default function App() {
                 expiresAt={lanExpiresAt}
                 autoStop={lanAutoStop}
                 busy={lanBusy}
-                onView={() => setShareOpen(true)}
+                onView={() => openDialogGuarded(() => setShareOpen(true))}
                 onStop={() => void handleLanStop()}
+                onExpire={() => void refreshLan()}
               />
             )}
 
@@ -1008,7 +1144,7 @@ export default function App() {
                   exit={{ opacity: 0 }}
                   transition={{ duration: 0.16, ease: 'easeOut' }}
                 >
-                  {error ? (
+                  {loadBlock === 'error' ? (
                     <div className="screen-pad">
                       <div className="error-card">
                         <span className="error-icon">
@@ -1024,7 +1160,7 @@ export default function App() {
                         </button>
                       </div>
                     </div>
-                  ) : loading ? (
+                  ) : loadBlock === 'loading' ? (
                     <SkeletonList />
                   ) : isLibraryView && libraryEmpty ? (
                     <EmptyState
@@ -1060,6 +1196,7 @@ export default function App() {
                       onRestore={handleRestoreTrash}
                       onPurge={handlePurgeTrash}
                       onEmpty={handleEmptyTrash}
+                      operationBusy={operationBusy}
                     />
                   ) : view === 'settings' ? (
                     <SettingsScreen
@@ -1078,10 +1215,12 @@ export default function App() {
                       onRestoreBackup={() => void handleRestoreBackup()}
                       detect={detect}
                       onDetectChange={(b: boolean) => void handleDetectChange(b)}
+                      operationBusy={operationBusy}
                       onRelocate={async (dest: string): Promise<boolean> => {
+                        if (!beginOperation()) return false;
                         try {
                           const path = await api.relocateLibrary(dest);
-                          setDetailId(null);
+                          clearLibraryScopedState();
                           await boot();
                           await loadExtras();
                           pushToast(path ? t.relocationDone : t.relocationSame);
@@ -1089,12 +1228,15 @@ export default function App() {
                         } catch (e) {
                           pushToast(errMsg(e), 'error');
                           return false;
+                        } finally {
+                          endOperation();
                         }
                       }}
                       onSwitchLibrary={async (dest: string): Promise<boolean> => {
+                        if (!beginOperation()) return false;
                         try {
                           await api.switchLibrary(dest);
-                          setDetailId(null);
+                          clearLibraryScopedState();
                           await boot();
                           await loadExtras();
                           pushToast(t.switchDone);
@@ -1102,6 +1244,8 @@ export default function App() {
                         } catch (e) {
                           pushToast(errMsg(e), 'error');
                           return false;
+                        } finally {
+                          endOperation();
                         }
                       }}
                       onPickFolder={async (): Promise<string | null> => {
@@ -1127,21 +1271,26 @@ export default function App() {
                       onSaveMeta={handleSaveMeta}
                       onJumpToFile={(id: number) => setDetailId(id)}
                       onDeleteFiles={handleDeleteFiles}
-                      onBulkEdit={(ids: number[]) => setBulkIds(ids)}
+                      onBulkEdit={(ids: number[]) =>
+                        openDialogGuarded(() => setBulkIds(ids))
+                      }
                       onNotify={(msg: string) => pushToast(msg)}
-                      onOpenPackageModal={() => setPackageOpen(true)}
+                      onOpenPackageModal={() =>
+                        openDialogGuarded(() => setPackageOpen(true))
+                      }
                       onVerifyPackage={() => void handleVerifyPackage()}
                       onImportPackage={() => void handleImportPackage()}
                       onExportBackup={() => void handleExportBackup()}
                       onExportPackage={handleExportPackage}
                       onNavigate={setView}
-                      query={query}
-                      setQuery={setQuery}
+                      resetKey={libraryResetKey}
                       sortKey={sortKey}
                       setSortKey={setSortKey}
                       onDropFiles={handleDropFiles}
                       nativeDragOver={nativeDragging}
                       busy={operationBusy}
+                      focusSearch={focusSearchRequest}
+                      onSearchFocused={() => setFocusSearchRequest(false)}
                     />
                   )}
                 </motion.div>
@@ -1154,10 +1303,16 @@ export default function App() {
             {importState && (
               <ImportReviewModal
                 t={t}
+                fa={fa}
                 items={importState.items}
                 skipped={importState.skipped}
                 skippedPaths={importState.skippedPaths}
                 failed={importState.failed}
+                missingNotice={
+                  importState.missingCount > 0
+                    ? `${formatCount(importState.missingCount, fa)} ${t.importedNotShown}`
+                    : ''
+                }
                 subjects={summary?.subjects ?? []}
                 onClose={() => setImportState(null)}
                 onSaveAll={handleSaveAllImport}

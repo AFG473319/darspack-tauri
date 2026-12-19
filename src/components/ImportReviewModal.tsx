@@ -5,7 +5,7 @@
 // from the filename suggestion. Closing without saving leaves the files
 // unclassified (visible under «بدون درس») — by design, never silently
 // classified. Skipped duplicates and failed reads are reported here too.
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import Icon from './Icon';
 import { KindTile, Modal } from './ui';
@@ -13,6 +13,7 @@ import SubjectField from './SubjectField';
 import { KINDS } from '../theme';
 import { errorMessage, type SaveFailure } from '../lib/sequential-save';
 import { parsePositiveIntField } from '../lib/metadata';
+import { formatCount } from '../lib/format';
 import type { Strings } from '../i18n';
 import type {
   FileKind,
@@ -32,51 +33,84 @@ type RowState = {
 
 export type ImportReviewItem = { file: LibraryFile; suggestion: ImportSuggestion };
 
+/** The pre-fill a row opens with, from its suggestion and record. */
+function initialRowFor(item: ImportReviewItem): RowState {
+  const { file, suggestion } = item;
+  return {
+    subject: suggestion.subject ?? '',
+    chapter:
+      suggestion.chapter != null
+        ? String(suggestion.chapter)
+        : file.chapter != null
+          ? String(file.chapter)
+          : '',
+    lesson:
+      suggestion.lesson != null
+        ? String(suggestion.lesson)
+        : file.lesson != null
+          ? String(file.lesson)
+          : '',
+    kind: suggestion.kind ?? file.kind ?? 'سایر',
+  };
+}
+
+/** A row differs from the pre-fill of the given item version. */
+function rowIsDirty(row: RowState, item: ImportReviewItem): boolean {
+  const base = initialRowFor(item);
+  return (
+    row.subject !== base.subject ||
+    row.chapter !== base.chapter ||
+    row.lesson !== base.lesson ||
+    row.kind !== base.kind
+  );
+}
+
+function sameRow(a: RowState, b: RowState): boolean {
+  return (
+    a.subject === b.subject &&
+    a.chapter === b.chapter &&
+    a.lesson === b.lesson &&
+    a.kind === b.kind
+  );
+}
+
 const SKIPPED_PATHS_SHOWN = 20;
+const NOTICE_SHOWN = 20;
+const REVIEW_PAGE_SIZE = 25;
 
 export default function ImportReviewModal({
   t,
+  fa,
   items,
   skipped,
   skippedPaths,
   failed,
+  missingNotice = '',
   subjects,
   onClose,
   onSaveAll,
 }: {
   t: Strings;
+  fa: boolean;
   items: ImportReviewItem[];
   skipped: SkippedDuplicate[];
   skippedPaths: string[];
   failed: string[];
+  missingNotice?: string;
   subjects: SubjectCount[];
   onClose: () => void;
   onSaveAll: (payloads: UpdateFileMetaPayload[]) => Promise<SaveFailure[]>;
 }) {
   const [rows, setRows] = useState<Record<number, RowState>>(() => {
     const init: Record<number, RowState> = {};
-    for (const { file, suggestion } of items) {
-      init[file.id] = {
-        subject: suggestion.subject ?? '',
-        chapter:
-          suggestion.chapter != null
-            ? String(suggestion.chapter)
-            : file.chapter != null
-              ? String(file.chapter)
-              : '',
-        lesson:
-          suggestion.lesson != null
-            ? String(suggestion.lesson)
-            : file.lesson != null
-              ? String(file.lesson)
-              : '',
-        kind: suggestion.kind ?? file.kind ?? 'سایر',
-      };
+    for (const item of items) {
+      init[item.file.id] = initialRowFor(item);
     }
     return init;
   });
   const [saving, setSaving] = useState(false);
   const [saveErrors, setSaveErrors] = useState<SaveFailure[]>([]);
+  const [visibleCount, setVisibleCount] = useState(REVIEW_PAGE_SIZE);
 
   const subjectNames = useMemo<string[]>(() => {
     const names = subjects.map((s) => s.name);
@@ -89,26 +123,37 @@ export default function ImportReviewModal({
   }, [subjects, items]);
 
   // A row is dirty when it differs from the pre-fill it opened with.
-  const dirty = items.some(({ file, suggestion }) => {
-    const row = rows[file.id];
-    if (!row) return false;
-    return (
-      row.subject !== (suggestion.subject ?? '') ||
-      row.chapter !==
-        (suggestion.chapter != null
-          ? String(suggestion.chapter)
-          : file.chapter != null
-            ? String(file.chapter)
-            : '') ||
-      row.lesson !==
-        (suggestion.lesson != null
-          ? String(suggestion.lesson)
-          : file.lesson != null
-            ? String(file.lesson)
-            : '') ||
-      row.kind !== (suggestion.kind ?? file.kind ?? 'سایر')
-    );
+  const dirty = items.some((item) => {
+    const row = rows[item.file.id];
+    return row ? rowIsDirty(row, item) : false;
   });
+
+  // When the item list changes under the dialog, rows with no edits
+  // of their own take the new pre-fill as their baseline; edited
+  // rows keep their values. New items gain a row from their pre-fill.
+  const prevItemsRef = useRef(items);
+  useEffect(() => {
+    const prev = prevItemsRef.current;
+    if (prev === items) return;
+    prevItemsRef.current = items;
+    setVisibleCount(REVIEW_PAGE_SIZE);
+    setRows((current) => {
+      let next = current;
+      for (const item of items) {
+        const init = initialRowFor(item);
+        const row = current[item.file.id];
+        if (!row) {
+          next = { ...next, [item.file.id]: init };
+          continue;
+        }
+        if (sameRow(row, init)) continue;
+        const old = prev.find((p) => p.file.id === item.file.id);
+        if (old && rowIsDirty(row, old)) continue;
+        next = { ...next, [item.file.id]: init };
+      }
+      return next;
+    });
+  }, [items]);
 
   const requestClose = (): void => {
     if (saving) return;
@@ -128,7 +173,7 @@ export default function ImportReviewModal({
       const validationErrors: SaveFailure[] = [];
       const payloads: UpdateFileMetaPayload[] = [];
       for (const { file, suggestion } of items) {
-        const row = rows[file.id];
+        const row = rows[file.id] ?? initialRowFor({ file, suggestion });
         const parsedChapter = parsePositiveIntField(row.chapter);
         const parsedLesson = parsePositiveIntField(row.lesson);
         const messages: string[] = [];
@@ -184,17 +229,30 @@ export default function ImportReviewModal({
         </div>
 
         <div className="modal-body">
+          <fieldset disabled={saving}>
+          {missingNotice && (
+            <div className="flag-box flag-box-warn" style={{ marginTop: 0 }} role="status">
+              <div className="flag-box-title">
+                <Icon name="triangle-alert" size={15} />
+                {t.failedTitle}
+              </div>
+              <p>{missingNotice}</p>
+            </div>
+          )}
           {skipped.length > 0 && (
             <div className="flag-box flag-box-dup" style={{ marginTop: 0 }}>
               <div className="flag-box-title">
                 <Icon name="copy" size={15} />
                 {t.skippedTitle}
               </div>
-              {skipped.map((s) => (
-                <p key={s.name}>
+              {skipped.slice(0, NOTICE_SHOWN).map((s, i) => (
+                <p key={`${s.name}-${i}`}>
                   {s.name} — {t.duplicate}: {s.duplicateOf}
                 </p>
               ))}
+              {skipped.length > NOTICE_SHOWN && (
+                <p>+{skipped.length - NOTICE_SHOWN} {t.moreItems}</p>
+              )}
             </div>
           )}
           {skippedPaths.length > 0 && (
@@ -219,9 +277,12 @@ export default function ImportReviewModal({
                 <Icon name="triangle-alert" size={15} />
                 {t.failedTitle}
               </div>
-              {failed.map((name) => (
-                <p key={name}>{name}</p>
+              {failed.slice(0, NOTICE_SHOWN).map((name, i) => (
+                <p key={`${name}-${i}`}>{name}</p>
               ))}
+              {failed.length > NOTICE_SHOWN && (
+                <p>+{failed.length - NOTICE_SHOWN} {t.moreItems}</p>
+              )}
             </div>
           )}
 
@@ -231,17 +292,20 @@ export default function ImportReviewModal({
                 <Icon name="triangle-alert" size={15} />
                 {t.saveFailedTitle}
               </div>
-              {saveErrors.map((failure) => (
+              {saveErrors.slice(0, NOTICE_SHOWN).map((failure) => (
                 <p key={`${failure.id}-${failure.name}`}>
                   {failure.name ? `${failure.name} — ${failure.message}` : failure.message}
                 </p>
               ))}
+              {saveErrors.length > NOTICE_SHOWN && (
+                <p>+{saveErrors.length - NOTICE_SHOWN} {t.moreItems}</p>
+              )}
             </div>
           )}
 
           <div className="review-list" style={{ marginTop: '1rem' }}>
-            {items.map(({ file, suggestion }) => {
-              const row = rows[file.id];
+            {items.slice(0, visibleCount).map(({ file, suggestion }) => {
+              const row = rows[file.id] ?? initialRowFor({ file, suggestion });
               const bandLabel =
                 suggestion.subjectConfidence === 'high'
                   ? t.confHigh
@@ -315,20 +379,44 @@ export default function ImportReviewModal({
               );
             })}
           </div>
+          {items.length > visibleCount && (
+            <div className="list-foot">
+              <span>
+                {t.showing} {formatCount(visibleCount, fa)} {t.of}{' '}
+                {formatCount(items.length, fa)}
+              </span>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => setVisibleCount((c) => c + REVIEW_PAGE_SIZE)}
+              >
+                {t.showMore}
+              </button>
+            </div>
+          )}
+          </fieldset>
         </div>
 
         <div className="modal-foot">
-          <button type="button" className="btn btn-ghost" onClick={requestClose} disabled={saving}>
-            {t.later}
-          </button>
-          <motion.button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => void handleSaveAll()}
-            disabled={saving}
-          >
-            {saving ? t.saving : t.saveAll}
-          </motion.button>
+          {items.length === 0 ? (
+            <button type="button" className="btn btn-primary" onClick={requestClose} disabled={saving}>
+              {t.close}
+            </button>
+          ) : (
+            <>
+              <button type="button" className="btn btn-ghost" onClick={requestClose} disabled={saving}>
+                {t.later}
+              </button>
+              <motion.button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void handleSaveAll()}
+                disabled={saving}
+              >
+                {saving ? t.saving : t.saveAll}
+              </motion.button>
+            </>
+          )}
         </div>
     </Modal>
   );

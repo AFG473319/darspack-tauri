@@ -26,6 +26,16 @@ fn err_text(e: impl std::fmt::Display) -> String {
     format!("خطا در کتابخانه: {e}")
 }
 
+/// A permit to commit work against the catalog. `hold` returns
+/// `Some` while the guarded operation is live; the returned
+/// permit must be held across the commit or rename it guards,
+/// and dropping it ends the hold. `None` means the operation
+/// must abort without committing. Callers that need no permit
+/// pass `None` for the gate itself.
+pub trait CommitGate: Send + Sync {
+    fn hold(&self) -> Option<Box<dyn Send + '_>>;
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubjectCount {
@@ -113,6 +123,26 @@ pub struct UpdateMeta {
     pub tags: Vec<String>,
 }
 
+/// One trash entry read and validated during phase 1 of a
+/// restore, ready for the placeholder/finish pair below.
+struct PendingRestore {
+    trash_name: String,
+    trash_path: PathBuf,
+    sidecar_path: PathBuf,
+    original_name: String,
+    orig_stored: String,
+    subject: Option<String>,
+    chapter: Option<i64>,
+    lesson: Option<i64>,
+    school_year: Option<String>,
+    kind: Option<String>,
+    note: String,
+    imported_at: String,
+    tags: Vec<String>,
+    size_bytes: i64,
+    sha: String,
+}
+
 /// Generous caps for editable metadata text, counted in chars.
 /// Legitimate values sit far below these; the caps only refuse
 /// unbounded payloads before any row is touched.
@@ -127,6 +157,20 @@ const MAX_CHAPTER_OR_LESSON: i64 = 40;
 const MAX_ORIGINAL_NAME_CHARS: usize = 500;
 const MAX_STORED_NAME_CHARS: usize = 255;
 const MAX_IMPORTED_AT_CHARS: usize = 64;
+
+type RepairTarget = (
+    i64,
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+);
+
+/// Age past which an interrupted attempt's leftovers (a
+/// placeholder row, an unreferenced stored file, a temp file)
+/// count as abandoned rather than still in flight.
+const STALE_GRACE_SECS: i64 = 300;
 
 pub struct Library {
     root: PathBuf,
@@ -172,6 +216,61 @@ impl Library {
         self.open_catalog(false)
     }
 
+    /// Open an existing library folder read-write without
+    /// creating or migrating anything and without sweeping
+    /// placeholder rows: the catalog file must already exist as
+    /// a regular file (a symbolic link at the catalog path is
+    /// refused), and the expected columns and schema version
+    /// are validated exactly as on the other open paths. This
+    /// is the open to use when merely serving a library another
+    /// process may be working in, where neither schema work nor
+    /// placeholder cleanup belongs. The returned handle's
+    /// `connect_existing_no_sweep` opens connections the same
+    /// way.
+    pub fn open_existing_readwrite_at(root: &Path) -> Result<Library, String> {
+        let lib = Library::new(root.to_path_buf());
+        let conn = lib.open_existing_catalog(false, true)?;
+        drop(conn);
+        Ok(lib)
+    }
+
+    /// Open the existing catalog read-write with no creation, no
+    /// schema work, and no placeholder sweep. The catalog path
+    /// must be a regular file, not a symbolic link.
+    pub fn connect_existing_no_sweep(&self) -> Result<Connection, String> {
+        self.open_existing_catalog(false, true)
+    }
+
+    /// Shared no-create open: refuse a missing catalog, open it
+    /// read-write without creating the file, then validate the
+    /// expected columns. `sweep` keeps the desktop open's
+    /// placeholder cleanup; `refuse_symlink` additionally
+    /// refuses a catalog reached through a symbolic link.
+    fn open_existing_catalog(
+        &self,
+        sweep: bool,
+        refuse_symlink: bool,
+    ) -> Result<Connection, String> {
+        let catalog = self.db_path();
+        let missing = || {
+            "کتابخانه در این پوشه پیدا نشد؛ پوشه‌ی کتابخانه وجود ندارد یا هنوز ساخته نشده است."
+                .to_string()
+        };
+        let metadata = std::fs::symlink_metadata(&catalog).map_err(|_| missing())?;
+        if refuse_symlink && metadata.file_type().is_symlink() {
+            return Err("کاتالوگ کتابخانه یک پیوند نمادین است و باز نشد.".to_string());
+        }
+        if !catalog.is_file() {
+            return Err(missing());
+        }
+        let conn = db::open_existing_readwrite(&catalog).map_err(err_text)?;
+        db::validate_expected_columns(&conn).map_err(err_text)?;
+        if sweep {
+            let _ = self.sweep_stale_placeholders(&conn);
+        }
+        Ok(conn)
+    }
+
     fn open_catalog(&self, create: bool) -> Result<Connection, String> {
         if create {
             std::fs::create_dir_all(self.root.join("files")).map_err(err_text)?;
@@ -185,23 +284,20 @@ impl Library {
             // name by an interrupted import are a different matter:
             // stale ones are swept here (see the sweep's grace rule).
             let _ = self.sweep_stale_placeholders(&conn);
+            // Files an interrupted attempt left behind in the
+            // files folder follow the same grace rule: aged
+            // unreferenced stored files are quarantined and
+            // aged temp files reaped. Desktop open only.
+            let _ = self.quarantine_orphans_and_reap_temps(&conn, SystemTime::now());
             Ok(conn)
         } else {
             // An existing folder only: never create the catalog, the
             // files folder, or any table. A catalog that vanished
-            // after the check above still refuses in the no-create
-            // open, and a catalog missing expected columns refuses
-            // in the validation instead of being silently rebuilt.
-            if !self.db_path().is_file() {
-                return Err(
-                    "کتابخانه در این پوشه پیدا نشد؛ پوشه‌ی کتابخانه وجود ندارد یا هنوز ساخته نشده است."
-                        .to_string(),
-                );
-            }
-            let conn = db::open_existing_readwrite(&self.db_path()).map_err(err_text)?;
-            db::validate_expected_columns(&conn).map_err(err_text)?;
-            let _ = self.sweep_stale_placeholders(&conn);
-            Ok(conn)
+            // after the check still refuses in the no-create open,
+            // and a catalog missing expected columns refuses in the
+            // validation instead of being silently rebuilt. The
+            // desktop open keeps its placeholder sweep.
+            self.open_existing_catalog(true, false)
         }
     }
 
@@ -215,22 +311,18 @@ impl Library {
     /// only until its rename and update land, which follow the
     /// commit immediately. The sweep therefore deletes a row only
     /// when its import stamp is older than a short grace period,
-    /// parsed safely; an unparseable stamp cannot belong to a live
-    /// attempt (live stamps always parse) and counts as stale.
+    /// parsed safely. A stamp that does not parse proves nothing
+    /// about the row's age, so such a row is always kept: deleting
+    /// a row another process may still hold would strand the file
+    /// that process is about to place under the row's name.
     /// Each delete is conditional on the id, the empty stored name,
     /// and the exact stamp read, inside one IMMEDIATE transaction.
-    pub(crate) fn sweep_stale_placeholders(
-        &self,
-        conn: &Connection,
-    ) -> Result<usize, String> {
-        const GRACE_SECS: i64 = 300;
+    pub(crate) fn sweep_stale_placeholders(&self, conn: &Connection) -> Result<usize, String> {
         let mut stmt = conn
             .prepare("SELECT id, imported_at FROM files WHERE stored_name = ''")
             .map_err(err_text)?;
         let rows = stmt
-            .query_map([], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
             .map_err(err_text)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(err_text)?;
@@ -239,12 +331,9 @@ impl Library {
         let stale: Vec<(i64, String)> = rows
             .into_iter()
             .filter(|(_, imported_at)| {
-                match chrono::NaiveDateTime::parse_from_str(
-                    imported_at,
-                    "%Y-%m-%dT%H:%M:%S",
-                ) {
-                    Ok(stamp) => (now - stamp).num_seconds() > GRACE_SECS,
-                    Err(_) => true,
+                match chrono::NaiveDateTime::parse_from_str(imported_at, "%Y-%m-%dT%H:%M:%S") {
+                    Ok(stamp) => (now - stamp).num_seconds() > STALE_GRACE_SECS,
+                    Err(_) => false,
                 }
             })
             .collect();
@@ -269,6 +358,133 @@ impl Library {
         })
     }
 
+    /// Clean up what an interrupted attempt can leave behind in
+    /// the files folder, judged against `now` with the same
+    /// grace the placeholder sweep uses. Two kinds of leftover:
+    ///
+    /// - A regular file with a generated stored name that no
+    ///   catalog row references, older than the grace, is moved
+    ///   (never deleted) into `files/.orphans/`, keeping its
+    ///   content reachable for inspection. Younger files and
+    ///   referenced files are never touched, and non-numeric
+    ///   names are left alone entirely.
+    /// - Temp files older than the grace are removed: import
+    ///   temps (`.imp_tmp_…`, `.imp_pkg_tmp_…`) in `files/`,
+    ///   catalog snapshot files (`.catalog-snapshot-…`) at the
+    ///   library root, and empty snapshot folders
+    ///   (`.darspack-snapshot-…`) at the root. A snapshot folder
+    ///   that still holds anything is left exactly as it is.
+    ///
+    /// Only regular files are ever moved or removed. Returns
+    /// how many entries were handled. Runs on the desktop open
+    /// path only, after the placeholder sweep.
+    pub(crate) fn quarantine_orphans_and_reap_temps(
+        &self,
+        conn: &Connection,
+        now: SystemTime,
+    ) -> Result<usize, String> {
+        fn is_stale(metadata: &std::fs::Metadata, now: SystemTime) -> bool {
+            metadata
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .map(|age| age.as_secs() > STALE_GRACE_SECS as u64)
+                .unwrap_or(false)
+        }
+        let files_dir = self.root.join("files");
+        if !dir_is_plain(&files_dir) {
+            return Ok(0);
+        }
+        let mut stmt = conn
+            .prepare("SELECT stored_name FROM files WHERE stored_name <> ''")
+            .map_err(err_text)?;
+        let referenced: HashSet<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(err_text)?
+            .collect::<Result<HashSet<_>, _>>()
+            .map_err(err_text)?;
+        drop(stmt);
+
+        let mut handled = 0usize;
+        let orphans_dir = files_dir.join(".orphans");
+        let mut orphans_ready = false;
+        let entries: Vec<PathBuf> = std::fs::read_dir(&files_dir)
+            .map(|read| read.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        for path in &entries {
+            let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            let Ok(md) = std::fs::symlink_metadata(path) else {
+                continue;
+            };
+            if !md.is_file() {
+                continue;
+            }
+            if name.starts_with(".imp_tmp_") || name.starts_with(".imp_pkg_tmp_") {
+                if is_stale(&md, now) && std::fs::remove_file(path).is_ok() {
+                    handled += 1;
+                }
+                continue;
+            }
+            if referenced.contains(&name)
+                || !is_plain_stored_name(&name)
+                || numeric_file_prefix(&name).is_none()
+                || !is_stale(&md, now)
+            {
+                continue;
+            }
+            if !orphans_ready {
+                ensure_dir_not_symlink(&orphans_dir)?;
+                std::fs::create_dir_all(&orphans_dir).map_err(err_text)?;
+                ensure_dir_not_symlink(&orphans_dir)?;
+                orphans_ready = true;
+            }
+            let (stem, ext) = match name.rfind('.') {
+                Some(dot) if dot > 0 => (name[..dot].to_string(), name[dot..].to_string()),
+                _ => (name.clone(), String::new()),
+            };
+            let mut candidate = name.clone();
+            let mut n = 1;
+            while dir_entry_occupied(&orphans_dir, &candidate) {
+                candidate = format!("{stem}~{n}{ext}");
+                n += 1;
+            }
+            claim_move_no_overwrite(path, &orphans_dir.join(&candidate))?;
+            handled += 1;
+        }
+
+        if dir_is_plain(&self.root) {
+            let root_entries: Vec<PathBuf> = std::fs::read_dir(&self.root)
+                .map(|read| read.flatten().map(|e| e.path()).collect())
+                .unwrap_or_default();
+            for path in &root_entries {
+                let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                    continue;
+                };
+                let Ok(md) = std::fs::symlink_metadata(path) else {
+                    continue;
+                };
+                if name.starts_with(".catalog-snapshot-") && md.is_file() {
+                    if is_stale(&md, now) && std::fs::remove_file(path).is_ok() {
+                        handled += 1;
+                    }
+                } else if name.starts_with(".darspack-snapshot-")
+                    && md.is_dir()
+                    && !md.file_type().is_symlink()
+                    && is_stale(&md, now)
+                    && std::fs::read_dir(path)
+                        .map(|mut read| read.next().is_none())
+                        .unwrap_or(false)
+                    && std::fs::remove_dir(path).is_ok()
+                {
+                    handled += 1;
+                }
+            }
+        }
+        Ok(handled)
+    }
+
     /// One stat pass over the catalogued files: clear a row whose
     /// stored file is gone, set a row whose file is back. No
     /// hashing — presence only. Rows with a stored name that is
@@ -280,6 +496,20 @@ impl Library {
     /// catalog snapshot): they ask for the pass directly instead
     /// of paying it on every open.
     pub(crate) fn reconcile_available(&self, conn: &Connection) -> Result<(), String> {
+        self.reconcile_available_gated(conn, None)
+    }
+
+    /// Availability refresh that holds a commit-gate permit
+    /// across its write transaction. The read and stat pass run
+    /// unconditionally; when a write-back is needed and the
+    /// gate refuses, no writes happen and the pass still
+    /// reports success, since a stale flag is refreshed by the
+    /// next pass that may write.
+    pub fn reconcile_available_gated(
+        &self,
+        conn: &Connection,
+        gate: Option<&dyn CommitGate>,
+    ) -> Result<(), String> {
         let mut stmt = conn
             .prepare("SELECT id, stored_name, available FROM files")
             .map_err(err_text)?;
@@ -298,8 +528,7 @@ impl Library {
         let files_dir = self.root.join("files");
         let mut updates: Vec<(i64, bool)> = Vec::new();
         for (id, stored_name, available) in &rows {
-            let present = is_plain_stored_name(stored_name)
-                && files_dir.join(stored_name).is_file();
+            let present = stored_file_present(&files_dir, stored_name);
             if present != (*available != 0) {
                 updates.push((*id, present));
             }
@@ -307,6 +536,13 @@ impl Library {
         if updates.is_empty() {
             return Ok(());
         }
+        let _permit: Option<Box<dyn Send + '_>> = match gate {
+            None => None,
+            Some(gate) => match gate.hold() {
+                Some(permit) => Some(permit),
+                None => return Ok(()),
+            },
+        };
         // One IMMEDIATE transaction for the write-back: the read
         // above ran in autocommit, so no deferred snapshot is held
         // across the upgrade to a write.
@@ -362,9 +598,7 @@ impl Library {
             )
             .map_err(err_text)?;
         let groups = stmt
-            .query_map([], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-            })
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
             .map_err(err_text)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(err_text)?;
@@ -393,56 +627,56 @@ impl Library {
             let tx = conn.unchecked_transaction().map_err(err_text)?;
             let keys = {
                 let mut key_stmt = tx
-            .prepare("SELECT id, sha256, name_norm FROM files")
-            .map_err(err_text)?;
-        let keys = key_stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(err_text)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(err_text)?;
+                    .prepare("SELECT id, sha256, name_norm FROM files")
+                    .map_err(err_text)?;
+                let keys = key_stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(err_text)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(err_text)?;
                 drop(key_stmt);
                 keys
             };
             let rows = {
                 let mut stmt = tx
-            .prepare(
-                "SELECT f.id, f.original_name, f.stored_name, f.size_bytes, f.sha256, \
+                    .prepare(
+                        "SELECT f.id, f.original_name, f.stored_name, f.size_bytes, f.sha256, \
                  f.imported_at, f.subject_id, s.name, f.chapter, f.lesson, \
                  f.school_year, f.kind, f.note, f.available \
                  FROM files f LEFT JOIN subjects s ON s.id = f.subject_id \
                  ORDER BY f.imported_at DESC, f.id DESC",
-            )
-            .map_err(err_text)?;
-        let mut rows = stmt
-            .query_map([], |r| {
-                Ok(FileRow {
-                    id: r.get(0)?,
-                    original_name: r.get(1)?,
-                    stored_name: r.get(2)?,
-                    size_bytes: r.get(3)?,
-                    sha256: r.get(4)?,
-                    imported_at: r.get(5)?,
-                    subject_id: r.get(6)?,
-                    subject_name: r.get(7)?,
-                    chapter: r.get(8)?,
-                    lesson: r.get(9)?,
-                    school_year: r.get(10)?,
-                    kind: r.get(11)?,
-                    note: r.get::<_, Option<String>>(12)?.unwrap_or_default(),
-                    tags: Vec::new(),
-                    available: r.get::<_, i64>(13)? != 0,
-                    issue: FileIssue::default(),
-                })
-            })
-            .map_err(err_text)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(err_text)?;
+                    )
+                    .map_err(err_text)?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok(FileRow {
+                            id: r.get(0)?,
+                            original_name: r.get(1)?,
+                            stored_name: r.get(2)?,
+                            size_bytes: r.get(3)?,
+                            sha256: r.get(4)?,
+                            imported_at: r.get(5)?,
+                            subject_id: r.get(6)?,
+                            subject_name: r.get(7)?,
+                            chapter: r.get(8)?,
+                            lesson: r.get(9)?,
+                            school_year: r.get(10)?,
+                            kind: r.get(11)?,
+                            note: r.get::<_, Option<String>>(12)?.unwrap_or_default(),
+                            tags: Vec::new(),
+                            available: r.get::<_, i64>(13)? != 0,
+                            issue: FileIssue::default(),
+                        })
+                    })
+                    .map_err(err_text)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(err_text)?;
                 drop(stmt);
                 rows
             };
@@ -460,9 +694,7 @@ impl Library {
                     )
                     .map_err(err_text)?;
                 let tag_rows = stmt
-                    .query_map([], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-                    })
+                    .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
                     .map_err(err_text)?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(err_text)?;
@@ -484,8 +716,7 @@ impl Library {
             let files_dir = self.root.join("files");
             let mut updates: Vec<(i64, bool)> = Vec::new();
             for row in rows.iter_mut() {
-                let present = is_plain_stored_name(&row.stored_name)
-                    && files_dir.join(&row.stored_name).is_file();
+                let present = stored_file_present(&files_dir, &row.stored_name);
                 if present != row.available {
                     row.available = present;
                     updates.push((row.id, present));
@@ -572,11 +803,7 @@ impl Library {
     /// and the availability flag is refreshed for this row alone
     /// (one stat, persisted only when stale). Returns `Ok(None)`
     /// when no row carries the id.
-    pub fn file_by_id(
-        &self,
-        conn: &Connection,
-        file_id: i64,
-    ) -> Result<Option<FileRow>, String> {
+    pub fn file_by_id(&self, conn: &Connection, file_id: i64) -> Result<Option<FileRow>, String> {
         let found = conn
             .query_row(
                 "SELECT f.id, f.original_name, f.stored_name, f.size_bytes, f.sha256, \
@@ -634,8 +861,7 @@ impl Library {
         }
 
         let files_dir = self.root.join("files");
-        let present = is_plain_stored_name(&row.stored_name)
-            && files_dir.join(&row.stored_name).is_file();
+        let present = stored_file_present(&files_dir, &row.stored_name);
         if present != row.available {
             row.available = present;
             // Single conditional autocommit update for this row.
@@ -651,11 +877,7 @@ impl Library {
     }
 
     /// Replace one file's editable metadata in a single transaction.
-    pub fn update_meta(
-        &self,
-        conn: &mut Connection,
-        meta: &UpdateMeta,
-    ) -> Result<FileRow, String> {
+    pub fn update_meta(&self, conn: &mut Connection, meta: &UpdateMeta) -> Result<FileRow, String> {
         // Bounds first: chapter/lesson are 1-based when present,
         // and every text field has a generous length cap. An
         // empty subject stays legitimate (it clears the subject,
@@ -682,18 +904,19 @@ impl Library {
         if meta.note.chars().count() > MAX_NOTE_CHARS {
             return Err("یادداشت بیش از حد طولانی است".to_string());
         }
-        if meta.tags.len() > MAX_TAGS
-            || meta
-                .tags
-                .iter()
-                .any(|t| t.chars().count() > MAX_TAG_CHARS)
+        if meta.tags.len() > MAX_TAGS || meta.tags.iter().any(|t| t.chars().count() > MAX_TAG_CHARS)
         {
             return Err("برچسب‌ها بیش از حد طولانی یا زیاد هستند".to_string());
         }
         let kind = db::resolve_kind(meta.kind.as_deref().unwrap_or(""))
             .ok_or_else(|| "نوع فایل معتبر نیست".to_string())?;
 
-        let tx = conn.transaction().map_err(err_text)?;
+        // One IMMEDIATE transaction spans the read of the row's
+        // name and every write below, so no other connection's
+        // commit can slip between the read and the update.
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(err_text)?;
         let original_name: String = tx
             .query_row(
                 "SELECT original_name FROM files WHERE id = ?1",
@@ -759,21 +982,29 @@ impl Library {
     /// and one same-name conflict pair so flagging can be seen working.
     pub fn seed_sample(&self, conn: &mut Connection) -> Result<usize, String> {
         let files_dir = self.root.join("files");
-        // Every file written while the seed transaction is open is
-        // tracked: if any step fails, the transaction rolls the
-        // rows back and the tracked files are removed here, so a
-        // failed seed leaves neither rows nor files behind and a
+        // Every file written while the seed runs is tracked: a
+        // failure removes the temps and the files this attempt
+        // moved, and the transaction rollback removes the rows, so
+        // a failed seed leaves neither rows nor files behind and a
         // retry starts clean. Temp names are the importer's unique
-        // ones, so a concurrent seed attempt cannot collide. A
-        // destination is tracked only after this attempt's move
-        // claims it, so cleanup can never remove a file another
-        // attempt created.
+        // ones, so a concurrent seed attempt cannot collide.
         let mut created: Vec<PathBuf> = Vec::new();
         let seeded = (|| -> Result<(), String> {
-            // The IMMEDIATE transaction is held from the emptiness
-            // check on: a second seed attempt waits for the first
-            // to commit, then sees a non-empty catalog and refuses
+            // Write and flush the sample contents before taking the
+            // write lock; slow file writes never hold other writers
+            // out of the catalog. The IMMEDIATE transaction below
+            // spans the emptiness check and the quick moves and row
+            // inserts: a second seed attempt waits for the first to
+            // commit, then sees a non-empty catalog and refuses
             // before writing anything.
+            let mut prepared: Vec<(PathBuf, &SampleSpec)> = Vec::new();
+            for spec in SAMPLE.iter() {
+                let tmp_path = import_temp_path(&files_dir);
+                created.push(tmp_path.clone());
+                std::fs::write(&tmp_path, spec.content).map_err(err_text)?;
+                sync_file_and_parent(&tmp_path)?;
+                prepared.push((tmp_path, spec));
+            }
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(err_text)?;
@@ -786,18 +1017,12 @@ impl Library {
                         .to_string(),
                 );
             }
-            for spec in SAMPLE.iter() {
-                let tmp_path = import_temp_path(&files_dir);
-                created.push(tmp_path.clone());
-                std::fs::write(&tmp_path, spec.content).map_err(err_text)?;
-                let _ = sync_file_and_parent(&tmp_path);
+            for (tmp_path, spec) in &prepared {
                 let sha = sha256_hex(spec.content.as_bytes());
                 let size = spec.content.len() as i64;
 
                 let subject_id: Option<i64> = match spec.subject {
-                    Some(name) => {
-                        db::get_or_create(&tx, "subjects", name).map_err(err_text)?
-                    }
+                    Some(name) => db::get_or_create(&tx, "subjects", name).map_err(err_text)?,
                     None => None,
                 };
 
@@ -832,19 +1057,19 @@ impl Library {
                     .unwrap_or("txt");
                 let stored_name = format!("{id:06}.{ext}");
                 let dest_path = files_dir.join(&stored_name);
-                if dest_path.exists() {
-                    // Never overwrite whatever is already at the
-                    // target (an orphan file, a blocking folder).
-                    // The target is not tracked for cleanup, so
-                    // the failure path below cannot remove it;
-                    // only files this seed attempt created are.
+                // Never overwrite whatever is already at the target
+                // (an orphan file, a blocking folder or link). The
+                // target is not tracked for cleanup before the claim,
+                // so the failure path below cannot remove it; only
+                // files this seed attempt created are.
+                if std::fs::symlink_metadata(&dest_path).is_ok() {
                     return Err("نام ذخیره‌شده‌ی مقصد از قبل وجود دارد".to_string());
                 }
                 // Claim the destination without overwriting, and
                 // track it only once this attempt owns it.
-                claim_move_no_overwrite(&tmp_path, &dest_path)?;
+                claim_move_no_overwrite(tmp_path, &dest_path)?;
                 created.push(dest_path.clone());
-                let _ = sync_file_and_parent(&dest_path);
+                sync_file_and_parent(&dest_path)?;
                 let updated = tx
                     .execute(
                         "UPDATE files SET stored_name = ?1 WHERE id = ?2 \
@@ -857,9 +1082,7 @@ impl Library {
                 }
 
                 for tag in spec.tags {
-                    if let Some(tag_id) =
-                        db::get_or_create(&tx, "tags", tag).map_err(err_text)?
-                    {
+                    if let Some(tag_id) = db::get_or_create(&tx, "tags", tag).map_err(err_text)? {
                         tx.execute(
                             "INSERT OR IGNORE INTO file_tags(file_id, tag_id) VALUES (?1, ?2)",
                             params![id, tag_id],
@@ -868,8 +1091,7 @@ impl Library {
                     }
                 }
             }
-            db::log(&tx, "seed_sample", &format!("{} files", SAMPLE.len()))
-                .map_err(err_text)?;
+            db::log(&tx, "seed_sample", &format!("{} files", SAMPLE.len())).map_err(err_text)?;
             tx.commit().map_err(err_text)
         })();
         if seeded.is_err() {
@@ -895,108 +1117,116 @@ impl Library {
         let mut entries: Vec<TrashEntry> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
 
-        if let Ok(read) = std::fs::read_dir(&meta_dir) {
-            for item in read.flatten() {
-                let path = item.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                    continue;
-                }
-                let Some(trash_name) = path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                else {
-                    continue;
-                };
-                if trash_name.is_empty()
-                    || !is_plain_stored_name(&trash_name)
-                    || !seen.insert(trash_name.clone())
-                {
-                    // Only names the purge path accepts are
-                    // surfaced, so every listed entry is purgeable.
-                    continue;
-                }
-                let parsed = std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
-                let Some(v) = parsed else {
-                    // Corrupt or unreadable sidecar: surface the
-                    // entry from the file name alone.
-                    let size_bytes = if is_plain_stored_name(&trash_name) {
-                        std::fs::metadata(trash_dir.join(&trash_name))
-                            .map(|md| md.len() as i64)
-                            .unwrap_or(0)
-                    } else {
-                        0
+        if dir_is_plain(&files_dir) && dir_is_plain(&meta_dir) {
+            if let Ok(read) = std::fs::read_dir(&meta_dir) {
+                for item in read.flatten() {
+                    let path = item.path();
+                    if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                        continue;
+                    }
+                    let Some(trash_name) =
+                        path.file_stem().map(|s| s.to_string_lossy().into_owned())
+                    else {
+                        continue;
                     };
+                    if trash_name.is_empty()
+                        || !is_plain_stored_name(&trash_name)
+                        || !seen.insert(trash_name.clone())
+                    {
+                        // Only names the purge path accepts are
+                        // surfaced, so every listed entry is purgeable.
+                        continue;
+                    }
+                    let parsed = read_text_capped(&path, MAX_SIDECAR_BYTES)
+                        .ok()
+                        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+                    let Some(v) = parsed else {
+                        // Corrupt or unreadable sidecar: surface the
+                        // entry from the file name alone.
+                        let size_bytes = if is_plain_stored_name(&trash_name) {
+                            std::fs::symlink_metadata(trash_dir.join(&trash_name))
+                                .map(|md| {
+                                    if md.is_file() && !md.file_type().is_symlink() {
+                                        md.len() as i64
+                                    } else {
+                                        0
+                                    }
+                                })
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        entries.push(TrashEntry {
+                            trash_name: trash_name.clone(),
+                            original_name: trash_name.clone(),
+                            stored_name: trash_name,
+                            subject_name: None,
+                            kind: None,
+                            size_bytes,
+                            deleted_at: None,
+                        });
+                        continue;
+                    };
+                    let get_str = |keys: &[&str]| -> Option<String> {
+                        keys.iter()
+                            .find_map(|k| v.get(*k).and_then(|x| x.as_str()).map(str::to_string))
+                    };
+                    let stored_name = get_str(&["stored_name"]).unwrap_or_default();
+                    let mut size_bytes = v
+                        .get("size_bytes")
+                        .or_else(|| v.get("size"))
+                        .and_then(|x| x.as_i64())
+                        .unwrap_or(0);
+                    if size_bytes == 0 && is_plain_stored_name(&trash_name) {
+                        if let Ok(md) = std::fs::symlink_metadata(trash_dir.join(&trash_name)) {
+                            if md.is_file() && !md.file_type().is_symlink() {
+                                size_bytes = md.len() as i64;
+                            }
+                        }
+                    }
                     entries.push(TrashEntry {
                         trash_name: trash_name.clone(),
-                        original_name: trash_name.clone(),
-                        stored_name: trash_name,
-                        subject_name: None,
-                        kind: None,
+                        original_name: get_str(&["original_name", "name"])
+                            .unwrap_or_else(|| stored_name.clone()),
+                        stored_name,
+                        subject_name: get_str(&["subject", "subject_name"]),
+                        kind: get_str(&["kind"]),
                         size_bytes,
-                        deleted_at: None,
+                        deleted_at: get_str(&["deleted_at", "deleted", "ts"]),
                     });
-                    continue;
-                };
-                let get_str = |keys: &[&str]| -> Option<String> {
-                    keys.iter()
-                        .find_map(|k| v.get(*k).and_then(|x| x.as_str()).map(str::to_string))
-                };
-                let stored_name = get_str(&["stored_name"]).unwrap_or_default();
-                let mut size_bytes = v
-                    .get("size_bytes")
-                    .or_else(|| v.get("size"))
-                    .and_then(|x| x.as_i64())
-                    .unwrap_or(0);
-                if size_bytes == 0 && is_plain_stored_name(&trash_name) {
-                    if let Ok(md) = std::fs::metadata(trash_dir.join(&trash_name)) {
-                        size_bytes = md.len() as i64;
-                    }
                 }
-                entries.push(TrashEntry {
-                    trash_name: trash_name.clone(),
-                    original_name: get_str(&["original_name", "name"])
-                        .unwrap_or_else(|| stored_name.clone()),
-                    stored_name,
-                    subject_name: get_str(&["subject", "subject_name"]),
-                    kind: get_str(&["kind"]),
-                    size_bytes,
-                    deleted_at: get_str(&["deleted_at", "deleted", "ts"]),
-                });
             }
         }
 
         // Trash files with no sidecar (or with the sidecar folder
         // gone entirely) still list, so they can be purged.
-        if let Ok(read) = std::fs::read_dir(&trash_dir) {
-            for item in read.flatten() {
-                let name = item.file_name().to_string_lossy().into_owned();
-                if name.is_empty()
-                    || !is_plain_stored_name(&name)
-                    || !seen.insert(name.clone())
-                {
-                    continue;
+        if dir_is_plain(&files_dir) && dir_is_plain(&trash_dir) {
+            if let Ok(read) = std::fs::read_dir(&trash_dir) {
+                for item in read.flatten() {
+                    let name = item.file_name().to_string_lossy().into_owned();
+                    if name.is_empty() || !is_plain_stored_name(&name) || !seen.insert(name.clone())
+                    {
+                        continue;
+                    }
+                    let is_file = std::fs::symlink_metadata(item.path())
+                        .map(|md| md.is_file() && !md.file_type().is_symlink())
+                        .unwrap_or(false);
+                    if !is_file {
+                        continue;
+                    }
+                    let size_bytes = std::fs::symlink_metadata(item.path())
+                        .map(|md| md.len() as i64)
+                        .unwrap_or(0);
+                    entries.push(TrashEntry {
+                        trash_name: name.clone(),
+                        original_name: name.clone(),
+                        stored_name: name,
+                        subject_name: None,
+                        kind: None,
+                        size_bytes,
+                        deleted_at: None,
+                    });
                 }
-                let is_file = item
-                    .file_type()
-                    .map(|ft| ft.is_file())
-                    .unwrap_or_else(|_| item.path().is_file());
-                if !is_file {
-                    continue;
-                }
-                let size_bytes = std::fs::metadata(item.path())
-                    .map(|md| md.len() as i64)
-                    .unwrap_or(0);
-                entries.push(TrashEntry {
-                    trash_name: name.clone(),
-                    original_name: name.clone(),
-                    stored_name: name,
-                    subject_name: None,
-                    kind: None,
-                    size_bytes,
-                    deleted_at: None,
-                });
             }
         }
 
@@ -1047,6 +1277,79 @@ pub struct ImportReport {
 
 fn now_iso() -> String {
     chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string()
+}
+
+/// Placeholder-begin step of a restore: allocate the next id and
+/// commit the placeholder row (empty stored name) for `item`. The
+/// stamp written here is the allocation time, never the sidecar's
+/// original import stamp: a placeholder sweep in another process
+/// judges a live row by this stamp, so a sidecar stamp from long
+/// ago (or one that does not parse at all) must not be able to
+/// make a live row look abandoned. The original stamp is written
+/// back by `finish_restore_placeholder` once the file is in place,
+/// so a finished restore carries exactly the sidecar's values.
+fn insert_restore_placeholder(
+    conn: &mut Connection,
+    item: &PendingRestore,
+    id_floor: &mut i64,
+) -> Result<i64, String> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(err_text)?;
+    let subject_id: Option<i64> = match &item.subject {
+        Some(subject) if !subject.trim().is_empty() => {
+            db::get_or_create(&tx, "subjects", subject).map_err(err_text)?
+        }
+        _ => None,
+    };
+    let db_max: i64 = tx
+        .query_row("SELECT COALESCE(MAX(id), 0) FROM files", [], |r| r.get(0))
+        .map_err(err_text)?;
+    let Some(id) = db_max.max(*id_floor).checked_add(1) else {
+        return Err("شناسه‌ی فایل بعدی در دسترس نیست".to_string());
+    };
+    *id_floor = id;
+    tx.execute(
+        "INSERT INTO files(id, stored_name, original_name, name_norm, size_bytes, \
+         sha256, imported_at, subject_id, chapter, lesson, school_year, kind, \
+         note, available) \
+         VALUES (?1, '', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0)",
+        params![
+            id,
+            item.original_name,
+            match_key(&item.original_name),
+            item.size_bytes,
+            item.sha,
+            now_iso(),
+            subject_id,
+            item.chapter,
+            item.lesson,
+            item.school_year,
+            item.kind,
+            item.note,
+        ],
+    )
+    .map_err(err_text)?;
+    tx.commit().map_err(err_text)?;
+    Ok(id)
+}
+
+/// Placeholder-finish step of a restore: name the placed file on
+/// its placeholder row and write back the sidecar's original
+/// import stamp. Conditional on the empty stored name, so it can
+/// only ever finish the placeholder this attempt inserted.
+fn finish_restore_placeholder(
+    conn: &Connection,
+    id: i64,
+    stored_name: &str,
+    imported_at: &str,
+) -> Result<usize, String> {
+    conn.execute(
+        "UPDATE files SET stored_name = ?1, available = 1, imported_at = ?3 \
+         WHERE id = ?2 AND stored_name = ''",
+        params![stored_name, id, imported_at],
+    )
+    .map_err(err_text)
 }
 
 /// Streaming SHA-256 of a whole file (the dedup key).
@@ -1100,15 +1403,53 @@ fn immediate_write<T>(
 /// directory handle at all.
 pub(crate) fn sync_file_and_parent(path: &Path) -> Result<(), String> {
     {
-        let file = std::fs::File::open(path).map_err(err_text)?;
-        file.sync_all().map_err(err_text)?;
-    }
-    if let Some(parent) = path.parent() {
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
+        // On Windows read-only handles refuse `FlushFileBuffers`, so
+        // sync through a write handle; a read-only attribute on the
+        // file is lifted only for the sync and put back afterwards.
+        #[cfg(windows)]
+        {
+            let metadata = std::fs::metadata(path).map_err(err_text)?;
+            let was_readonly = metadata.permissions().readonly();
+            if was_readonly {
+                let mut writable = metadata.permissions();
+                writable.set_readonly(false);
+                std::fs::set_permissions(path, writable).map_err(err_text)?;
+            }
+            let synced = std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .and_then(|file| file.sync_all())
+                .map_err(err_text);
+            if was_readonly {
+                if let Ok(metadata) = std::fs::metadata(path) {
+                    let mut readonly = metadata.permissions();
+                    readonly.set_readonly(true);
+                    let _ = std::fs::set_permissions(path, readonly);
+                }
+            }
+            synced?;
+        }
+        #[cfg(not(windows))]
+        {
+            let file = std::fs::File::open(path).map_err(err_text)?;
+            file.sync_all().map_err(err_text)?;
         }
     }
+    if let Some(parent) = path.parent() {
+        sync_dir(parent)?;
+    }
     Ok(())
+}
+
+/// Flush a directory entry change where the platform lets a directory
+/// be opened as a file; platforms that refuse directory handles skip
+/// this step instead of failing an already completed operation.
+fn sync_dir(path: &Path) -> Result<(), String> {
+    match std::fs::File::open(path) {
+        Ok(dir) => dir.sync_all().map_err(err_text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Ok(()),
+    }
 }
 
 /// Move `src` to `dest` claiming the destination without ever
@@ -1120,7 +1461,7 @@ pub(crate) fn sync_file_and_parent(path: &Path) -> Result<(), String> {
 /// fallback checks the destination is absent and renames; a race
 /// in that narrow window can still refuse on platforms whose
 /// rename refuses an occupied target.
-fn claim_move_no_overwrite(src: &Path, dest: &Path) -> Result<(), String> {
+pub(crate) fn claim_move_no_overwrite(src: &Path, dest: &Path) -> Result<(), String> {
     match std::fs::hard_link(src, dest) {
         Ok(()) => match std::fs::remove_file(src) {
             Ok(()) => Ok(()),
@@ -1145,18 +1486,26 @@ fn claim_move_no_overwrite(src: &Path, dest: &Path) -> Result<(), String> {
 /// without overwriting. The temporary file is removed on every
 /// failure path, so a refused write leaves no partial sidecar.
 fn write_sidecar_atomic_claim(dest: &Path, text: &str) -> Result<(), String> {
-    let dir = dest.parent().ok_or_else(|| err_text("نام شناسنامه نامعتبر است"))?;
+    let dir = dest
+        .parent()
+        .ok_or_else(|| err_text("نام شناسنامه نامعتبر است"))?;
     let tmp_path = import_temp_path(dir);
     if let Err(e) = std::fs::write(&tmp_path, text) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err_text(e));
     }
-    let _ = sync_file_and_parent(&tmp_path);
+    if let Err(e) = sync_file_and_parent(&tmp_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
     match claim_move_no_overwrite(&tmp_path, dest) {
-        Ok(()) => {
-            let _ = sync_file_and_parent(dest);
-            Ok(())
-        }
+        Ok(()) => match sync_file_and_parent(dest) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(dest);
+                Err(e)
+            }
+        },
         Err(e) => {
             let _ = std::fs::remove_file(&tmp_path);
             Err(e)
@@ -1169,11 +1518,52 @@ fn write_sidecar_atomic_claim(dest: &Path, text: &str) -> Result<(), String> {
 /// A refused name is reported in `ImportReport.failed`, the same
 /// place package members land.
 const BLOCKED_IMPORT_EXTS: &[&str] = &[
-    ".exe", ".dll", ".sys", ".drv", ".com", ".scr", ".cpl", ".ocx", ".bat", ".cmd", ".ps1",
-    ".psm1", ".psd1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".hta", ".msi", ".msp",
-    ".msm", ".apk", ".appx", ".appxbundle", ".msix", ".msixbundle", ".gadget", ".jar", ".py",
-    ".pyw", ".pyc", ".sh", ".bash", ".zsh", ".pl", ".rb", ".php", ".reg", ".inf", ".lnk",
-    ".pif", ".application", ".scf", ".sct",
+    ".exe",
+    ".dll",
+    ".sys",
+    ".drv",
+    ".com",
+    ".scr",
+    ".cpl",
+    ".ocx",
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".psm1",
+    ".psd1",
+    ".vbs",
+    ".vbe",
+    ".js",
+    ".jse",
+    ".wsf",
+    ".wsh",
+    ".hta",
+    ".msi",
+    ".msp",
+    ".msm",
+    ".apk",
+    ".appx",
+    ".appxbundle",
+    ".msix",
+    ".msixbundle",
+    ".gadget",
+    ".jar",
+    ".py",
+    ".pyw",
+    ".pyc",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".pl",
+    ".rb",
+    ".php",
+    ".reg",
+    ".inf",
+    ".lnk",
+    ".pif",
+    ".application",
+    ".scf",
+    ".sct",
 ];
 
 fn has_blocked_import_extension(name: &str) -> bool {
@@ -1195,10 +1585,7 @@ fn import_temp_path(files_dir: &Path) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    files_dir.join(format!(
-        ".imp_tmp_{}-{counter}-{nanos}",
-        std::process::id()
-    ))
+    files_dir.join(format!(".imp_tmp_{}-{counter}-{nanos}", std::process::id()))
 }
 
 /// Extension for a generated stored name. Only a plain
@@ -1208,10 +1595,7 @@ fn sanitized_import_extension(original_name: &str) -> String {
     match original_name.rfind('.') {
         Some(dot) if dot > 0 => {
             let ext = &original_name[dot + 1..];
-            if !ext.is_empty()
-                && ext.len() <= 32
-                && ext.chars().all(|c| c.is_alphanumeric())
-            {
+            if !ext.is_empty() && ext.len() <= 32 && ext.chars().all(|c| c.is_alphanumeric()) {
                 format!(".{ext}")
             } else {
                 String::new()
@@ -1367,9 +1751,7 @@ fn collect_import_files(paths: &[String]) -> (Vec<PathBuf>, Vec<String>) {
                     out.push(path);
                 }
             }
-            Ok(md) if md.is_dir() => {
-                walk(&path, &mut out, &mut skipped, 0, &mut overflow_reported)
-            }
+            Ok(md) if md.is_dir() => walk(&path, &mut out, &mut skipped, 0, &mut overflow_reported),
             Ok(md) if md.is_file() => out.push(path),
             _ => skipped.push(p.clone()),
         }
@@ -1377,41 +1759,43 @@ fn collect_import_files(paths: &[String]) -> (Vec<PathBuf>, Vec<String>) {
     (out, skipped)
 }
 
-/// A free trash filename for `stored_name` (`000001.pdf`, then
-/// `000001~1.pdf`, `000001~2.pdf`, …) inside the trash folder.
-fn trash_candidate_name(stored_name: &str, trash_files: &Path) -> String {
-    let (stem, ext) = match stored_name.rfind('.') {
-        Some(dot) if dot > 0 => (&stored_name[..dot], &stored_name[dot..]),
-        _ => (stored_name, ""),
-    };
-    let mut candidate = stored_name.to_string();
-    let mut n = 1;
-    while trash_files.join(&candidate).exists() {
-        candidate = format!("{stem}~{n}{ext}");
-        n += 1;
-    }
-    candidate
+/// True when any directory entry — including a broken symbolic
+/// link — occupies `name` inside `dir`. `symlink_metadata`
+/// reports the entry itself, so a dangling link counts as taken
+/// exactly like a file does.
+fn dir_entry_occupied(dir: &Path, name: &str) -> bool {
+    std::fs::symlink_metadata(dir.join(name)).is_ok()
 }
 
-/// Like `trash_candidate_name`, but also avoids names claimed
-/// earlier in the same batch (two rows can share a stored name
-/// in a hand-edited catalog).
+/// A free trash filename for `stored_name` (`000001.pdf`, then
+/// `000001~1.pdf`, `000001~2.pdf`, …). A candidate is free only
+/// when it is not claimed earlier in the same batch (two rows
+/// can share a stored name in a hand-edited catalog) and when
+/// neither the trash folder nor the sidecar folder holds an
+/// entry for it; every candidate is rechecked against the disk
+/// on every round, never against a stale snapshot.
 fn trash_candidate_name_avoiding(
     stored_name: &str,
     trash_files: &Path,
+    trash_meta: &Path,
     claimed: &HashSet<String>,
 ) -> String {
     let (stem, ext) = match stored_name.rfind('.') {
         Some(dot) if dot > 0 => (&stored_name[..dot], &stored_name[dot..]),
         _ => (stored_name, ""),
     };
-    let mut candidate = trash_candidate_name(stored_name, trash_files);
+    let mut candidate = stored_name.to_string();
     let mut n = 1;
-    while claimed.contains(&candidate) {
+    loop {
+        if !claimed.contains(&candidate)
+            && !dir_entry_occupied(trash_files, &candidate)
+            && !dir_entry_occupied(trash_meta, &format!("{candidate}.json"))
+        {
+            return candidate;
+        }
         candidate = format!("{stem}~{n}{ext}");
         n += 1;
     }
-    candidate
 }
 
 impl Library {
@@ -1430,6 +1814,26 @@ impl Library {
         school_year: Option<String>,
         detect: bool,
         keep_duplicate: bool,
+    ) -> Result<ImportReport, String> {
+        self.import_paths_gated(conn, paths, school_year, detect, keep_duplicate, None)
+    }
+
+    /// Import with an optional commit gate. Per file, a permit
+    /// is held across the decision transaction's commit and
+    /// again across the claim rename that follows it. When the
+    /// gate refuses at either point, the temp copy and any
+    /// placeholder row this attempt inserted are removed, the
+    /// file is reported as failed with no skip-log entry, and
+    /// every remaining file fails the same way without touching
+    /// the disk: a dead gate stays dead for the rest of the run.
+    pub fn import_paths_gated(
+        &self,
+        conn: &mut Connection,
+        paths: &[String],
+        school_year: Option<String>,
+        detect_from_content: bool,
+        keep_duplicate: bool,
+        gate: Option<&dyn CommitGate>,
     ) -> Result<ImportReport, String> {
         let (sources, skipped_paths) = collect_import_files(paths);
 
@@ -1467,12 +1871,19 @@ impl Library {
         // advances with every allocation in this run, and the
         // catalog maximum is still read inside each transaction.
         let mut id_floor = highest_file_prefix(&files_dir);
+        let mut gate_dead = false;
         for src in &sources {
             let Some(file_name_os) = src.file_name() else {
-                report.skipped_paths.push(src.to_string_lossy().into_owned());
+                report
+                    .skipped_paths
+                    .push(src.to_string_lossy().into_owned());
                 continue;
             };
             let original_name = file_name_os.to_string_lossy().into_owned();
+            if gate_dead {
+                report.failed.push(original_name);
+                continue;
+            }
             if has_blocked_import_extension(&original_name) {
                 report.failed.push(original_name);
                 continue;
@@ -1494,8 +1905,7 @@ impl Library {
             let src_changed = |before: &std::fs::Metadata| -> bool {
                 match std::fs::metadata(src) {
                     Ok(now) => {
-                        now.len() != before.len()
-                            || now.modified().ok() != before.modified().ok()
+                        now.len() != before.len() || now.modified().ok() != before.modified().ok()
                     }
                     Err(_) => true,
                 }
@@ -1534,15 +1944,14 @@ impl Library {
             // before the short transaction so no lock is held
             // across a sample-text read.
             let stem = super::suggest::stem_of(&original_name);
-            let base_suggestion =
-                super::suggest::suggest_from_filename(stem, &active, &learned);
+            let base_suggestion = super::suggest::suggest_from_filename(stem, &active, &learned);
             let mut stored_chapter = base_suggestion.chapter;
             let mut stored_lesson = base_suggestion.lesson;
             let mut stored_kind = base_suggestion.kind.clone();
             let mut suggestion_subject = base_suggestion.subject.clone();
             let mut suggestion_confidence: Option<String> = None;
             let mut suggestion_source: Option<String> = None;
-            if detect {
+            if detect_from_content {
                 // Content evidence (opt-in): confident text chapter/
                 // lesson/kind are stored over the filename hints; the
                 // subject only ever travels as a review suggestion.
@@ -1577,6 +1986,23 @@ impl Library {
                     }
                 }
             }
+
+            // Hold a gate permit across the decision transaction
+            // below and its commit. A refusal aborts this file
+            // before anything was decided or logged, and every
+            // later file fails at the loop head without disk work.
+            let _permit_decision: Option<Box<dyn Send + '_>> = match gate {
+                None => None,
+                Some(gate) => match gate.hold() {
+                    Some(permit) => Some(permit),
+                    None => {
+                        gate_dead = true;
+                        let _ = std::fs::remove_file(&tmp_path);
+                        report.failed.push(original_name);
+                        continue;
+                    }
+                },
+            };
 
             // Short allocating transaction: duplicate decision
             // plus, for a new file, the placeholder row whose
@@ -1625,12 +2051,24 @@ impl Library {
                     .map_err(err_text)?;
                 drop(stmt);
                 let mut duplicate_of: Option<String> = None;
-                let mut repair_target: Option<(i64, String, Option<String>, Option<i64>, Option<i64>, Option<String>)> = None;
+                let mut repair_target: Option<RepairTarget> = None;
                 for (rid, rstored, rorig, rsubject, rchapter, rlesson, rkind) in &existing_rows {
+                    if rstored.is_empty() {
+                        // A placeholder row with this hash is a
+                        // claim another attempt is still placing:
+                        // it counts as a duplicate in flight, so
+                        // no second copy is inserted beside it
+                        // unless duplicates were asked for.
+                        if !keep_duplicate {
+                            duplicate_of = Some(rorig.clone());
+                            break;
+                        }
+                        continue;
+                    }
                     if !is_plain_stored_name(rstored) {
                         continue;
                     }
-                    if files_dir.join(rstored).is_file() {
+                    if stored_file_present(&files_dir, rstored) {
                         duplicate_of = Some(rorig.clone());
                         break;
                     }
@@ -1676,9 +2114,7 @@ impl Library {
                 // id whose orphan file is still sitting at the
                 // generated stored name.
                 let db_max: i64 = tx
-                    .query_row("SELECT COALESCE(MAX(id), 0) FROM files", [], |r| {
-                        r.get(0)
-                    })
+                    .query_row("SELECT COALESCE(MAX(id), 0) FROM files", [], |r| r.get(0))
                     .map_err(err_text)?;
                 let id = db_max
                     .max(id_floor)
@@ -1732,6 +2168,19 @@ impl Library {
                     kind,
                 } => {
                     let dest = files_dir.join(&stored_name);
+                    // Hold a fresh permit across the claim rename.
+                    let _permit_claim: Option<Box<dyn Send + '_>> = match gate {
+                        None => None,
+                        Some(gate) => match gate.hold() {
+                            Some(permit) => Some(permit),
+                            None => {
+                                gate_dead = true;
+                                let _ = std::fs::remove_file(&tmp_path);
+                                report.failed.push(original_name);
+                                continue;
+                            }
+                        },
+                    };
                     // The repair move claims its destination
                     // without overwriting: anything that appeared
                     // at the stored path after the decision fails
@@ -1741,7 +2190,11 @@ impl Library {
                         report.failed.push(original_name);
                         continue;
                     }
-                    let _ = sync_file_and_parent(&dest);
+                    if sync_file_and_parent(&dest).is_err() {
+                        let _ = std::fs::remove_file(&dest);
+                        report.failed.push(original_name);
+                        continue;
+                    }
                     match conn.execute(
                         "UPDATE files SET available = 1 WHERE id = ?1 \
                          AND stored_name = ?2",
@@ -1766,11 +2219,28 @@ impl Library {
                     });
                 }
                 ImportDecision::Inserted(id) => {
-                    let stored_name = format!(
-                        "{id:06}{}",
-                        sanitized_import_extension(&original_name)
-                    );
+                    let stored_name =
+                        format!("{id:06}{}", sanitized_import_extension(&original_name));
                     let dest = files_dir.join(&stored_name);
+                    // Hold a fresh permit across the claim rename;
+                    // a refusal removes the temp copy and this
+                    // attempt's placeholder row, with no skip log.
+                    let _permit_claim: Option<Box<dyn Send + '_>> = match gate {
+                        None => None,
+                        Some(gate) => match gate.hold() {
+                            Some(permit) => Some(permit),
+                            None => {
+                                gate_dead = true;
+                                let _ = std::fs::remove_file(&tmp_path);
+                                let _ = conn.execute(
+                                    "DELETE FROM files WHERE id = ?1 AND stored_name = ''",
+                                    params![id],
+                                );
+                                report.failed.push(original_name);
+                                continue;
+                            }
+                        },
+                    };
                     // Claim the generated name without overwriting:
                     // a file that appeared at the target after the
                     // id was allocated stays untouched, and only
@@ -1787,7 +2257,15 @@ impl Library {
                         report.failed.push(original_name);
                         continue;
                     }
-                    let _ = sync_file_and_parent(&dest);
+                    if sync_file_and_parent(&dest).is_err() {
+                        let _ = std::fs::remove_file(&dest);
+                        let _ = conn.execute(
+                            "DELETE FROM files WHERE id = ?1 AND stored_name = ''",
+                            params![id],
+                        );
+                        report.failed.push(original_name);
+                        continue;
+                    }
                     match conn.execute(
                         "UPDATE files SET stored_name = ?1, available = 1 \
                          WHERE id = ?2 AND stored_name = ''",
@@ -1827,243 +2305,336 @@ impl Library {
 
     /// Move files to the trash (physical move + metadata sidecar),
     /// mirroring the Python app's `.trash` / `.trash_meta` layout.
-    pub fn delete_files(
-        &self,
-        conn: &mut Connection,
-        ids: &[i64],
-    ) -> Result<BatchOutcome, String> {
+    pub fn delete_files(&self, conn: &mut Connection, ids: &[i64]) -> Result<BatchOutcome, String> {
         if ids.is_empty() {
             return Ok(BatchOutcome::default());
         }
         let files_dir = self.root.join("files");
         let trash_dir = files_dir.join(".trash");
         let meta_dir = files_dir.join(".trash_meta");
+        ensure_dir_not_symlink(&files_dir)?;
+        ensure_dir_not_symlink(&trash_dir)?;
+        ensure_dir_not_symlink(&meta_dir)?;
         std::fs::create_dir_all(&trash_dir).map_err(err_text)?;
         std::fs::create_dir_all(&meta_dir).map_err(err_text)?;
+        ensure_dir_not_symlink(&trash_dir)?;
+        ensure_dir_not_symlink(&meta_dir)?;
 
-        // Phase 1: read and validate everything before any
-        // filesystem move. A stored name that is not one plain
-        // component refuses the whole call here, while nothing
-        // has moved yet. Duplicate ids are processed once.
         struct PendingDelete {
             id: i64,
             display_name: String,
             stored_name: String,
+            name_norm: String,
+            original_name: String,
+            size_bytes: i64,
+            sha256: String,
+            imported_at: String,
+            subject_id: Option<i64>,
+            teacher_id: Option<i64>,
+            chapter: Option<i64>,
+            lesson: Option<i64>,
+            school_year: Option<String>,
+            kind: Option<String>,
+            note: Option<String>,
+            tags: Vec<String>,
+            available: i64,
             src_path: PathBuf,
             trash_path: PathBuf,
             sidecar_path: PathBuf,
             sidecar_text: String,
-            moved_file: bool,
+            movable: bool,
             sidecar_written: bool,
         }
         let mut pending: Vec<PendingDelete> = Vec::new();
         let mut failed: Vec<BatchFailure> = Vec::new();
         let mut seen_ids: HashSet<i64> = HashSet::new();
         let mut claimed_trash: HashSet<String> = HashSet::new();
-        for id in ids {
-            if !seen_ids.insert(*id) {
-                continue;
-            }
-            let row = conn
-                .query_row(
-                    "SELECT stored_name, original_name, size_bytes, subject_id, \
-                     chapter, lesson, school_year, kind, note, imported_at \
-                     FROM files WHERE id = ?1",
-                    params![id],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, i64>(2)?,
-                            r.get::<_, Option<i64>>(3)?,
-                            r.get::<_, Option<i64>>(4)?,
-                            r.get::<_, Option<i64>>(5)?,
-                            r.get::<_, Option<String>>(6)?,
-                            r.get::<_, Option<String>>(7)?,
-                            r.get::<_, Option<String>>(8)?,
-                            r.get::<_, String>(9)?,
-                        ))
-                    },
-                )
-                .optional()
-                .map_err(err_text)?;
-            let Some((stored_name, original_name, size_bytes, subject_id, chapter, lesson, school_year, kind, note, imported_at)) = row
-            else {
-                failed.push(BatchFailure {
-                    name: format!("#{id}"),
-                    message: "فایل پیدا نشد".to_string(),
-                });
-                continue;
-            };
-            if !is_plain_stored_name(&stored_name) {
-                return Err(format!(
-                    "نام ذخیره‌شده‌ی نامعتبر در کاتالوگ: {original_name}"
-                ));
-            }
 
-            let subject_name: Option<String> = match subject_id {
-                Some(sid) => conn
-                    .query_row("SELECT name FROM subjects WHERE id = ?1", params![sid], |r| {
-                        r.get(0)
-                    })
-                    .optional()
-                    .map_err(err_text)?,
-                None => None,
-            };
-            let tags: Vec<String> = {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT t.name FROM tags t JOIN file_tags ft ON ft.tag_id = t.id \
-                         WHERE ft.file_id = ?1 ORDER BY t.name",
-                    )
-                    .map_err(err_text)?;
-                let collected = stmt
-                    .query_map(params![id], |r| r.get::<_, String>(0))
-                    .map_err(err_text)?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(err_text)?;
-                collected
-            };
-
-            let trash_name =
-                trash_candidate_name_avoiding(&stored_name, &trash_dir, &claimed_trash);
-            claimed_trash.insert(trash_name.clone());
-
-            let sidecar = serde_json::json!({
-                "trash_name": trash_name,
-                "stored_name": stored_name,
-                "original_name": original_name,
-                "size_bytes": size_bytes,
-                "subject": subject_name,
-                "chapter": chapter,
-                "lesson": lesson,
-                "school_year": school_year,
-                "kind": kind,
-                "note": note.unwrap_or_default(),
-                "tags": tags,
-                "imported_at": imported_at,
-                "deleted_at": now_iso(),
-            });
-            let sidecar_text = serde_json::to_string_pretty(&sidecar).map_err(err_text)?;
-            pending.push(PendingDelete {
-                id: *id,
-                display_name: original_name.clone(),
-                stored_name: stored_name.clone(),
-                src_path: files_dir.join(&stored_name),
-                trash_path: trash_dir.join(&trash_name),
-                sidecar_path: meta_dir.join(format!("{trash_name}.json")),
-                sidecar_text,
-                moved_file: false,
-                sidecar_written: false,
-            });
-        }
-
-        // Phase 2: move files one by one. A failed move undoes
-        // only its own file (rename back, drop a written
-        // sidecar) and never strands the rest of the batch.
-        // Undo one partial move. A failed undo is returned, never
-        // swallowed: the trash file is claimed back without
-        // overwriting whatever now sits at the library path.
-        let undo_move = |item: &PendingDelete| -> Option<String> {
-            let mut failure: Option<String> = None;
-            if item.moved_file && std::fs::symlink_metadata(&item.trash_path).is_ok() {
-                if let Err(e) = claim_move_no_overwrite(&item.trash_path, &item.src_path) {
-                    failure = Some(e);
-                }
-            }
-            if item.sidecar_written {
-                if let Err(e) = std::fs::remove_file(&item.sidecar_path) {
-                    if e.kind() != std::io::ErrorKind::NotFound && failure.is_none() {
-                        failure = Some(err_text(e));
-                    }
-                }
-            }
-            failure
-        };
-        let mut done: Vec<PendingDelete> = Vec::new();
-        for mut item in pending {
-            let step = (|| -> Result<(), String> {
-                if item.src_path.exists() {
-                    // Claim the trash name without overwriting a
-                    // file another process put there meanwhile.
-                    claim_move_no_overwrite(&item.src_path, &item.trash_path)?;
-                    item.moved_file = true;
-                    let _ = sync_file_and_parent(&item.trash_path);
-                }
-                write_sidecar_atomic_claim(&item.sidecar_path, &item.sidecar_text)?;
-                item.sidecar_written = true;
-                Ok(())
-            })();
-            match step {
-                Ok(()) => done.push(item),
-                Err(e) => {
-                    if let Some(undo_msg) = undo_move(&item) {
-                        failed.push(BatchFailure {
-                            name: item.display_name.clone(),
-                            message: format!("بازگردانی فایل ناموفق بود: {undo_msg}"),
-                        });
-                    }
-                    failed.push(BatchFailure {
-                        name: item.display_name.clone(),
-                        message: e,
-                    });
-                }
-            }
-        }
-
-        // Phase 3: one short transaction removes the rows of
-        // the files that moved. If it fails, every completed
-        // move is undone, so rows and files stay consistent.
-        let moved = done.len();
-        let db_result = (|| -> Result<(), String> {
+        // Phase 1: read and validate everything, then claim
+        // (remove) the matching rows inside one IMMEDIATE
+        // transaction before any file moves. A stored name that is
+        // not one plain component refuses the whole call here,
+        // while nothing has moved yet. A stored entry that is not a
+        // regular file (a directory or symbolic link) fails that
+        // item and leaves its row alone. Duplicate ids are
+        // processed once.
+        {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(err_text)?;
-            for item in &done {
-                // Conditional delete with a rows-affected check: a
-                // row another process already changed or removed
-                // refuses the whole transaction, and the moves are
-                // undone below instead of stranding files.
+            for id in ids {
+                if !seen_ids.insert(*id) {
+                    continue;
+                }
+                let row = tx
+                    .query_row(
+                        "SELECT stored_name, original_name, name_norm, size_bytes, sha256, imported_at, subject_id, teacher_id, chapter, lesson, school_year, kind, note, available FROM files WHERE id = ?1",
+                        params![id],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, i64>(3)?,
+                                r.get::<_, String>(4)?,
+                                r.get::<_, String>(5)?,
+                                r.get::<_, Option<i64>>(6)?,
+                                r.get::<_, Option<i64>>(7)?,
+                                r.get::<_, Option<i64>>(8)?,
+                                r.get::<_, Option<i64>>(9)?,
+                                r.get::<_, Option<String>>(10)?,
+                                r.get::<_, Option<String>>(11)?,
+                                r.get::<_, Option<String>>(12)?,
+                                r.get::<_, i64>(13)?,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .map_err(err_text)?;
+                let Some((
+                    stored_name,
+                    original_name,
+                    name_norm,
+                    size_bytes,
+                    sha256,
+                    imported_at,
+                    subject_id,
+                    teacher_id,
+                    chapter,
+                    lesson,
+                    school_year,
+                    kind,
+                    note,
+                    available,
+                )) = row
+                else {
+                    failed.push(BatchFailure {
+                        name: format!("#{id}"),
+                        message: "فایل پیدا نشد".to_string(),
+                    });
+                    continue;
+                };
+                if !is_plain_stored_name(&stored_name) {
+                    return Err(format!("نام ذخیره‌شده نامعتبر است: {original_name}"));
+                }
+
+                let src_path = files_dir.join(&stored_name);
+                let movable = match std::fs::symlink_metadata(&src_path) {
+                    Ok(md) if md.is_file() && !md.file_type().is_symlink() => true,
+                    Ok(_) => {
+                        failed.push(BatchFailure {
+                            name: original_name.clone(),
+                            message: "فایل ذخیره‌شده فایل معمولی نیست".to_string(),
+                        });
+                        continue;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => {
+                        failed.push(BatchFailure {
+                            name: original_name.clone(),
+                            message: err_text(e),
+                        });
+                        continue;
+                    }
+                };
+
+                let subject_name: Option<String> = match subject_id {
+                    Some(sid) => tx
+                        .query_row(
+                            "SELECT name FROM subjects WHERE id = ?1",
+                            params![sid],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(err_text)?,
+                    None => None,
+                };
+                let tags: Vec<String> = {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT t.name FROM tags t JOIN file_tags ft ON ft.tag_id = t.id WHERE ft.file_id = ?1 ORDER BY t.name",
+                        )
+                        .map_err(err_text)?;
+                    let collected = stmt
+                        .query_map(params![id], |r| r.get::<_, String>(0))
+                        .map_err(err_text)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(err_text)?;
+                    collected
+                };
+
+                let trash_name = trash_candidate_name_avoiding(
+                    &stored_name,
+                    &trash_dir,
+                    &meta_dir,
+                    &claimed_trash,
+                );
+                claimed_trash.insert(trash_name.clone());
+
+                let sidecar = serde_json::json!({
+                    "trash_name": trash_name,
+                    "stored_name": stored_name,
+                    "original_name": original_name,
+                    "size_bytes": size_bytes,
+                    "subject": subject_name,
+                    "chapter": chapter,
+                    "lesson": lesson,
+                    "school_year": school_year,
+                    "kind": kind,
+                    "note": note.clone().unwrap_or_default(),
+                    "tags": tags,
+                    "imported_at": imported_at,
+                    "deleted_at": now_iso(),
+                    "state": "deleting",
+                });
+                let sidecar_text = serde_json::to_string_pretty(&sidecar).map_err(err_text)?;
+
+                // The row is claimed in this transaction; a concurrent
+                // delete or metadata edit either commits before it
+                // (and is read above) or waits until after it.
                 let removed = tx
                     .execute(
                         "DELETE FROM files WHERE id = ?1 AND stored_name = ?2",
-                        params![item.id, item.stored_name],
+                        params![id, stored_name],
                     )
                     .map_err(err_text)?;
                 if removed != 1 {
-                    return Err("ردیف فایل پیدا نشد".to_string());
-                }
-            }
-            db::log(&tx, "delete_to_trash", &format!("{moved} files")).map_err(err_text)?;
-            tx.commit().map_err(err_text)
-        })();
-        if let Err(e) = db_result {
-            // The row-removal transaction failed, so the moves are
-            // undone and every moved file is reported as failed
-            // with that cause instead of an error: some files were
-            // already moved (and moved back), so the caller needs
-            // the per-item outcome of what was attempted.
-            for item in &done {
-                if let Some(undo_msg) = undo_move(item) {
                     failed.push(BatchFailure {
-                        name: item.display_name.clone(),
-                        message: format!("بازگردانی فایل ناموفق بود: {undo_msg}"),
+                        name: original_name,
+                        message: "رکورد پرونده هم‌زمان تغییر کرده است".to_string(),
                     });
+                    continue;
                 }
-                failed.push(BatchFailure {
-                    name: item.display_name.clone(),
-                    message: e.clone(),
+                pending.push(PendingDelete {
+                    id: *id,
+                    display_name: original_name.clone(),
+                    stored_name: stored_name.clone(),
+                    name_norm,
+                    original_name,
+                    size_bytes,
+                    sha256,
+                    imported_at,
+                    subject_id,
+                    teacher_id,
+                    chapter,
+                    lesson,
+                    school_year,
+                    kind,
+                    note,
+                    tags,
+                    available,
+                    src_path,
+                    trash_path: trash_dir.join(&trash_name),
+                    sidecar_path: meta_dir.join(format!("{trash_name}.json")),
+                    sidecar_text,
+                    movable,
+                    sidecar_written: false,
                 });
             }
-            return Ok(BatchOutcome {
-                done: 0,
-                failed,
+            tx.commit().map_err(err_text)?;
+        }
+
+        // Phase 2: write the sidecar first, then move the file. A
+        // failure undoes only its own item (sidecar removed, file
+        // moved back, row reinserted) and never strands the rest of
+        // the batch.
+        let mut done = 0usize;
+        let mut to_reinsert: Vec<(PendingDelete, String)> = Vec::new();
+        for mut item in pending {
+            let mut failure: Option<String> = None;
+            if item.movable {
+                match write_sidecar_atomic_claim(&item.sidecar_path, &item.sidecar_text) {
+                    Ok(()) => item.sidecar_written = true,
+                    Err(e) => failure = Some(e),
+                }
+                if failure.is_none() {
+                    match claim_move_no_overwrite(&item.src_path, &item.trash_path) {
+                        Ok(()) => {
+                            if let Err(e) = sync_file_and_parent(&item.trash_path) {
+                                if let Err(back) =
+                                    claim_move_no_overwrite(&item.trash_path, &item.src_path)
+                                {
+                                    failure = Some(format!(
+                                        "{e}: بازگردانی فایل به کتابخانه ممکن نشد: {back}"
+                                    ));
+                                } else {
+                                    failure = Some(e);
+                                }
+                            }
+                        }
+                        Err(e) => failure = Some(e),
+                    }
+                }
+                if failure.is_some() && item.sidecar_written {
+                    if let Err(e) = std::fs::remove_file(&item.sidecar_path) {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            let previous = failure.take().unwrap_or_default();
+                            failure = Some(format!(
+                                "{previous}: حذف شناسنامه‌ی زباله ممکن نشد: {}",
+                                err_text(e)
+                            ));
+                        }
+                    }
+                }
+            }
+            match failure {
+                None => done += 1,
+                Some(e) => to_reinsert.push((item, e)),
+            }
+        }
+
+        // Reinsert the rows of items that could not be moved, so
+        // their rows and files stay consistent. Failures here are
+        // reported in the item message, never swallowed.
+        for (item, message) in to_reinsert {
+            let result = (|| -> Result<(), String> {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(err_text)?;
+                tx.execute(
+                    "INSERT INTO files(id, stored_name, original_name, name_norm, size_bytes, sha256, imported_at, subject_id, teacher_id, chapter, lesson, school_year, kind, note, available) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    params![
+                        item.id,
+                        item.stored_name,
+                        item.original_name,
+                        item.name_norm,
+                        item.size_bytes,
+                        item.sha256,
+                        item.imported_at,
+                        item.subject_id,
+                        item.teacher_id,
+                        item.chapter,
+                        item.lesson,
+                        item.school_year,
+                        item.kind,
+                        item.note,
+                        item.available,
+                    ],
+                )
+                .map_err(err_text)?;
+                for tag in &item.tags {
+                    if let Some(tag_id) = db::get_or_create(&tx, "tags", tag).map_err(err_text)? {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO file_tags(file_id, tag_id) VALUES (?1, ?2)",
+                            params![item.id, tag_id],
+                        )
+                        .map_err(err_text)?;
+                    }
+                }
+                tx.commit().map_err(err_text)
+            })();
+            let final_message = match result {
+                Ok(()) => message,
+                Err(e) => format!("{message}: بازگردانی ردیف فایل ممکن نشد: {e}"),
+            };
+            failed.push(BatchFailure {
+                name: item.display_name,
+                message: final_message,
             });
         }
-        Ok(BatchOutcome {
-            done: moved,
-            failed,
-        })
+
+        let _ = db::log(conn, "delete_to_trash", &format!("{done} files"));
+        Ok(BatchOutcome { done, failed })
     }
 
     /// Restore trash entries (by trash name) back into the library.
@@ -2075,6 +2646,9 @@ impl Library {
         let files_dir = self.root.join("files");
         let trash_dir = files_dir.join(".trash");
         let meta_dir = files_dir.join(".trash_meta");
+        ensure_dir_not_symlink(&files_dir)?;
+        ensure_dir_not_symlink(&trash_dir)?;
+        ensure_dir_not_symlink(&meta_dir)?;
 
         // Phase 1: read, parse and validate every entry before
         // any file moves. The supplied trash name and the
@@ -2083,23 +2657,6 @@ impl Library {
         // is still untouched. An entry whose sidecar is missing
         // or unreadable, or whose trash file is gone, is
         // reported as failed and left in the trash.
-        struct PendingRestore {
-            trash_name: String,
-            trash_path: PathBuf,
-            sidecar_path: PathBuf,
-            original_name: String,
-            orig_stored: String,
-            subject: Option<String>,
-            chapter: Option<i64>,
-            lesson: Option<i64>,
-            school_year: Option<String>,
-            kind: Option<String>,
-            note: String,
-            imported_at: String,
-            tags: Vec<String>,
-            size_bytes: i64,
-            sha: String,
-        }
         let mut pending: Vec<PendingRestore> = Vec::new();
         let mut failed: Vec<BatchFailure> = Vec::new();
         let mut seen_names: HashSet<String> = HashSet::new();
@@ -2111,10 +2668,10 @@ impl Library {
                 continue;
             }
             let sidecar_path = meta_dir.join(format!("{name}.json"));
-            let Ok(text) = std::fs::read_to_string(&sidecar_path) else {
+            let Ok(text) = read_text_capped(&sidecar_path, MAX_SIDECAR_BYTES) else {
                 failed.push(BatchFailure {
                     name: name.clone(),
-                    message: "شناسنامه‌ی زباله خوانده نشد".to_string(),
+                    message: "فایل شناسنامه‌ی زباله پیدا نشد یا خوانده نشد".to_string(),
                 });
                 continue;
             };
@@ -2126,7 +2683,10 @@ impl Library {
                 continue;
             };
             let trash_path = trash_dir.join(name);
-            if !trash_path.is_file() {
+            let regular = std::fs::symlink_metadata(&trash_path)
+                .map(|md| md.is_file() && !md.file_type().is_symlink())
+                .unwrap_or(false);
+            if !regular {
                 failed.push(BatchFailure {
                     name: name.clone(),
                     message: "فایل زباله پیدا نشد".to_string(),
@@ -2137,13 +2697,10 @@ impl Library {
                 keys.iter()
                     .find_map(|k| v.get(*k).and_then(|x| x.as_str()).map(str::to_string))
             };
-            let original_name = get_str(&["original_name", "name"])
-                .unwrap_or_else(|| name.clone());
+            let original_name = get_str(&["original_name", "name"]).unwrap_or_else(|| name.clone());
             let orig_stored = get_str(&["stored_name"]).unwrap_or_else(|| name.clone());
             if !is_plain_stored_name(&orig_stored) {
-                return Err(format!(
-                    "نام ذخیره‌شده‌ی نامعتبر در زباله: {original_name}"
-                ));
+                return Err(format!("نام ذخیره‌شده‌ی نامعتبر در زباله: {original_name}"));
             }
 
             let size_bytes = std::fs::metadata(&trash_path)
@@ -2210,8 +2767,7 @@ impl Library {
                 chapter,
                 lesson,
                 school_year,
-                kind: get_str(&["kind"])
-                    .and_then(|k| db::resolve_kind(&k).map(str::to_string)),
+                kind: get_str(&["kind"]).and_then(|k| db::resolve_kind(&k).map(str::to_string)),
                 note,
                 imported_at,
                 tags,
@@ -2240,76 +2796,19 @@ impl Library {
             let mut placed: Option<(i64, String)> = None;
             let mut failure_msg = "نام ذخیره‌شده‌ی مقصد از قبل وجود دارد".to_string();
             for _attempt in 0..3 {
-                let tx = match conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                {
-                    Ok(tx) => tx,
+                // Placeholder-begin: the row is stamped with the
+                // allocation time; finishing writes the sidecar's
+                // original stamp back (see the pair of helpers).
+                let id = match insert_restore_placeholder(conn, item, &mut id_floor) {
+                    Ok(id) => id,
                     Err(e) => {
-                        failure_msg = err_text(e);
+                        failure_msg = e;
                         break;
                     }
                 };
-                let subject_id: Option<i64> = match &item.subject {
-                    Some(subject) if !subject.trim().is_empty() => {
-                        match db::get_or_create(&tx, "subjects", subject) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                failure_msg = err_text(e);
-                                break;
-                            }
-                        }
-                    }
-                    _ => None,
-                };
-                let db_max: i64 = match tx.query_row(
-                    "SELECT COALESCE(MAX(id), 0) FROM files",
-                    [],
-                    |r| r.get(0),
-                ) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        failure_msg = err_text(e);
-                        break;
-                    }
-                };
-                let Some(id) = db_max.max(id_floor).checked_add(1) else {
-                    failure_msg = "شناسه‌ی فایل بعدی در دسترس نیست".to_string();
-                    break;
-                };
-                id_floor = id;
-                if let Err(e) = tx.execute(
-                    "INSERT INTO files(id, stored_name, original_name, name_norm, size_bytes, \
-                     sha256, imported_at, subject_id, chapter, lesson, school_year, kind, \
-                     note, available) \
-                     VALUES (?1, '', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0)",
-                    params![
-                        id,
-                        item.original_name,
-                        match_key(&item.original_name),
-                        item.size_bytes,
-                        item.sha,
-                        item.imported_at,
-                        subject_id,
-                        item.chapter,
-                        item.lesson,
-                        item.school_year,
-                        item.kind,
-                        item.note,
-                    ],
-                ) {
-                    failure_msg = err_text(e);
-                    break;
-                }
-                if let Err(e) = tx.commit() {
-                    failure_msg = err_text(e);
-                    break;
-                }
-                let generated = format!(
-                    "{id:06}{}",
-                    sanitized_import_extension(&item.orig_stored)
-                );
+                let generated = format!("{id:06}{}", sanitized_import_extension(&item.orig_stored));
                 let candidates: Vec<String> =
-                    if files_dir.join(&item.orig_stored).exists() {
+                    if std::fs::symlink_metadata(files_dir.join(&item.orig_stored)).is_ok() {
                         vec![generated]
                     } else {
                         vec![item.orig_stored.clone(), generated]
@@ -2351,7 +2850,6 @@ impl Library {
                 continue;
             };
             let dest = files_dir.join(&stored_name);
-            let _ = sync_file_and_parent(&dest);
             // Undo this placement: claim the file back into the
             // trash without overwriting, and remove the row only
             // while it still carries the expected stored name.
@@ -2372,11 +2870,35 @@ impl Library {
                     undo_failure
                 }};
             }
-            match conn.execute(
-                "UPDATE files SET stored_name = ?1, available = 1 \
-                 WHERE id = ?2 AND stored_name = ''",
-                params![stored_name, id],
-            ) {
+            // Flush the restored file before its row becomes
+            // visible, and re-hash the moved content: the trash
+            // file must still be the bytes hashed in phase 1.
+            let mut placement_error: Option<String> = None;
+            if let Err(e) = sync_file_and_parent(&dest) {
+                placement_error = Some(e);
+            }
+            if placement_error.is_none() {
+                match hash_file(&dest) {
+                    Ok(sha) if sha == item.sha => {}
+                    Ok(_) => {
+                        placement_error =
+                            Some("محتوای فایل هنگام بازیابی تغییر کرده است".to_string());
+                    }
+                    Err(e) => placement_error = Some(err_text(e)),
+                }
+            }
+            if let Some(e) = placement_error {
+                let undo_msg = undo_restore!("");
+                failed.push(BatchFailure {
+                    name: item.trash_name.clone(),
+                    message: match undo_msg {
+                        Some(m) => format!("{e}: بازگردانی فایل به کتابخانه ممکن نشد: {m}"),
+                        None => e,
+                    },
+                });
+                continue;
+            }
+            match finish_restore_placeholder(conn, id, &stored_name, &item.imported_at) {
                 Ok(1) => {}
                 Ok(_) => {
                     let undo_msg = undo_restore!("");
@@ -2394,10 +2916,8 @@ impl Library {
                     failed.push(BatchFailure {
                         name: item.trash_name.clone(),
                         message: match undo_msg {
-                            Some(m) => {
-                                format!("{}: بازگردانی ناموفق بود: {m}", err_text(e))
-                            }
-                            None => err_text(e),
+                            Some(m) => format!("{e}: بازگردانی ناموفق بود: {m}"),
+                            None => e,
                         },
                     });
                     continue;
@@ -2475,8 +2995,12 @@ impl Library {
         conn: &mut Connection,
         trash_names: &[String],
     ) -> Result<BatchOutcome, String> {
-        let trash_dir = self.root.join("files").join(".trash");
-        let meta_dir = self.root.join("files").join(".trash_meta");
+        let files_dir = self.root.join("files");
+        let trash_dir = files_dir.join(".trash");
+        let meta_dir = files_dir.join(".trash_meta");
+        ensure_dir_not_symlink(&files_dir)?;
+        ensure_dir_not_symlink(&trash_dir)?;
+        ensure_dir_not_symlink(&meta_dir)?;
         // Every name is validated before anything is removed:
         // a name that is not one plain component refuses the
         // whole call, so a crafted name can never steer a
@@ -2500,30 +3024,30 @@ impl Library {
             // reported as failed rather than done-and-failed.
             let mut removed = false;
             let mut failure: Option<String> = None;
-            let note_removal = |result: std::io::Result<()>,
-                                      removed: &mut bool,
-                                      failure: &mut Option<String>| {
-                match result {
-                    Ok(()) => *removed = true,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => {
-                        if failure.is_none() {
-                            *failure = Some(err_text(e));
+            let note_removal =
+                |result: std::io::Result<()>, removed: &mut bool, failure: &mut Option<String>| {
+                    match result {
+                        Ok(()) => *removed = true,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            if failure.is_none() {
+                                *failure = Some(err_text(e));
+                            }
                         }
                     }
-                }
-            };
+                };
             note_removal(
                 std::fs::remove_file(trash_dir.join(name)),
                 &mut removed,
                 &mut failure,
             );
             let sidecar = meta_dir.join(format!("{name}.json"));
-            note_removal(
-                std::fs::remove_file(&sidecar),
-                &mut removed,
-                &mut failure,
-            );
+            note_removal(std::fs::remove_file(&sidecar), &mut removed, &mut failure);
+            if failure.is_none() && removed {
+                if let Err(e) = sync_dir(&trash_dir).and_then(|_| sync_dir(&meta_dir)) {
+                    failure = Some(e);
+                }
+            }
             match failure {
                 Some(message) => outcome.failed.push(BatchFailure {
                     name: name.clone(),
@@ -2638,14 +3162,8 @@ fn known_folder_documents() -> Option<PathBuf> {
         data4: [0xAB, 0x91, 0x08, 0x00, 0x2B, 0x27, 0xB8, 0x3D],
     };
     let mut ptr: *mut u16 = std::ptr::null_mut();
-    let hr = unsafe {
-        SHGetKnownFolderPath(
-            &FOLDERID_DOCUMENTS,
-            0,
-            std::ptr::null_mut(),
-            &mut ptr,
-        )
-    };
+    let hr =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_DOCUMENTS, 0, std::ptr::null_mut(), &mut ptr) };
     if hr != 0 || ptr.is_null() {
         return None;
     }
@@ -2831,10 +3349,7 @@ fn check_location_relation(current: &Path, target: &Path) -> Result<(), String> 
 /// name must be one plain component, and its final component
 /// must not be a symbolic link. Returns the joined path whether
 /// or not it exists yet; callers check presence themselves.
-pub(crate) fn checked_stored_path(
-    files_dir: &Path,
-    stored_name: &str,
-) -> Result<PathBuf, String> {
+pub(crate) fn checked_stored_path(files_dir: &Path, stored_name: &str) -> Result<PathBuf, String> {
     if !is_plain_stored_name(stored_name) {
         return Err(format!("نام ذخیره‌شده‌ی نامعتبر: {stored_name}"));
     }
@@ -2845,6 +3360,74 @@ pub(crate) fn checked_stored_path(
         }
     }
     Ok(path)
+}
+
+/// Presence of a stored file for availability purposes: the
+/// name must be one plain component and the entry itself must
+/// be a regular file. A symbolic link at the stored path —
+/// broken or pointing at a real file — never counts as the
+/// stored file being present.
+pub(crate) fn stored_file_present(files_dir: &Path, stored_name: &str) -> bool {
+    is_plain_stored_name(stored_name)
+        && std::fs::symlink_metadata(files_dir.join(stored_name))
+            .map(|md| md.is_file())
+            .unwrap_or(false)
+}
+
+/// Refuse a folder path whose final component is a symbolic
+/// link (or is not a folder at all) before it is created or
+/// joined onto. A missing path is fine: the caller creates it.
+/// Library subfolders such as `files/`, `.trash/`, and
+/// `.trash_meta/` must be real folders inside the library, not
+/// links steering writes elsewhere.
+fn ensure_dir_not_symlink(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(md) if md.file_type().is_symlink() => {
+            Err("مسیر پوشه‌های کتابخانه یک پیوند نمادین است و استفاده نمی‌شود".to_string())
+        }
+        Ok(md) if md.is_dir() => Ok(()),
+        Ok(_) => Err("مسیر پوشه‌های کتابخانه پوشه نیست".to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(err_text(e)),
+    }
+}
+
+/// Cap for trash sidecar text read back from disk: a real
+/// sidecar stays far below it (its text fields carry their own
+/// generous bounds), and anything larger is treated as unreadable
+/// instead of being loaded whole.
+const MAX_SIDECAR_BYTES: usize = 256 * 1024;
+
+/// Read a whole text file up to `cap` bytes; a larger file is an
+/// error, so callers never load unbounded sidecar text.
+fn read_text_capped(path: &Path, cap: usize) -> Result<String, std::io::Error> {
+    use std::io::Read;
+    let md = std::fs::symlink_metadata(path)?;
+    if !md.is_file() || md.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(cap as u64 + 1).read_to_end(&mut buf)?;
+    if buf.len() > cap {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file is larger than the readable cap",
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// True when `path` is an existing real folder (not a symbolic
+/// link), for read paths that simply skip a folder that is
+/// missing or linked elsewhere.
+fn dir_is_plain(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|md| md.is_dir() && !md.file_type().is_symlink())
+        .unwrap_or(false)
 }
 
 /// A stored name must be one plain file name: no separators, no
@@ -2900,16 +3483,17 @@ fn copy_tree_files(
                 let tmp_path = import_temp_path(dst);
                 created.push(tmp_path.clone());
                 std::fs::copy(&path, &tmp_path).map_err(err_text)?;
-                let src_len_after =
-                    std::fs::metadata(&path).map_err(err_text)?.len();
+                let src_len_after = std::fs::metadata(&path).map_err(err_text)?.len();
                 let tmp_len = std::fs::metadata(&tmp_path).map_err(err_text)?.len();
                 if src_len_after != src_len || tmp_len != src_len {
-                    return Err("بررسی ناموفق بود: محتوای مبدأ هنگام جابه‌جایی تغییر کرد".to_string());
+                    return Err(
+                        "بررسی ناموفق بود: محتوای مبدأ هنگام جابه‌جایی تغییر کرد".to_string()
+                    );
                 }
-                let _ = sync_file_and_parent(&tmp_path);
+                sync_file_and_parent(&tmp_path)?;
                 claim_move_no_overwrite(&tmp_path, &target)?;
                 created.push(target.clone());
-                let _ = sync_file_and_parent(&target);
+                sync_file_and_parent(&target)?;
                 *count += 1;
             }
         }
@@ -2921,7 +3505,13 @@ fn copy_tree_files(
 }
 
 fn snapshot_file_name() -> String {
-    format!(".catalog-snapshot-{}.db", std::process::id())
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(".catalog-snapshot-{}-{nanos}-{n}.db", std::process::id())
 }
 
 /// Undo a failed relocation at the destination. Only paths
@@ -2971,14 +3561,11 @@ pub fn relocate_to(src: &Library, dest: &Path) -> Result<PathBuf, String> {
         Err(_) => false,
     };
     if dest_existed {
-        let mut read =
-            std::fs::read_dir(&dest_root).map_err(err_text)?;
+        let mut read = std::fs::read_dir(&dest_root).map_err(err_text)?;
         if read.next().is_some() {
-            return Err(
-                "پوشه‌ی مقصد خالی نیست؛ برای جابه‌جایی یک پوشه‌ی خالی یا تازه \
+            return Err("پوشه‌ی مقصد خالی نیست؛ برای جابه‌جایی یک پوشه‌ی خالی یا تازه \
                  انتخاب کن. برای باز کردن یک کتابخانه‌ی موجود، آن را باز کن."
-                    .to_string(),
-            );
+                .to_string());
         }
     }
 
@@ -3006,7 +3593,11 @@ pub fn relocate_to(src: &Library, dest: &Path) -> Result<PathBuf, String> {
     created.push(PathBuf::from(format!("{snapshot_tmp}-shm")));
     let escaped = snapshot_tmp.replace('\'', "''");
     let copy_result = (|| -> Result<Vec<(String, String, String)>, String> {
-        let conn = src.connect()?;
+        // The source is known to exist (it was resolved by the
+        // caller): open it existing-only, so a source catalog
+        // that vanished meanwhile errors instead of being
+        // recreated empty and "relocated" as a fresh library.
+        let conn = src.connect_existing_no_sweep()?;
         // The snapshot carries the source availability flags, so
         // refresh them explicitly here: the copy below hashes every
         // file anyway, and a stale flag would otherwise travel
@@ -3018,9 +3609,7 @@ pub fn relocate_to(src: &Library, dest: &Path) -> Result<PathBuf, String> {
         let rows: Vec<(String, String, String)> = {
             let snap_conn = db::connect(&snapshot_path).map_err(err_text)?;
             let mut stmt = snap_conn
-                .prepare(
-                    "SELECT stored_name, sha256, original_name FROM files ORDER BY id",
-                )
+                .prepare("SELECT stored_name, sha256, original_name FROM files ORDER BY id")
                 .map_err(err_text)?;
             let collected = stmt
                 .query_map([], |r| {
@@ -3057,20 +3646,31 @@ pub fn relocate_to(src: &Library, dest: &Path) -> Result<PathBuf, String> {
     // unavailable in the destination catalog, and counted in
     // the relocation log line.
     let mut missing_stored: HashSet<String> = HashSet::new();
+    let mut seen_stored: HashSet<String> = HashSet::new();
     for (stored_name, _sha, original_name) in &rows {
-        if !is_plain_stored_name(stored_name) {
+        if stored_name.is_empty() {
+            // A placeholder row: an import or restore into the
+            // source is incomplete, so the source changed under
+            // the move. Name that instead of calling the empty
+            // name invalid.
             cleanup_partial_dest(&dest_root, &created);
             return Err(format!(
-                "نام ذخیره‌شده‌ی نامعتبر در کاتالوگ: {original_name}"
+                "یک ورودی ناتمام در کتابخانه‌ی مبدأ وجود دارد؛ جابه‌جایی انجام نشد: {original_name}"
             ));
+        }
+        if !is_plain_stored_name(stored_name) {
+            cleanup_partial_dest(&dest_root, &created);
+            return Err(format!("نام ذخیره‌شده‌ی نامعتبر در کاتالوگ: {original_name}"));
+        }
+        if !seen_stored.insert(stored_name.clone()) {
+            cleanup_partial_dest(&dest_root, &created);
+            return Err(format!("نام ذخیره‌شده‌ی تکراری در کاتالوگ: {original_name}"));
         }
         if checked_stored_path(&src_files, stored_name).is_err() {
             cleanup_partial_dest(&dest_root, &created);
-            return Err(format!(
-                "نام ذخیره‌شده‌ی نامعتبر در کاتالوگ: {original_name}"
-            ));
+            return Err(format!("نام ذخیره‌شده‌ی نامعتبر در کاتالوگ: {original_name}"));
         }
-        if !src_files.join(stored_name).is_file() {
+        if !stored_file_present(&src_files, stored_name) {
             missing_stored.insert(stored_name.clone());
         }
     }
@@ -3109,7 +3709,10 @@ pub fn relocate_to(src: &Library, dest: &Path) -> Result<PathBuf, String> {
             cleanup_partial_dest(&dest_root, &created);
             return Err(err_text(e));
         }
-        let _ = sync_file_and_parent(&tmp_path);
+        if let Err(e) = sync_file_and_parent(&tmp_path) {
+            cleanup_partial_dest(&dest_root, &created);
+            return Err(e);
+        }
         let src_len_now = std::fs::metadata(&src_path).map(|m| m.len()).ok();
         let tmp_len_now = std::fs::metadata(&tmp_path).map(|m| m.len()).ok();
         let verified = hash_file(&tmp_path).ok().as_deref() == Some(expected_sha.as_str())
@@ -3125,7 +3728,10 @@ pub fn relocate_to(src: &Library, dest: &Path) -> Result<PathBuf, String> {
             return Err(e);
         }
         created.push(dst_path.clone());
-        let _ = sync_file_and_parent(&dst_path);
+        if let Err(e) = sync_file_and_parent(&dst_path) {
+            cleanup_partial_dest(&dest_root, &created);
+            return Err(e);
+        }
     }
 
     // The trash folders travel too, or deleted files would silently
@@ -3165,11 +3771,12 @@ pub fn relocate_to(src: &Library, dest: &Path) -> Result<PathBuf, String> {
                 cleanup_partial_dest(&dest_root, &created);
                 return Err(err_text(e));
             }
-            let _ = sync_file_and_parent(&tmp_path);
-            let verified = hash_file(&tmp_path).ok().as_deref()
-                == Some(src_hash_before.as_str())
-                && hash_file(&src_path).ok().as_deref()
-                    == Some(src_hash_before.as_str());
+            if let Err(e) = sync_file_and_parent(&tmp_path) {
+                cleanup_partial_dest(&dest_root, &created);
+                return Err(e);
+            }
+            let verified = hash_file(&tmp_path).ok().as_deref() == Some(src_hash_before.as_str())
+                && hash_file(&src_path).ok().as_deref() == Some(src_hash_before.as_str());
             if !verified {
                 cleanup_partial_dest(&dest_root, &created);
                 return Err(format!("بررسی ناموفق بود: {name}"));
@@ -3180,7 +3787,10 @@ pub fn relocate_to(src: &Library, dest: &Path) -> Result<PathBuf, String> {
                 return Err(e);
             }
             created.push(dst_path);
-            let _ = sync_file_and_parent(&dest_root.join(name));
+            if let Err(e) = sync_file_and_parent(&dest_root.join(name)) {
+                cleanup_partial_dest(&dest_root, &created);
+                return Err(e);
+            }
             feedback_sizes.push((name, size));
         }
     }
@@ -3195,7 +3805,10 @@ pub fn relocate_to(src: &Library, dest: &Path) -> Result<PathBuf, String> {
         return Err(e);
     }
     created.push(dest_catalog.clone());
-    let _ = sync_file_and_parent(&dest_catalog);
+    if let Err(e) = sync_file_and_parent(&dest_catalog) {
+        cleanup_partial_dest(&dest_root, &created);
+        return Err(e);
+    }
 
     // Verify the destination as an independent library: reopen it,
     // compare its rows with the snapshot's, hash every file again,
@@ -3212,9 +3825,7 @@ pub fn relocate_to(src: &Library, dest: &Path) -> Result<PathBuf, String> {
                 .prepare("SELECT stored_name, sha256 FROM files ORDER BY id")
                 .map_err(err_text)?;
             let collected = stmt
-                .query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
                 .map_err(err_text)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(err_text)?;
@@ -3256,11 +3867,7 @@ pub fn relocate_to(src: &Library, dest: &Path) -> Result<PathBuf, String> {
         let detail = if missing_stored.is_empty() {
             format!("{} files", rows.len())
         } else {
-            format!(
-                "{} files, {} missing",
-                rows.len(),
-                missing_stored.len()
-            )
+            format!("{} files, {} missing", rows.len(), missing_stored.len())
         };
         let _ = db::log(&dest_conn, "relocate", &detail);
         Ok(())
@@ -3294,9 +3901,8 @@ pub fn validate_switch_target(current: &Path, target: &Path) -> Result<PathBuf, 
         // Read-only-shape check: open the existing file without
         // creating tables or changing its journal mode, and refuse
         // anything that is not a catalog with the expected tables.
-        let conn = db::open_existing(&catalog).map_err(|e| {
-            format!("این پوشه کتابخانه‌ی خوانایی نیست: {e}")
-        })?;
+        let conn = db::open_existing(&catalog)
+            .map_err(|e| format!("این پوشه کتابخانه‌ی خوانایی نیست: {e}"))?;
         let integrity: String = conn
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))
             .map_err(|e| format!("این پوشه کتابخانه‌ی خوانایی نیست: {e}"))?;
@@ -3315,10 +3921,7 @@ pub fn validate_switch_target(current: &Path, target: &Path) -> Result<PathBuf, 
         drop(conn);
         for required in ["stored_name", "original_name", "sha256"] {
             if !columns.iter().any(|c| c == required) {
-                return Err(
-                    "این پوشه کتابخانه نیست؛ catalog.db آن از شکل دیگری است"
-                        .to_string(),
-                );
+                return Err("این پوشه کتابخانه نیست؛ catalog.db آن از شکل دیگری است".to_string());
             }
         }
         return Ok(target_root);
@@ -3470,10 +4073,7 @@ mod tests {
 
     #[test]
     fn sample_seed_creates_flagged_library() {
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-seedtest-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("darspack-seedtest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::new(dir.clone());
         let mut conn = lib.connect().unwrap();
@@ -3490,7 +4090,11 @@ mod tests {
         assert_eq!(files.len(), SAMPLE.len());
         // stored files exist on disk with the id-based names
         for f in &files {
-            assert!(dir.join("files").join(&f.stored_name).is_file(), "{}", f.stored_name);
+            assert!(
+                dir.join("files").join(&f.stored_name).is_file(),
+                "{}",
+                f.stored_name
+            );
         }
         // the duplicate pair and the conflict pair are both flagged
         assert!(files.iter().any(|f| !f.issue.duplicate_ids.is_empty()));
@@ -3504,16 +4108,17 @@ mod tests {
 
     #[test]
     fn update_meta_replaces_fields_and_tags() {
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-updatetest-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("darspack-updatetest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::new(dir.clone());
         let mut conn = lib.connect().unwrap();
         lib.seed_sample(&mut conn).unwrap();
         let before = lib.list_files(&conn).unwrap();
-        let target = before.iter().find(|f| f.subject_id.is_none()).unwrap().clone();
+        let target = before
+            .iter()
+            .find(|f| f.subject_id.is_none())
+            .unwrap()
+            .clone();
 
         let updated = lib
             .update_meta(
@@ -3540,10 +4145,7 @@ mod tests {
 
     #[test]
     fn file_by_id_matches_list_row_without_touching_other_flags() {
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-filebyid-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("darspack-filebyid-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::new(dir.clone());
         let mut conn = lib.connect().unwrap();
@@ -3620,10 +4222,7 @@ mod tests {
 
     #[test]
     fn update_meta_returns_row_without_restatting_the_library() {
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-updateone-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("darspack-updateone-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::new(dir.clone());
         let mut conn = lib.connect().unwrap();
@@ -3634,11 +4233,7 @@ mod tests {
             .find(|f| f.subject_id.is_none())
             .unwrap()
             .clone();
-        let other = before
-            .iter()
-            .find(|f| f.id != target.id)
-            .unwrap()
-            .clone();
+        let other = before.iter().find(|f| f.id != target.id).unwrap().clone();
         // The other file vanishes externally, so its stored flag
         // is stale by the time the metadata save runs.
         std::fs::remove_file(dir.join("files").join(&other.stored_name)).unwrap();
@@ -3684,10 +4279,7 @@ mod tests {
             updated.issue.duplicate_ids,
             listed_target.issue.duplicate_ids
         );
-        assert_eq!(
-            updated.issue.conflict_ids,
-            listed_target.issue.conflict_ids
-        );
+        assert_eq!(updated.issue.conflict_ids, listed_target.issue.conflict_ids);
         assert_eq!(
             updated.issue.same_content_different_name,
             listed_target.issue.same_content_different_name
@@ -3701,10 +4293,7 @@ mod tests {
 
     #[test]
     fn import_copies_hashes_and_skips_duplicates() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-importtest-{}",
-            std::process::id()
-        ));
+        let base = std::env::temp_dir().join(format!("darspack-importtest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let src_dir = base.join("incoming");
         std::fs::create_dir_all(&src_dir).unwrap();
@@ -3716,7 +4305,13 @@ mod tests {
         let mut conn = lib.connect().unwrap();
         let paths = vec![src_dir.to_string_lossy().into_owned()];
         let report = lib
-            .import_paths(&mut conn, &paths, Some("1405-1406".to_string()), false, false)
+            .import_paths(
+                &mut conn,
+                &paths,
+                Some("1405-1406".to_string()),
+                false,
+                false,
+            )
             .unwrap();
 
         // two distinct contents imported, the exact copy skipped
@@ -3753,10 +4348,8 @@ mod tests {
 
     #[test]
     fn import_with_detection_uses_text_evidence() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-detectimport-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("darspack-detectimport-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let src_dir = base.join("incoming");
         std::fs::create_dir_all(&src_dir).unwrap();
@@ -3786,8 +4379,8 @@ mod tests {
 
         // Stored: chapter from content, subject still NULL (review-only),
         // and the school year stamped by the Rust Jalali conversion.
-        let (chapter, subject_id, school_year): (Option<i64>, Option<i64>, Option<String>) =
-            conn.query_row(
+        let (chapter, subject_id, school_year): (Option<i64>, Option<i64>, Option<String>) = conn
+            .query_row(
                 "SELECT chapter, subject_id, school_year FROM files WHERE id = ?1",
                 rusqlite::params![sug.file_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -3804,10 +4397,7 @@ mod tests {
 
     #[test]
     fn trash_round_trip_delete_restore_purge() {
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-trashtest-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("darspack-trashtest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::new(dir.clone());
         let mut conn = lib.connect().unwrap();
@@ -3826,13 +4416,17 @@ mod tests {
         let trash_name = trash[0].trash_name.clone();
         assert!(dir.join("files/.trash").join(&trash_name).is_file());
 
-        let restored = lib.restore_trash(&mut conn, &[trash_name.clone()]).unwrap();
+        let restored = lib
+            .restore_trash(&mut conn, std::slice::from_ref(&trash_name))
+            .unwrap();
         assert_eq!(restored.done, 1);
         assert!(restored.failed.is_empty());
         assert!(lib.list_trash().is_empty());
         let after = lib.list_files(&conn).unwrap();
         assert_eq!(after.len(), files.len());
-        assert!(after.iter().any(|f| f.original_name == victim.original_name));
+        assert!(after
+            .iter()
+            .any(|f| f.original_name == victim.original_name));
 
         // delete again and purge forever
         let restored_file = after
@@ -3843,21 +4437,24 @@ mod tests {
         lib.delete_files(&mut conn, &[restored_file.id]).unwrap();
         let trash2 = lib.list_trash();
         assert_eq!(trash2.len(), 1);
-        let purged = lib.purge_trash(&mut conn, &[trash2[0].trash_name.clone()]).unwrap();
+        let purged = lib
+            .purge_trash(&mut conn, &[trash2[0].trash_name.clone()])
+            .unwrap();
         assert_eq!(purged.done, 1);
         assert!(purged.failed.is_empty());
         assert!(lib.list_trash().is_empty());
-        assert!(!dir.join("files/.trash").join(&trash2[0].trash_name).exists());
+        assert!(!dir
+            .join("files/.trash")
+            .join(&trash2[0].trash_name)
+            .exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn relocate_copies_verified_library_with_trash() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-relocatetest-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("darspack-relocatetest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let src = Library::new(base.join("library"));
         let mut conn = src.connect().unwrap();
@@ -3898,10 +4495,8 @@ mod tests {
 
     #[test]
     fn relocate_refuses_unsafe_destinations() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-relocatesafe-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("darspack-relocatesafe-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let src = Library::new(base.join("library"));
         let conn = src.connect().unwrap();
@@ -3933,20 +4528,15 @@ mod tests {
 
     #[test]
     fn relocate_proceeds_with_missing_source_file_marked_unavailable() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-relocatemissing-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("darspack-relocatemissing-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let src = Library::new(base.join("library"));
         let mut conn = src.connect().unwrap();
         src.seed_sample(&mut conn).unwrap();
         let total = SAMPLE.len() as i64;
         let gone = src.list_files(&conn).unwrap().remove(0);
-        std::fs::remove_file(
-            src.root().join("files").join(&gone.stored_name),
-        )
-        .unwrap();
+        std::fs::remove_file(src.root().join("files").join(&gone.stored_name)).unwrap();
         drop(conn);
 
         // A missing stored file no longer blocks the move.
@@ -3988,10 +4578,7 @@ mod tests {
 
     #[test]
     fn switch_target_accepts_library_and_empty_folder_only() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-switchtest-{}",
-            std::process::id()
-        ));
+        let base = std::env::temp_dir().join(format!("darspack-switchtest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let current = Library::new(base.join("current"));
         let conn = current.connect().unwrap();
@@ -3999,17 +4586,9 @@ mod tests {
 
         // The current folder itself, and a folder inside it.
         assert!(validate_switch_target(current.root(), current.root()).is_err());
-        assert!(validate_switch_target(
-            current.root(),
-            &base.join("current/inner")
-        )
-        .is_err());
+        assert!(validate_switch_target(current.root(), &base.join("current/inner")).is_err());
         // A missing folder.
-        assert!(validate_switch_target(
-            current.root(),
-            &base.join("does-not-exist")
-        )
-        .is_err());
+        assert!(validate_switch_target(current.root(), &base.join("does-not-exist")).is_err());
         // A non-empty folder without a catalog.
         let junk = base.join("junk");
         std::fs::create_dir_all(&junk).unwrap();
@@ -4078,9 +4657,7 @@ mod tests {
             for _ in 0..4 {
                 let dir = &dir;
                 handles.push(
-                    scope.spawn(move || {
-                        (0..50).map(|_| import_temp_path(dir)).collect::<Vec<_>>()
-                    }),
+                    scope.spawn(move || (0..50).map(|_| import_temp_path(dir)).collect::<Vec<_>>()),
                 );
             }
             for handle in handles {
@@ -4094,10 +4671,8 @@ mod tests {
 
     #[test]
     fn connect_existing_refuses_missing_and_connect_creates() {
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-connectexisting-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("darspack-connectexisting-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::new(dir.clone());
         assert!(lib.connect_existing().is_err());
@@ -4111,10 +4686,8 @@ mod tests {
 
     #[test]
     fn connect_does_not_reconcile_availability_flags() {
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-connectreconcile-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("darspack-connectreconcile-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::new(dir.clone());
         let mut conn = lib.connect().unwrap();
@@ -4164,10 +4737,7 @@ mod tests {
 
     #[test]
     fn purge_rejects_crafted_trash_name_without_touching_outside() {
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-purgetest-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("darspack-purgetest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::new(dir.clone());
         let mut conn = lib.connect().unwrap();
@@ -4192,10 +4762,8 @@ mod tests {
 
     #[test]
     fn delete_rejects_crafted_stored_name_before_any_move() {
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-deletecrafted-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("darspack-deletecrafted-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::new(dir.clone());
         let mut conn = lib.connect().unwrap();
@@ -4222,10 +4790,8 @@ mod tests {
 
     #[test]
     fn restore_rejects_crafted_names_before_any_move() {
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-restorecrafted-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("darspack-restorecrafted-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::new(dir.clone());
         let mut conn = lib.connect().unwrap();
@@ -4249,19 +4815,19 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&sidecar_path).unwrap()).unwrap();
         v["stored_name"] = serde_json::json!("../evil.txt");
         std::fs::write(&sidecar_path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
-        assert!(lib.restore_trash(&mut conn, &[trash_name.clone()]).is_err());
+        assert!(lib
+            .restore_trash(&mut conn, std::slice::from_ref(&trash_name))
+            .is_err());
         assert_eq!(lib.summary(&conn).unwrap().total, total_before);
         assert!(dir.join("files/.trash").join(&trash_name).is_file());
         assert!(!dir.join("files/evil.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn delete_failure_mid_batch_keeps_rows_and_files_consistent() {
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-deletefail-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("darspack-deletefail-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::new(dir.clone());
         let mut conn = lib.connect().unwrap();
@@ -4271,12 +4837,14 @@ mod tests {
         let bad = files[1].clone();
         let total_before = lib.summary(&conn).unwrap().total;
 
-        // A directory where the sidecar file belongs makes the
-        // second move fail after its rename step.
-        let blocked_sidecar = dir
-            .join("files/.trash_meta")
-            .join(format!("{}.json", bad.stored_name));
-        std::fs::create_dir_all(&blocked_sidecar).unwrap();
+        // A symbolic link where the second stored file belongs
+        // is refused as a per-item failure while the first item
+        // still completes.
+        let outside = dir.join("outside-target.txt");
+        std::fs::write(&outside, "outside content\n").unwrap();
+        let bad_path = dir.join("files").join(&bad.stored_name);
+        std::fs::remove_file(&bad_path).unwrap();
+        std::os::unix::fs::symlink(&outside, &bad_path).unwrap();
 
         let outcome = lib.delete_files(&mut conn, &[good.id, bad.id]).unwrap();
         assert_eq!(outcome.done, 1);
@@ -4289,8 +4857,8 @@ mod tests {
         assert_eq!(lib.summary(&conn).unwrap().total, total_before - 1);
         assert!(!dir.join("files").join(&good.stored_name).is_file());
         assert!(dir.join("files/.trash").join(&good.stored_name).is_file());
-        // The failed file was put back: row present, library
-        // file present, no trash copy left behind.
+        // The refused link was left alone: row present, link and
+        // its target present, no trash copy left behind.
         let still_there: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM files WHERE id = ?1",
@@ -4299,17 +4867,18 @@ mod tests {
             )
             .unwrap();
         assert_eq!(still_there, 1);
-        assert!(dir.join("files").join(&bad.stored_name).is_file());
+        assert!(std::fs::symlink_metadata(&bad_path).is_ok());
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "outside content\n"
+        );
         assert!(!dir.join("files/.trash").join(&bad.stored_name).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn restore_failure_mid_batch_keeps_trash_and_rows_consistent() {
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-restorefail-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("darspack-restorefail-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::new(dir.clone());
         let mut conn = lib.connect().unwrap();
@@ -4375,16 +4944,16 @@ mod tests {
         assert_eq!(bad_rows, 0);
         // Good entry restored with its file back in the library.
         let restored = lib.list_files(&conn).unwrap();
-        assert!(restored.iter().any(|f| f.original_name == good.original_name));
+        assert!(restored
+            .iter()
+            .any(|f| f.original_name == good.original_name));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn import_advances_past_blocking_directory() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-importblock-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("darspack-importblock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let src_dir = base.join("incoming");
         std::fs::create_dir_all(&src_dir).unwrap();
@@ -4417,10 +4986,7 @@ mod tests {
             .unwrap();
         assert_eq!(first.stored_name, "000002.txt");
         for row in &rows {
-            assert!(base
-                .join("library/files")
-                .join(&row.stored_name)
-                .is_file());
+            assert!(base.join("library/files").join(&row.stored_name).is_file());
         }
         // No temp file remains, and the blocking directory is
         // untouched.
@@ -4437,10 +5003,8 @@ mod tests {
 
     #[test]
     fn import_never_overwrites_orphan_of_reused_id() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-orphanimport-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("darspack-orphanimport-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let src_dir = base.join("incoming");
         std::fs::create_dir_all(&src_dir).unwrap();
@@ -4469,7 +5033,10 @@ mod tests {
         )
         .unwrap();
         let orphan = base.join("library/files/000001.txt");
-        assert_eq!(std::fs::read_to_string(&orphan).unwrap(), "orphan content\n");
+        assert_eq!(
+            std::fs::read_to_string(&orphan).unwrap(),
+            "orphan content\n"
+        );
 
         let second = lib
             .import_paths(
@@ -4486,20 +5053,20 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].stored_name, "000002.txt");
         assert_eq!(
-            std::fs::read_to_string(base.join("library/files").join(&rows[0].stored_name))
-                .unwrap(),
+            std::fs::read_to_string(base.join("library/files").join(&rows[0].stored_name)).unwrap(),
             "new content\n"
         );
-        assert_eq!(std::fs::read_to_string(&orphan).unwrap(), "orphan content\n");
+        assert_eq!(
+            std::fs::read_to_string(&orphan).unwrap(),
+            "orphan content\n"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn restore_never_overwrites_orphan_at_original_name() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-orphanrestore-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("darspack-orphanrestore-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let src_dir = base.join("incoming");
         std::fs::create_dir_all(&src_dir).unwrap();
@@ -4528,11 +5095,7 @@ mod tests {
 
         // An orphan file now sits at the trashed file's original
         // stored name, forcing the generated-name fallback.
-        std::fs::write(
-            base.join("library/files/000001.txt"),
-            "orphan content\n",
-        )
-        .unwrap();
+        std::fs::write(base.join("library/files/000001.txt"), "orphan content\n").unwrap();
 
         let outcome = lib.restore_trash(&mut conn, &[trash_name]).unwrap();
         assert_eq!(outcome.done, 1);
@@ -4542,16 +5105,11 @@ mod tests {
             "orphan content\n"
         );
         let rows = lib.list_files(&conn).unwrap();
-        let restored = rows
-            .iter()
-            .find(|f| f.original_name == "keep.txt")
-            .unwrap();
+        let restored = rows.iter().find(|f| f.original_name == "keep.txt").unwrap();
         assert_ne!(restored.stored_name, "000001.txt");
         assert_eq!(
-            std::fs::read_to_string(
-                base.join("library/files").join(&restored.stored_name)
-            )
-            .unwrap(),
+            std::fs::read_to_string(base.join("library/files").join(&restored.stored_name))
+                .unwrap(),
             "trashed content\n"
         );
         let _ = std::fs::remove_dir_all(&base);
@@ -4559,10 +5117,7 @@ mod tests {
 
     #[test]
     fn missing_file_reconciled_and_reimport_repairs() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-repairtest-{}",
-            std::process::id()
-        ));
+        let base = std::env::temp_dir().join(format!("darspack-repairtest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let src_dir = base.join("incoming");
         std::fs::create_dir_all(&src_dir).unwrap();
@@ -4573,7 +5128,13 @@ mod tests {
         let mut conn = lib.connect().unwrap();
         let path = vec![src_file.to_string_lossy().into_owned()];
         let report = lib
-            .import_paths(&mut conn, &path, Some("1405-1406".to_string()), false, false)
+            .import_paths(
+                &mut conn,
+                &path,
+                Some("1405-1406".to_string()),
+                false,
+                false,
+            )
             .unwrap();
         assert_eq!(report.imported.len(), 1);
         let row = lib.list_files(&conn).unwrap().remove(0);
@@ -4598,7 +5159,13 @@ mod tests {
         // content repairs the row instead of skipping it.
         let mut conn = lib.connect().unwrap();
         let report = lib
-            .import_paths(&mut conn, &path, Some("1405-1406".to_string()), false, false)
+            .import_paths(
+                &mut conn,
+                &path,
+                Some("1405-1406".to_string()),
+                false,
+                false,
+            )
             .unwrap();
         assert_eq!(report.imported.len(), 1);
         assert_eq!(report.imported[0].file_id, row.id);
@@ -4613,10 +5180,8 @@ mod tests {
 
     #[test]
     fn import_blocks_executable_extension_and_reports_failed() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-blockimport-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("darspack-blockimport-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let src_dir = base.join("incoming");
         std::fs::create_dir_all(&src_dir).unwrap();
@@ -4648,10 +5213,7 @@ mod tests {
 
     #[test]
     fn symlinked_folder_is_reported_not_followed() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-linkimport-{}",
-            std::process::id()
-        ));
+        let base = std::env::temp_dir().join(format!("darspack-linkimport-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let real = base.join("real");
         std::fs::create_dir_all(&real).unwrap();
@@ -4693,10 +5255,8 @@ mod tests {
 
     #[test]
     fn corrupt_and_sidecarless_trash_entries_surface_and_purge() {
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-corrupttrash-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("darspack-corrupttrash-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::new(dir.clone());
         let mut conn = lib.connect().unwrap();
@@ -4731,10 +5291,8 @@ mod tests {
 
     #[test]
     fn purge_reports_blocked_entry_and_continues() {
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-purgepartial-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("darspack-purgepartial-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::new(dir.clone());
         let mut conn = lib.connect().unwrap();
@@ -4773,10 +5331,7 @@ mod tests {
 
     #[test]
     fn update_meta_rejects_out_of_bounds_values() {
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-metabounds-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("darspack-metabounds-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::new(dir.clone());
         let mut conn = lib.connect().unwrap();
@@ -4826,10 +5381,7 @@ mod tests {
 
     #[test]
     fn crafted_stored_name_counts_as_missing_on_list_and_reopen() {
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-craftedrow-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("darspack-craftedrow-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::new(dir.clone());
         let mut conn = lib.connect().unwrap();
@@ -4871,10 +5423,8 @@ mod tests {
 
     #[test]
     fn relocate_rejects_crafted_stored_name_and_leaves_source() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-reloccrafted-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("darspack-reloccrafted-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let src = Library::new(base.join("library"));
         let mut conn = src.connect().unwrap();
@@ -4892,19 +5442,13 @@ mod tests {
         assert!(!dest.exists(), "partial destination was cleaned up");
         assert!(base.join("library/catalog.db").is_file());
         let conn = src.connect().unwrap();
-        assert_eq!(
-            src.summary(&conn).unwrap().total,
-            SAMPLE.len() as i64
-        );
+        assert_eq!(src.summary(&conn).unwrap().total, SAMPLE.len() as i64);
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn seed_skips_blocking_directory_at_first_generated_name() {
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-seedskip-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("darspack-seedskip-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::new(dir.clone());
         let mut conn = lib.connect().unwrap();
@@ -4935,10 +5479,7 @@ mod tests {
         // Sequential stand-in for two attempts racing: the second
         // attempt refuses on the non-empty catalog and must not
         // remove or alter the first attempt's files.
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-seedsecond-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("darspack-seedsecond-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::new(dir.clone());
         let mut conn = lib.connect().unwrap();
@@ -4962,13 +5503,10 @@ mod tests {
 
     #[test]
     fn placeholder_sweep_removes_stale_and_keeps_fresh() {
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-sweep-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("darspack-sweep-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::new(dir.clone());
-        let mut conn = lib.connect().unwrap();
+        let conn = lib.connect().unwrap();
         let placeholder = |conn: &Connection, original: &str, stamp: String| {
             conn.execute(
                 "INSERT INTO files(stored_name, original_name, name_norm, size_bytes, \
@@ -4979,9 +5517,11 @@ mod tests {
             .unwrap();
         };
         placeholder(&conn, "stale.txt", "2020-01-01T00:00:00".to_string());
+        // An unparseable stamp proves nothing about age: the row
+        // is kept, never swept.
         placeholder(&conn, "garbage.txt", "not-a-date".to_string());
         placeholder(&conn, "fresh.txt", now_iso());
-        assert_eq!(lib.sweep_stale_placeholders(&conn).unwrap(), 2);
+        assert_eq!(lib.sweep_stale_placeholders(&conn).unwrap(), 1);
         let remaining: Vec<String> = {
             let mut stmt = conn
                 .prepare("SELECT original_name FROM files WHERE stored_name = ''")
@@ -4991,7 +5531,12 @@ mod tests {
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap()
         };
-        assert_eq!(remaining, vec!["fresh.txt".to_string()]);
+        assert_eq!(remaining.len(), 2, "fresh and unparseable rows stay");
+        assert!(remaining.iter().any(|n| n == "fresh.txt"), "{remaining:?}");
+        assert!(
+            remaining.iter().any(|n| n == "garbage.txt"),
+            "{remaining:?}"
+        );
 
         // Opening the library sweeps a placeholder gone stale
         // since it was written, without any explicit call.
@@ -5005,16 +5550,186 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(left, 1, "only the fresh placeholder remains");
+        assert_eq!(left, 2, "the fresh and unparseable placeholders remain");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
+    fn open_quarantines_aged_orphans_and_reaps_aged_temps() {
+        let dir = std::env::temp_dir().join(format!("darspack-orphans-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = Library::new(dir.clone());
+        let mut conn = lib.connect().unwrap();
+        lib.seed_sample(&mut conn).unwrap();
+        let files_dir = dir.join("files");
+        let referenced: String = conn
+            .query_row(
+                "SELECT stored_name FROM files WHERE stored_name <> '' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let aged = SystemTime::now() - std::time::Duration::from_secs(3600);
+        let write_aged = |name: &str| {
+            let path = files_dir.join(name);
+            std::fs::write(&path, b"x").unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_times(std::fs::FileTimes::new().set_modified(aged))
+                .unwrap();
+        };
+        write_aged("000777.txt");
+        write_aged(".imp_tmp_old");
+        write_aged("notes.txt");
+        std::fs::write(files_dir.join("000888.txt"), b"y").unwrap();
+        std::fs::write(files_dir.join(".imp_tmp_fresh"), b"z").unwrap();
+        drop(conn);
+
+        // The next desktop open quarantines aged unreferenced
+        // stored files and reaps aged temps, nothing else.
+        let _conn = lib.connect().unwrap();
+        assert!(
+            files_dir.join(".orphans").join("000777.txt").exists(),
+            "aged orphan is quarantined, content kept"
+        );
+        assert!(!files_dir.join("000777.txt").exists());
+        assert!(
+            files_dir.join("000888.txt").exists(),
+            "a fresh orphan is untouched"
+        );
+        assert!(
+            files_dir.join(&referenced).exists(),
+            "a referenced file is untouched"
+        );
+        assert!(
+            !files_dir.join(".imp_tmp_old").exists(),
+            "an aged temp is reaped"
+        );
+        assert!(
+            files_dir.join(".imp_tmp_fresh").exists(),
+            "a fresh temp is kept"
+        );
+        assert!(
+            files_dir.join("notes.txt").exists(),
+            "a non-generated name is left alone"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_placeholder_survives_sweep_between_begin_and_finish() {
+        // A restore's placeholder row must survive a library open
+        // (and its sweep) in another connection between the
+        // placeholder insert and the finish update, whatever the
+        // sidecar's original import stamp was: far in the past or
+        // not a date at all. The finished row carries the sidecar
+        // stamp byte for byte.
+        let dir =
+            std::env::temp_dir().join(format!("darspack-restoresweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = Library::new(dir.clone());
+        let mut conn = lib.connect().unwrap();
+        let files_dir = dir.join("files");
+        let mut id_floor = highest_file_prefix(&files_dir);
+        let mut placed: Vec<(i64, String, String)> = Vec::new();
+        for (index, stamp) in ["2020-01-01T00:00:00", "not-a-date"].iter().enumerate() {
+            let trash_name = format!("00000{}.txt", index + 1);
+            let item = PendingRestore {
+                trash_name: trash_name.clone(),
+                trash_path: files_dir.join(".trash").join(&trash_name),
+                sidecar_path: files_dir
+                    .join(".trash_meta")
+                    .join(format!("{trash_name}.json")),
+                original_name: format!("case{index}.txt"),
+                orig_stored: trash_name.clone(),
+                subject: None,
+                chapter: None,
+                lesson: None,
+                school_year: None,
+                kind: None,
+                note: String::new(),
+                imported_at: stamp.to_string(),
+                tags: Vec::new(),
+                size_bytes: 1,
+                sha: "aa".repeat(32),
+            };
+            let id = insert_restore_placeholder(&mut conn, &item, &mut id_floor).unwrap();
+            placed.push((id, trash_name, stamp.to_string()));
+        }
+        drop(conn);
+
+        // A fresh library open runs the placeholder sweep while
+        // both restores are still in flight.
+        let conn = lib.connect().unwrap();
+        let still_open: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE stored_name = ''",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(still_open, 2, "both live placeholders survive the sweep");
+
+        for (id, stored_name, stamp) in &placed {
+            assert_eq!(
+                finish_restore_placeholder(&conn, *id, stored_name, stamp).unwrap(),
+                1
+            );
+            let finished: (String, String) = conn
+                .query_row(
+                    "SELECT stored_name, imported_at FROM files WHERE id = ?1",
+                    params![id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(finished.0, *stored_name);
+            assert_eq!(
+                finished.1, *stamp,
+                "the finished row carries the sidecar stamp exactly"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_with_old_or_unparseable_sidecar_stamp_keeps_that_stamp() {
+        for (index, stamp) in ["2020-01-01T00:00:00", "not-a-date"].iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!(
+                "darspack-restorestamp-{index}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let lib = Library::new(dir.clone());
+            let mut conn = lib.connect().unwrap();
+            lib.seed_sample(&mut conn).unwrap();
+            let victim = lib.list_files(&conn).unwrap().remove(0);
+            lib.delete_files(&mut conn, &[victim.id]).unwrap();
+            let trash_name = lib.list_trash()[0].trash_name.clone();
+            let sidecar_path = dir
+                .join("files/.trash_meta")
+                .join(format!("{trash_name}.json"));
+            let mut v: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&sidecar_path).unwrap()).unwrap();
+            v["imported_at"] = serde_json::json!(stamp);
+            std::fs::write(&sidecar_path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+
+            let outcome = lib.restore_trash(&mut conn, &[trash_name]).unwrap();
+            assert_eq!(outcome.done, 1, "{outcome:?}");
+            assert!(outcome.failed.is_empty(), "{outcome:?}");
+            let kept: String = conn
+                .query_row(
+                    "SELECT imported_at FROM files WHERE original_name = ?1",
+                    params![victim.original_name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(kept, *stamp);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
     fn next_free_file_id_skips_blocking_directory_and_huge_prefix() {
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-nextfree-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("darspack-nextfree-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::new(dir.clone());
         let conn = lib.connect().unwrap();
@@ -5031,10 +5746,8 @@ mod tests {
 
     #[test]
     fn sidecar_atomic_claim_refuses_overwrite() {
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-sidecarclaim-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("darspack-sidecarclaim-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let meta_dir = dir.join("files/.trash_meta");
         std::fs::create_dir_all(&meta_dir).unwrap();
@@ -5056,11 +5769,56 @@ mod tests {
     }
 
     #[test]
+    fn trash_candidate_avoids_both_folders_and_the_claimed_set() {
+        let dir =
+            std::env::temp_dir().join(format!("darspack-trashcandidate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let trash_dir = dir.join("files/.trash");
+        let meta_dir = dir.join("files/.trash_meta");
+        std::fs::create_dir_all(&trash_dir).unwrap();
+        std::fs::create_dir_all(&meta_dir).unwrap();
+        // The plain name is taken in the trash folder and the
+        // first suffix is taken by a sidecar alone: the next
+        // free candidate must skip both.
+        std::fs::write(trash_dir.join("000001.txt"), "x").unwrap();
+        std::fs::write(meta_dir.join("000001~1.txt.json"), "{}").unwrap();
+        let claimed: HashSet<String> = ["000002.txt".to_string()].into_iter().collect();
+        assert_eq!(
+            trash_candidate_name_avoiding("000001.txt", &trash_dir, &meta_dir, &claimed),
+            "000001~2.txt"
+        );
+        assert_eq!(
+            trash_candidate_name_avoiding("000002.txt", &trash_dir, &meta_dir, &claimed),
+            "000002~1.txt"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stored_file_present_rejects_symlinks_and_broken_links() {
+        let dir =
+            std::env::temp_dir().join(format!("darspack-storedpresent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let files_dir = dir.join("files");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        std::fs::write(files_dir.join("real.txt"), "x").unwrap();
+        std::os::unix::fs::symlink("real.txt", files_dir.join("000001.txt")).unwrap();
+        std::os::unix::fs::symlink("gone.txt", files_dir.join("000002.txt")).unwrap();
+        assert!(stored_file_present(&files_dir, "real.txt"));
+        assert!(
+            !stored_file_present(&files_dir, "000001.txt"),
+            "a link to a file is not the stored file"
+        );
+        assert!(!stored_file_present(&files_dir, "000002.txt"));
+        assert!(!stored_file_present(&files_dir, "missing.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn update_meta_rejects_chapter_above_40() {
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-chapterbound-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("darspack-chapterbound-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::new(dir.clone());
         let mut conn = lib.connect().unwrap();
@@ -5076,10 +5834,14 @@ mod tests {
             note: "یادداشت".to_string(),
             tags: vec!["مهم".to_string()],
         };
-        let err = lib.update_meta(&mut conn, &draft(Some(41), None)).unwrap_err();
+        let err = lib
+            .update_meta(&mut conn, &draft(Some(41), None))
+            .unwrap_err();
         assert!(err.contains("۴۰"), "message names the bound: {err}");
         assert!(lib.update_meta(&mut conn, &draft(None, Some(41))).is_err());
-        let ok = lib.update_meta(&mut conn, &draft(Some(40), Some(40))).unwrap();
+        let ok = lib
+            .update_meta(&mut conn, &draft(Some(40), Some(40)))
+            .unwrap();
         assert_eq!(ok.chapter, Some(40));
         assert_eq!(ok.lesson, Some(40));
         let _ = std::fs::remove_dir_all(&dir);
@@ -5087,10 +5849,8 @@ mod tests {
 
     #[test]
     fn restore_bounds_reject_out_of_range_sidecar() {
-        let dir = std::env::temp_dir().join(format!(
-            "darspack-restorebounds-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("darspack-restorebounds-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::new(dir.clone());
         let mut conn = lib.connect().unwrap();
@@ -5107,7 +5867,9 @@ mod tests {
         v["chapter"] = serde_json::json!(41);
         std::fs::write(&sidecar_path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
 
-        let outcome = lib.restore_trash(&mut conn, &[trash_name.clone()]).unwrap();
+        let outcome = lib
+            .restore_trash(&mut conn, std::slice::from_ref(&trash_name))
+            .unwrap();
         assert_eq!(outcome.done, 0);
         assert_eq!(outcome.failed.len(), 1);
         assert_eq!(outcome.failed[0].name, trash_name);
@@ -5147,11 +5909,234 @@ mod tests {
     }
 
     #[test]
+    fn open_existing_readwrite_at_creates_nothing_and_skips_the_sweep() {
+        let dir = std::env::temp_dir().join(format!("darspack-readwriteat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = Library::new(dir.clone());
+        // Missing folder and missing catalog both refuse, and
+        // the refused open creates neither catalog nor files/.
+        assert!(Library::open_existing_readwrite_at(&dir).is_err());
+        assert!(!dir.join("catalog.db").exists());
+        let conn = lib.connect().unwrap();
+        conn.execute(
+            "INSERT INTO files(stored_name, original_name, name_norm, size_bytes, \
+             sha256, imported_at, available) \
+             VALUES ('', 'stale.txt', 'stale.txt', 1, 'aa', '2020-01-01T00:00:00', 0)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let opened = Library::open_existing_readwrite_at(&dir).unwrap();
+        let conn = opened.connect_existing_no_sweep().unwrap();
+        let placeholders: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE stored_name = ''",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(placeholders, 1, "the no-sweep open leaves rows alone");
+        drop(conn);
+        // The desktop existing-open still sweeps the stale row.
+        let conn = lib.connect_existing().unwrap();
+        let placeholders: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE stored_name = ''",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(placeholders, 0, "the desktop open sweeps as before");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_existing_readwrite_at_refuses_a_symlinked_catalog() {
+        let base =
+            std::env::temp_dir().join(format!("darspack-readwriteatlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = Library::new(base.join("real"));
+        let conn = real.connect().unwrap();
+        drop(conn);
+        let linked_root = base.join("linked");
+        std::fs::create_dir_all(&linked_root).unwrap();
+        std::os::unix::fs::symlink(base.join("real/catalog.db"), linked_root.join("catalog.db"))
+            .unwrap();
+        assert!(Library::open_existing_readwrite_at(&linked_root).is_err());
+        assert!(Library::new(linked_root.clone())
+            .connect_existing_no_sweep()
+            .is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    struct DeadGate;
+
+    impl CommitGate for DeadGate {
+        fn hold(&self) -> Option<Box<dyn Send + '_>> {
+            None
+        }
+    }
+
+    struct FirstHoldOnlyGate {
+        calls: AtomicU64,
+    }
+
+    impl CommitGate for FirstHoldOnlyGate {
+        fn hold(&self) -> Option<Box<dyn Send + '_>> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Some(Box::new(()))
+            } else {
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn gated_import_with_a_dead_gate_writes_and_logs_nothing() {
+        let base = std::env::temp_dir().join(format!("darspack-gatedead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("incoming");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("a-first.txt"), "first content\n").unwrap();
+        std::fs::write(src_dir.join("b-second.txt"), "second content\n").unwrap();
+        let lib = Library::new(base.join("library"));
+        let mut conn = lib.connect().unwrap();
+
+        let report = lib
+            .import_paths_gated(
+                &mut conn,
+                &[src_dir.to_string_lossy().into_owned()],
+                Some("1405-1406".to_string()),
+                false,
+                false,
+                Some(&DeadGate),
+            )
+            .unwrap();
+        assert!(report.imported.is_empty(), "{report:?}");
+        assert_eq!(report.failed.len(), 2, "{report:?}");
+        assert!(report.skipped.is_empty(), "{report:?}");
+        assert_eq!(lib.summary(&conn).unwrap().total, 0);
+        let skips: i64 = conn
+            .query_row("SELECT COUNT(*) FROM import_skips", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(skips, 0, "a gate refusal writes no skip-log entry");
+        let leftovers: Vec<String> = std::fs::read_dir(base.join("library/files"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no temp file is left behind: {leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn gated_import_gate_refusal_at_the_claim_leaves_no_placeholder() {
+        let base = std::env::temp_dir().join(format!("darspack-gateclaim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("incoming");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("only.txt"), "only content\n").unwrap();
+        let lib = Library::new(base.join("library"));
+        let mut conn = lib.connect().unwrap();
+        let gate = FirstHoldOnlyGate {
+            calls: AtomicU64::new(0),
+        };
+
+        // The first hold (decision) succeeds, the second (claim
+        // rename) refuses: the placeholder row inserted by the
+        // decision must be removed again.
+        let report = lib
+            .import_paths_gated(
+                &mut conn,
+                &[src_dir.to_string_lossy().into_owned()],
+                Some("1405-1406".to_string()),
+                false,
+                false,
+                Some(&gate),
+            )
+            .unwrap();
+        assert!(report.imported.is_empty(), "{report:?}");
+        assert_eq!(report.failed, vec!["only.txt".to_string()]);
+        assert_eq!(lib.summary(&conn).unwrap().total, 0);
+        let skips: i64 = conn
+            .query_row("SELECT COUNT(*) FROM import_skips", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(skips, 0);
+        let leftovers: Vec<String> = std::fs::read_dir(base.join("library/files"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no temp file is left behind: {leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_treats_same_hash_placeholder_as_duplicate_in_flight() {
+        let base =
+            std::env::temp_dir().join(format!("darspack-importinflight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("incoming");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("incoming.txt"), "shared content\n").unwrap();
+        let lib = Library::new(base.join("library"));
+        let mut conn = lib.connect().unwrap();
+        // A placeholder row (empty stored name) with the same
+        // hash stands in for another attempt still placing the
+        // file. Computed the same way the importer hashes.
+        let sha = hash_file(&src_dir.join("incoming.txt")).unwrap();
+        conn.execute(
+            "INSERT INTO files(stored_name, original_name, name_norm, size_bytes, \
+             sha256, imported_at, available) \
+             VALUES ('', 'placed-first.txt', 'placed-first.txt', 15, ?1, ?2, 0)",
+            params![sha, now_iso()],
+        )
+        .unwrap();
+
+        let report = lib
+            .import_paths(
+                &mut conn,
+                &[src_dir.join("incoming.txt").to_string_lossy().into_owned()],
+                Some("1405-1406".to_string()),
+                false,
+                false,
+            )
+            .unwrap();
+        assert!(report.imported.is_empty(), "{report:?}");
+        assert_eq!(report.skipped.len(), 1, "{report:?}");
+        assert_eq!(report.skipped[0].duplicate_of, "placed-first.txt");
+        assert_eq!(
+            lib.summary(&conn).unwrap().total,
+            1,
+            "no second row inserted"
+        );
+
+        // Keeping duplicates still inserts beside the placeholder.
+        let report = lib
+            .import_paths(
+                &mut conn,
+                &[src_dir.join("incoming.txt").to_string_lossy().into_owned()],
+                Some("1405-1406".to_string()),
+                false,
+                true,
+            )
+            .unwrap();
+        assert_eq!(report.imported.len(), 1, "{report:?}");
+        assert_eq!(lib.summary(&conn).unwrap().total, 2);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn import_reports_dot_skips_and_imports_picked_dotfile() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-dotimport-{}",
-            std::process::id()
-        ));
+        let base = std::env::temp_dir().join(format!("darspack-dotimport-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let src_dir = base.join("incoming");
         std::fs::create_dir_all(src_dir.join(".hiddendir")).unwrap();
@@ -5202,10 +6187,7 @@ mod tests {
 
     #[test]
     fn collect_import_files_bounds_walk_depth() {
-        let base = std::env::temp_dir().join(format!(
-            "darspack-deepimport-{}",
-            std::process::id()
-        ));
+        let base = std::env::temp_dir().join(format!("darspack-deepimport-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let top = base.join("top");
         let mut dir = top.clone();

@@ -5,6 +5,7 @@
 // Escape, or scroll. Items are children rendered by the owner screen.
 import { useEffect, useRef, type ReactNode } from 'react';
 import { motion } from 'motion/react';
+import { useKeyLayer } from '../lib/key-layers';
 
 export default function ContextMenu({
   x,
@@ -18,18 +19,17 @@ export default function ContextMenu({
   children: ReactNode;
 }) {
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  });
+  useKeyLayer('menu', () => onCloseRef.current());
 
   useEffect(() => {
     const previousFocus =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     panelRef.current?.querySelector<HTMLElement>('button')?.focus({ preventScroll: true });
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape' || e.code === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-        return;
-      }
       if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
       const items = panelRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]');
       if (!items || items.length === 0) return;
@@ -46,7 +46,7 @@ export default function ContextMenu({
       window.removeEventListener('keydown', onKey, true);
       if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
     };
-  }, [onClose]);
+  }, []);
 
   return (
     <div
