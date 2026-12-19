@@ -245,9 +245,7 @@ pub fn init_schema(conn: &mut Connection) -> Result<(), String> {
         // (an index on files(sha256), say) stops the batch with a
         // raw SQL message. When missing columns are the cause,
         // name them instead; otherwise surface the batch error.
-        if let Err(validation_err) = validate_expected_columns(conn) {
-            return Err(validation_err);
-        }
+        validate_expected_columns(conn)?;
         return Err(batch_err.to_string());
     }
     migrate(conn)?;

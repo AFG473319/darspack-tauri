@@ -157,6 +157,9 @@ const MAX_CHAPTER_OR_LESSON: i64 = 40;
 const MAX_ORIGINAL_NAME_CHARS: usize = 500;
 const MAX_STORED_NAME_CHARS: usize = 255;
 const MAX_IMPORTED_AT_CHARS: usize = 64;
+
+type RepairTarget = (i64, String, Option<String>, Option<i64>, Option<i64>, Option<String>);
+
 /// Age past which an interrupted attempt's leftovers (a
 /// placeholder row, an unreferenced stored file, a temp file)
 /// count as abandoned rather than still in flight.
@@ -2012,14 +2015,7 @@ impl Library {
                     .map_err(err_text)?;
                 drop(stmt);
                 let mut duplicate_of: Option<String> = None;
-                let mut repair_target: Option<(
-                    i64,
-                    String,
-                    Option<String>,
-                    Option<i64>,
-                    Option<i64>,
-                    Option<String>,
-                )> = None;
+                let mut repair_target: Option<RepairTarget> = None;
                 for (rid, rstored, rorig, rsubject, rchapter, rlesson, rkind) in &existing_rows {
                     if rstored.is_empty() {
                         // A placeholder row with this hash is a
@@ -4384,7 +4380,7 @@ mod tests {
         let trash_name = trash[0].trash_name.clone();
         assert!(dir.join("files/.trash").join(&trash_name).is_file());
 
-        let restored = lib.restore_trash(&mut conn, &[trash_name.clone()]).unwrap();
+        let restored = lib.restore_trash(&mut conn, std::slice::from_ref(&trash_name)).unwrap();
         assert_eq!(restored.done, 1);
         assert!(restored.failed.is_empty());
         assert!(lib.list_trash().is_empty());
@@ -4781,7 +4777,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&sidecar_path).unwrap()).unwrap();
         v["stored_name"] = serde_json::json!("../evil.txt");
         std::fs::write(&sidecar_path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
-        assert!(lib.restore_trash(&mut conn, &[trash_name.clone()]).is_err());
+        assert!(lib.restore_trash(&mut conn, std::slice::from_ref(&trash_name)).is_err());
         assert_eq!(lib.summary(&conn).unwrap().total, total_before);
         assert!(dir.join("files/.trash").join(&trash_name).is_file());
         assert!(!dir.join("files/evil.txt").exists());
@@ -5831,7 +5827,7 @@ mod tests {
         v["chapter"] = serde_json::json!(41);
         std::fs::write(&sidecar_path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
 
-        let outcome = lib.restore_trash(&mut conn, &[trash_name.clone()]).unwrap();
+        let outcome = lib.restore_trash(&mut conn, std::slice::from_ref(&trash_name)).unwrap();
         assert_eq!(outcome.done, 0);
         assert_eq!(outcome.failed.len(), 1);
         assert_eq!(outcome.failed[0].name, trash_name);

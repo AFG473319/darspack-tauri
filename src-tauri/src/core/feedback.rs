@@ -211,12 +211,8 @@ fn push_pending_entry(entries: &mut Vec<Value>, entry: Value) {
         let excess = entries.len() - MAX_PENDING_ENTRIES;
         entries.drain(0..excess);
     }
-    loop {
-        let bytes = match serde_json::to_string_pretty(&Value::Array(entries.clone())) {
-            Ok(text) => text.len() as u64,
-            Err(_) => break,
-        };
-        if bytes <= MAX_PENDING_BYTES || entries.len() <= 1 {
+    while let Ok(text) = serde_json::to_string_pretty(&Value::Array(entries.clone())) {
+        if text.len() as u64 <= MAX_PENDING_BYTES || entries.len() <= 1 {
             break;
         }
         entries.remove(0);

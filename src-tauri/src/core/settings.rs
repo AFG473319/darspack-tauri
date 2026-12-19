@@ -224,6 +224,7 @@ fn acquire_settings_file_lock_with_wait(
         let file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&path)
             .map_err(|e| format!("خطا در ذخیره تنظیمات: {e}"))?;
         loop {

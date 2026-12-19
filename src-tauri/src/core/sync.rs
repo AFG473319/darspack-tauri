@@ -97,7 +97,9 @@ pub fn catalog_manifest(conn: &Connection) -> Result<serde_json::Value, String> 
 /// Trash hashes keyed by (path, modification time, size): a manifest
 /// call reuses the hash from an earlier call while the file behind
 /// the entry is unchanged, instead of re-reading the whole file.
-static TRASH_HASH_CACHE: std::sync::LazyLock<Mutex<HashMap<(PathBuf, u64, u32, u64), String>>> =
+type TrashHashKey = (PathBuf, u64, u32, u64);
+type TrashHashCache = Mutex<HashMap<TrashHashKey, String>>;
+static TRASH_HASH_CACHE: std::sync::LazyLock<TrashHashCache> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn cached_trash_hash(path: &Path, size: u64, mtime_secs: u64, mtime_ns: u32) -> Option<String> {

@@ -375,7 +375,7 @@ fn digit_hits(text_key: &str, label: &str) -> Vec<(usize, i64)> {
         let before_ok = text_key[..pos]
             .chars()
             .last()
-            .map_or(true, |c| !(c.is_alphanumeric() || c == '_'));
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
         if before_ok {
             let rest = text_key[pos + label.len()..].trim_start_matches(' ');
             let digit_len = rest.chars().take_while(|c| c.is_ascii_digit()).count();

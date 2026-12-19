@@ -23,7 +23,7 @@ pub fn school_year_label(jalali_year: i32, jalali_month: u32) -> String {
 const LEAP_RESIDUES: [i32; 8] = [1, 5, 9, 13, 17, 22, 26, 30];
 
 pub fn is_leap_jalali(year: i32) -> bool {
-    let r = ((year % 33) + 33) % 33;
+    let r = year.rem_euclid(33);
     LEAP_RESIDUES.contains(&r)
 }
 

@@ -75,7 +75,7 @@ fn parse_phrase_number(key: &str, idx: usize, label: &str) -> Option<(i64, usize
     let digit_len = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
     if (1..=2).contains(&digit_len) {
         let after = trimmed[digit_len..].chars().next();
-        if after.map_or(true, |c| !is_arabic_script(c)) {
+        if after.is_none_or(|c| !is_arabic_script(c)) {
             if let Ok(n) = trimmed[..digit_len].parse::<i64>() {
                 return Some((n, skipped + digit_len));
             }
@@ -83,7 +83,7 @@ fn parse_phrase_number(key: &str, idx: usize, label: &str) -> Option<(i64, usize
     }
     for (word, num) in PHRASE_WORDS {
         if let Some(after_word) = trimmed.strip_prefix(word) {
-            let blocked = after_word.chars().next().map_or(false, is_arabic_script);
+            let blocked = after_word.chars().next().is_some_and(is_arabic_script);
             if !blocked {
                 return Some((num, skipped + word.len()));
             }

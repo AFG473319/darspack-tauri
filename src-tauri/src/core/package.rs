@@ -8,7 +8,7 @@
 //! a package too. `verify` re-hashes every member and reports exactly
 //! what is missing or changed; it never repairs anything.
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -185,7 +185,7 @@ fn unique_temp_suffix() -> String {
 
 fn is_safe_files_member(name: &str) -> bool {
     name.strip_prefix("files/")
-        .map_or(false, is_plain_stored_name)
+        .is_some_and(is_plain_stored_name)
 }
 
 /// Member names and declared sizes of an archive, checked against
@@ -254,15 +254,15 @@ fn manifest_entry_over_bound(entry: &ManifestEntry) -> bool {
         || entry
             .subject
             .as_deref()
-            .map_or(false, |s| s.chars().count() > MAX_SUBJECT_CHARS)
+            .is_some_and(|s| s.chars().count() > MAX_SUBJECT_CHARS)
         || entry
             .school_year
             .as_deref()
-            .map_or(false, |s| s.chars().count() > MAX_SCHOOL_YEAR_CHARS)
+            .is_some_and(|s| s.chars().count() > MAX_SCHOOL_YEAR_CHARS)
         || entry
             .kind
             .as_deref()
-            .map_or(false, |s| s.chars().count() > MAX_KIND_CHARS)
+            .is_some_and(|s| s.chars().count() > MAX_KIND_CHARS)
         || entry.tags.len() > MAX_TAGS_PER_ENTRY
         || entry.tags.iter().any(|t| t.chars().count() > MAX_TAG_CHARS)
 }
@@ -272,7 +272,7 @@ fn verify_entry_over_bound(entry: &serde_json::Value) -> bool {
         entry
             .get(key)
             .and_then(|v| v.as_str())
-            .map_or(false, |s| s.chars().count() > max)
+            .is_some_and(|s| s.chars().count() > max)
     };
     if over("name", MAX_ENTRY_NAME_CHARS)
         || over("path", MAX_ENTRY_PATH_CHARS)
@@ -287,7 +287,7 @@ fn verify_entry_over_bound(entry: &serde_json::Value) -> bool {
             tags.len() > MAX_TAGS_PER_ENTRY
                 || tags.iter().any(|t| {
                     t.as_str()
-                        .map_or(false, |s| s.chars().count() > MAX_TAG_CHARS)
+                        .is_some_and(|s| s.chars().count() > MAX_TAG_CHARS)
                 })
         }
         None => false,
@@ -344,7 +344,7 @@ fn catalog_manifest_problems(
     for path in by_path.keys() {
         let claimed = path
             .strip_prefix("files/")
-            .map_or(false, |stored| claims.contains(stored));
+            .is_some_and(|stored| claims.contains(stored));
         if !claimed {
             problems.push(format!("عضو فهرست بسته در کاتالوگ نیست: {path}"));
         }
@@ -601,10 +601,10 @@ fn is_known_extra_member(name: &str) -> bool {
         || FEEDBACK_MEMBER_NAMES.contains(&name)
         || name
             .strip_prefix("files/.trash/")
-            .map_or(false, is_plain_stored_name)
+            .is_some_and(is_plain_stored_name)
         || name
             .strip_prefix("files/.trash_meta/")
-            .map_or(false, is_plain_stored_name)
+            .is_some_and(is_plain_stored_name)
 }
 
 fn has_blocked_extension(name: &str) -> bool {
@@ -918,7 +918,7 @@ fn html_escape(text: &str) -> String {
 }
 
 /// Small RTL HTML table so any browser can list the package contents.
-pub fn make_index_html(manifest: &Manifest) -> String {
+fn make_index_html(manifest: &Manifest) -> String {
     let mut rows = String::new();
     for e in &manifest.files {
         let chapter = match e.chapter {
@@ -1027,7 +1027,7 @@ fn fetch_entries(conn: &Connection, file_ids: &[i64]) -> Result<Vec<FetchRow>, S
             .collect::<Result<Vec<_>, _>>()
             .map_err(err_text)?;
         drop(stmt);
-        by_id.extend(rows.into_iter().map(|(id, row)| (id, row)));
+        by_id.extend(rows);
     }
 
     // Tags per file (small IN queries would also do; one pass is fine).
@@ -1063,6 +1063,15 @@ fn fetch_entries(conn: &Connection, file_ids: &[i64]) -> Result<Vec<FetchRow>, S
     Ok(out)
 }
 
+type RepairTarget = (i64, String, Option<String>, Option<i64>, Option<i64>, Option<String>);
+
+struct ExportOptions {
+    stored_names: bool,
+    skip_missing: bool,
+    sync_catalog_hashes: bool,
+    extra_missing: Vec<String>,
+}
+
 enum ExtraSource {
     Bytes(Vec<u8>),
     File(PathBuf),
@@ -1090,11 +1099,13 @@ pub fn export_package(
         files_dir,
         file_ids,
         out_path,
-        stored_names,
-        skip_missing,
         &[],
-        false,
-        Vec::new(),
+        ExportOptions {
+            stored_names,
+            skip_missing,
+            sync_catalog_hashes: false,
+            extra_missing: Vec::new(),
+        },
     )
 }
 
@@ -1103,12 +1114,15 @@ fn export_with_extras(
     files_dir: &Path,
     file_ids: &[i64],
     out_path: &Path,
-    stored_names: bool,
-    skip_missing: bool,
     extras: &[(String, ExtraSource)],
-    sync_catalog_hashes: bool,
-    extra_missing: Vec<String>,
+    options: ExportOptions,
 ) -> Result<ExportInfo, String> {
+    let ExportOptions {
+        stored_names,
+        skip_missing,
+        sync_catalog_hashes,
+        extra_missing,
+    } = options;
     let entries = dedupe_rows_by_stored_name(fetch_entries(conn, file_ids)?);
     {
         let mut measurable: Vec<(String, u64)> = Vec::new();
@@ -1234,12 +1248,12 @@ fn export_with_extras(
             let mut written: u64 = 0;
             let mut buffer = [0u8; 64 * 1024];
             loop {
-                let read = src_file.read(&mut buffer).map_err(|e| err_text(e))?;
+                let read = src_file.read(&mut buffer).map_err(err_text)?;
                 if read == 0 {
                     break;
                 }
                 hasher.update(&buffer[..read]);
-                writer.write_all(&buffer[..read]).map_err(|e| err_text(e))?;
+                writer.write_all(&buffer[..read]).map_err(err_text)?;
                 written += read as u64;
             }
             let row_id = row.id;
@@ -1556,30 +1570,25 @@ fn verify_archive(mut archive: &mut zip::ZipArchive<std::fs::File>) -> VerifyRep
         }
     }
     if name_set.contains("catalog.db") {
-        problems.extend(catalog_member_problems(
-            &mut archive,
-            &manifest_catalog_entries,
-        ));
+        problems.extend(catalog_member_problems(archive, &manifest_catalog_entries));
     }
 
     for name in &names {
         let declared = member_sizes.get(name).copied().unwrap_or(0);
         if name == "feedback.jsonl" {
             if declared <= MAX_FEEDBACK_BYTES {
-                if let Some(problem) =
-                    feedback_lines_problem(&mut archive, name, MAX_FEEDBACK_BYTES)
-                {
+                if let Some(problem) = feedback_lines_problem(archive, name, MAX_FEEDBACK_BYTES) {
                     problems.push(problem);
                 }
             }
         } else if name == "feedback_pending.json" || name == "feedback_draft.json" {
             if declared <= MAX_FEEDBACK_BYTES {
-                if let Some(problem) = json_member_problem(&mut archive, name, MAX_FEEDBACK_BYTES) {
+                if let Some(problem) = json_member_problem(archive, name, MAX_FEEDBACK_BYTES) {
                     problems.push(problem);
                 }
             }
         } else if name.starts_with("files/.trash_meta/") && name.ends_with(".json") {
-            if let Some(problem) = json_member_problem(&mut archive, name, MAX_MANIFEST_BYTES) {
+            if let Some(problem) = json_member_problem(archive, name, MAX_MANIFEST_BYTES) {
                 problems.push(problem);
             }
         }
@@ -1643,7 +1652,7 @@ fn read_manifest_entries_from_archive(
         let v = v?;
         let n = v.as_i64().or_else(|| {
             v.as_f64().and_then(|f| {
-                if f.fract() == 0.0 && f >= 1.0 && f <= 40.0 {
+                if f.fract() == 0.0 && (1.0..=40.0).contains(&f) {
                     Some(f as i64)
                 } else {
                     None
@@ -1942,14 +1951,7 @@ pub fn import_package(
                     .map_err(err_text)?;
                 drop(stmt);
                 let mut duplicate_of: Option<String> = None;
-                let mut repair_target: Option<(
-                    i64,
-                    String,
-                    Option<String>,
-                    Option<i64>,
-                    Option<i64>,
-                    Option<String>,
-                )> = None;
+                let mut repair_target: Option<RepairTarget> = None;
                 for (rid, rstored, rorig, rsubject, rchapter, rlesson, rkind) in &rows {
                     if rstored.is_empty() {
                         // A same-hash placeholder is an import still
@@ -2382,11 +2384,13 @@ pub fn backup_library(lib: &Library, out_path: &Path) -> Result<ExportInfo, Stri
             &files_dir,
             &ids,
             out_path,
-            true,
-            true,
             &extras,
-            true,
-            missing_extras,
+            ExportOptions {
+                stored_names: true,
+                skip_missing: true,
+                sync_catalog_hashes: true,
+                extra_missing: missing_extras,
+            },
         )
     })();
 

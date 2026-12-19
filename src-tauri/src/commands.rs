@@ -487,6 +487,7 @@ fn acquire_file_lock(
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .open(&lock_path)
         .map_err(|e| format!("قفل کتابخانه باز نشد: {e}"))?;
     let deadline = Instant::now() + timeout;
@@ -1550,7 +1551,7 @@ pub async fn set_library_path(
         let mut op_guard = LibraryOpGuard::try_exclusive()?;
         ensure_lan_stopped(&shared)?;
         op_guard.acquire_file(
-            &Library::configured(&dir).root().to_path_buf(),
+            Library::configured(&dir).root(),
             true,
             OP_LOCK_WAIT,
         )?;
@@ -2039,7 +2040,7 @@ mod tests {
             .expect("shared lock taken");
         let refused = acquire_file_lock(&root, true, Duration::from_millis(200));
         assert!(
-            matches!(refused, Err(_)),
+            refused.is_err(),
             "exclusive is refused while shared is held"
         );
         drop(shared);

@@ -36,8 +36,10 @@ fn find_bytes(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
 fn decode_pdf_string(raw: &[u8]) -> String {
     if raw.starts_with(&[0xFE, 0xFF]) {
         let units: Vec<u16> = raw[2..]
-            .chunks_exact(2)
-            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_be_bytes(*pair))
             .collect();
         return String::from_utf16_lossy(&units);
     }
@@ -142,7 +144,7 @@ pub fn pdf_title(data: &[u8]) -> String {
                 }
                 let mut bytes = Vec::new();
                 let mut valid = true;
-                for pair in hex_digits.chunks_exact(2) {
+                for pair in hex_digits.as_chunks::<2>().0 {
                     let hi = (pair[0] as char).to_digit(16);
                     let lo = (pair[1] as char).to_digit(16);
                     match (hi, lo) {
@@ -343,7 +345,7 @@ mod tests {
         // cap is found, text after it never reaches the scan.
         let mut content = Vec::new();
         content.extend_from_slice(b"(early) Tj ");
-        content.extend(std::iter::repeat(b'a').take(MAX_INFLATED_BYTES + 4096));
+        content.extend(std::iter::repeat_n(b'a', MAX_INFLATED_BYTES + 4096));
         content.extend_from_slice(b" (late) Tj");
         let pdf = compressed_pdf(&content, None);
         let text = stream_text(&pdf, 4000);

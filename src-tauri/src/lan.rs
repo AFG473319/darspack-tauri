@@ -933,11 +933,13 @@ fn serve_loop(
                 std::thread::spawn(move || {
                     serve_connection(
                         stream,
-                        peer,
-                        inner2,
-                        stop2,
-                        generation,
-                        handlers,
+                        ConnectionContext {
+                            peer,
+                            inner: inner2,
+                            stop: stop2,
+                            generation,
+                            handlers,
+                        },
                         stream_guard,
                         connection_permit,
                     );
@@ -995,16 +997,27 @@ impl StreamRegistry {
     }
 }
 
-fn serve_connection(
-    stream: TcpStream,
+struct ConnectionContext {
     peer: SocketAddr,
     inner: Arc<Mutex<Inner>>,
     stop: Arc<AtomicBool>,
     generation: u64,
     handlers: Arc<HandlerSemaphore>,
+}
+
+fn serve_connection(
+    stream: TcpStream,
+    context: ConnectionContext,
     _stream_guard: StreamGuard,
     _connection_permit: HandlerPermit,
 ) {
+    let ConnectionContext {
+        peer,
+        inner,
+        stop,
+        generation,
+        handlers,
+    } = context;
     let mut stream = stream;
     let mut pending: Vec<u8> = Vec::new();
     loop {
@@ -2138,8 +2151,6 @@ fn serve_file(
     let whitelisted = !active_content && INLINE_TYPES.iter().any(|(_, t)| *t == ctype);
     let disposition = if flag_param(params, "download") {
         "attachment"
-    } else if flag_param(params, "inline") && whitelisted {
-        "inline"
     } else if whitelisted {
         "inline"
     } else {
@@ -2225,7 +2236,7 @@ fn handle_post(
 fn upload_basename(name: &str) -> String {
     let cleaned: String = name
         .split(['/', '\\'])
-        .last()
+        .next_back()
         .unwrap_or("")
         .chars()
         .filter(|c| !c.is_control())
