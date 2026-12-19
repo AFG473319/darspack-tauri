@@ -88,6 +88,21 @@ const MAX_META_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_TRASH_HASH_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_DUPLICATE_NAME_CHARS: usize = 512;
 
+/// Column shape of an exact-id search lookup row.
+type FileSearchRow = (
+    i64,
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+/// Column shape of a file row listed in a duplicate group.
+type DuplicateFileRow = (i64, String, i64, String, String);
+
 // --- small helpers -------------------------------------------------------------
 
 fn err_obj(message: &str) -> Value {
@@ -255,16 +270,7 @@ fn resolve_file_id(conn: &Connection, reference: &FileRef) -> Result<Option<i64>
 /// One search-result item for an exact file id, in the same field
 /// shape `tool_search_files` builds for text results.
 fn search_item_for_file_id(conn: &Connection, fid: i64) -> Result<Option<Value>, String> {
-    let row: Option<(
-        i64,
-        String,
-        Option<String>,
-        Option<i64>,
-        Option<i64>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    )> = conn
+    let row: Option<FileSearchRow> = conn
         .query_row(
             "SELECT f.id, f.original_name, s.name, f.chapter, f.lesson, f.kind, \
              f.school_year, f.note \
@@ -708,7 +714,7 @@ fn catalog_selftest(library: &Path) -> (bool, Option<String>) {
 fn is_valid_chapter_lesson(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) => true,
-        Some(Value::Number(num)) => num.as_i64().map_or(false, |n| (1..=40).contains(&n)),
+        Some(Value::Number(num)) => num.as_i64().is_some_and(|n| (1..=40).contains(&n)),
         _ => false,
     }
 }
@@ -958,7 +964,7 @@ fn extract_preview(path: &Path, max_chars: usize) -> String {
         .unwrap_or_default();
 
     if [".txt", ".md", ".csv", ".json", ".log"].contains(&suffix.as_str()) {
-        let Ok(mut file) = std::fs::File::open(path) else {
+        let Ok(file) = std::fs::File::open(path) else {
             return "[Error reading text file: open failed]".to_string();
         };
         let mut raw: Vec<u8> = Vec::new();
@@ -976,7 +982,7 @@ fn extract_preview(path: &Path, max_chars: usize) -> String {
     }
 
     if suffix == ".pdf" {
-        let Ok(mut file) = std::fs::File::open(path) else {
+        let Ok(file) = std::fs::File::open(path) else {
             return "[Error reading PDF: open failed]".to_string();
         };
         let mut data: Vec<u8> = Vec::new();
@@ -1376,7 +1382,7 @@ impl McpServer {
             .map(|v| v.as_str().unwrap_or("").to_string());
         if school_year
             .as_deref()
-            .map_or(false, |y| y.len() > MAX_SCHOOL_YEAR_BYTES)
+            .is_some_and(|y| y.len() > MAX_SCHOOL_YEAR_BYTES)
         {
             return Ok(err_obj("school_year is too long"));
         }
@@ -1386,7 +1392,7 @@ impl McpServer {
                 return Ok(err_obj("tags must be a list of strings"));
             }
             if v.as_array()
-                .map_or(false, |arr| arr.len() > MAX_TAGS_PER_FILE)
+                .is_some_and(|arr| arr.len() > MAX_TAGS_PER_FILE)
             {
                 return Ok(err_obj("Too many tags"));
             }
@@ -1413,7 +1419,7 @@ impl McpServer {
             .map(|v| v.as_str().unwrap_or("").to_string());
         if note
             .as_deref()
-            .map_or(false, |n| n.len() > MAX_TEXT_ARG_BYTES)
+            .is_some_and(|n| n.len() > MAX_TEXT_ARG_BYTES)
         {
             return Ok(err_obj("note is too long"));
         }
@@ -1789,8 +1795,8 @@ impl McpServer {
             let wanted = raw_name.trim().to_string();
             entries.iter().find(|e| e.trash_name == wanted).cloned()
         } else if args.get("trash_name").is_some()
-            && !args.get("trash_name").map_or(false, |v| v.is_null())
-            && !args.get("trash_name").map_or(false, |v| v.is_string())
+            && !args.get("trash_name").is_some_and(|v| v.is_null())
+            && !args.get("trash_name").is_some_and(|v| v.is_string())
         {
             return Ok(err_obj(
                 "trash_name is required and must be a non-empty string",
@@ -1847,7 +1853,7 @@ impl McpServer {
         let original_name = entry.original_name.clone();
         let outcome = {
             let conn = self.conn()?;
-            lib.restore_trash(conn, &[trash_name.clone()])?
+            lib.restore_trash(conn, std::slice::from_ref(&trash_name))?
         };
         if outcome.done == 0 {
             return Err(outcome
@@ -1893,7 +1899,7 @@ impl McpServer {
                 out
             }
         };
-        let serialize = |rows: &[(i64, String, i64, String, String)]| -> Vec<Value> {
+        let serialize = |rows: &[DuplicateFileRow]| -> Vec<Value> {
             rows.iter()
                 .map(|(id, name, size, sha, imported)| {
                     json!({
@@ -1909,7 +1915,7 @@ impl McpServer {
         let fetch = |conn: &Connection,
                      where_clause: &str,
                      key: &str|
-         -> Result<Vec<(i64, String, i64, String, String)>, String> {
+         -> Result<Vec<DuplicateFileRow>, String> {
             let sql = format!(
                 "SELECT id, original_name, size_bytes, sha256, imported_at FROM files \
                  WHERE {where_clause} ORDER BY imported_at LIMIT {}",
@@ -1958,7 +1964,7 @@ impl McpServer {
                 continue;
             }
             let group_truncated = rows.len() > MAX_GROUP_FILES;
-            let shown: &[(i64, String, i64, String, String)] = if group_truncated {
+            let shown: &[DuplicateFileRow] = if group_truncated {
                 &rows[..MAX_GROUP_FILES]
             } else {
                 &rows
@@ -1999,7 +2005,7 @@ impl McpServer {
         for name in &conflict_names {
             let rows = fetch(conn, "name_norm = ?1", name)?;
             let group_truncated = rows.len() > MAX_GROUP_FILES;
-            let shown: &[(i64, String, i64, String, String)] = if group_truncated {
+            let shown: &[DuplicateFileRow] = if group_truncated {
                 &rows[..MAX_GROUP_FILES]
             } else {
                 &rows
@@ -2308,7 +2314,7 @@ impl McpServer {
             return Some(Self::error_reply(Value::Null, -32600, "Invalid Request"));
         };
         let id = obj.get("id").cloned().unwrap_or(Value::Null);
-        let is_notification = obj.get("id").map_or(true, |v| v.is_null());
+        let is_notification = obj.get("id").is_none_or(|v| v.is_null());
 
         let mut params_owned: Value = json!({});
         let params: &Value = match obj.get("params") {
