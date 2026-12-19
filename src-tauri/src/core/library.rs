@@ -1403,8 +1403,37 @@ fn immediate_write<T>(
 /// directory handle at all.
 pub(crate) fn sync_file_and_parent(path: &Path) -> Result<(), String> {
     {
-        let file = std::fs::File::open(path).map_err(err_text)?;
-        file.sync_all().map_err(err_text)?;
+        // On Windows read-only handles refuse `FlushFileBuffers`, so
+        // sync through a write handle; a read-only attribute on the
+        // file is lifted only for the sync and put back afterwards.
+        #[cfg(windows)]
+        {
+            let metadata = std::fs::metadata(path).map_err(err_text)?;
+            let was_readonly = metadata.permissions().readonly();
+            if was_readonly {
+                let mut writable = metadata.permissions();
+                writable.set_readonly(false);
+                std::fs::set_permissions(path, writable).map_err(err_text)?;
+            }
+            let synced = std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .and_then(|file| file.sync_all())
+                .map_err(err_text);
+            if was_readonly {
+                if let Ok(metadata) = std::fs::metadata(path) {
+                    let mut readonly = metadata.permissions();
+                    readonly.set_readonly(true);
+                    let _ = std::fs::set_permissions(path, readonly);
+                }
+            }
+            synced?;
+        }
+        #[cfg(not(windows))]
+        {
+            let file = std::fs::File::open(path).map_err(err_text)?;
+            file.sync_all().map_err(err_text)?;
+        }
     }
     if let Some(parent) = path.parent() {
         sync_dir(parent)?;

@@ -111,7 +111,7 @@ mod windows_lock {
     }
 
     const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
-    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0004;
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
 
     fn zeroed_overlapped() -> Overlapped {
         Overlapped {
