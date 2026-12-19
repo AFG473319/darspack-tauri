@@ -1063,7 +1063,14 @@ fn fetch_entries(conn: &Connection, file_ids: &[i64]) -> Result<Vec<FetchRow>, S
     Ok(out)
 }
 
-type RepairTarget = (i64, String, Option<String>, Option<i64>, Option<i64>, Option<String>);
+type RepairTarget = (
+    i64,
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+);
 
 struct ExportOptions {
     stored_names: bool,

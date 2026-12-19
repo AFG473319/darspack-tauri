@@ -1550,11 +1550,7 @@ pub async fn set_library_path(
     run_blocking(move || {
         let mut op_guard = LibraryOpGuard::try_exclusive()?;
         ensure_lan_stopped(&shared)?;
-        op_guard.acquire_file(
-            Library::configured(&dir).root(),
-            true,
-            OP_LOCK_WAIT,
-        )?;
+        op_guard.acquire_file(Library::configured(&dir).root(), true, OP_LOCK_WAIT)?;
         // The target is fully validated before the update below;
         // the closure itself only assigns the validated value. The
         // current folder comes from the informational resolution,
