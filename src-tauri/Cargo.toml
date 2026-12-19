@@ -25,4 +25,4 @@ zip = "2"
 flate2 = "1"
 reqwest = { version = "0.12", features = ["json"] }
 tokio = { version = "1", features = ["macros", "rt", "sync"] }
-qrcode = { version = "0.14", features = ["svg"] }
+qrcode = { version = "0.15", features = ["svg"] }
