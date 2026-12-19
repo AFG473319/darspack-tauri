@@ -117,12 +117,19 @@ fn cached_trash_hash(path: &Path, size: u64, mtime_secs: u64, mtime_ns: u32) -> 
         return None;
     }
     let (current_secs, current_ns) = mtime_key(&current);
-    let key = if current.len() == size && (current_secs, current_ns) == (mtime_secs, mtime_ns) {
-        (path.to_path_buf(), mtime_secs, mtime_ns, size)
+    let key = (path.to_path_buf(), current_secs, current_ns, current.len());
+    let caller_matches =
+        current.len() == size && (current_secs, current_ns) == (mtime_secs, mtime_ns);
+    // A stale caller key means the entry changed since it was
+    // statted. Hash fresh and let the insert below replace any
+    // cache entry under the current key, because a same-size
+    // rewrite can keep the modification time on coarse clocks.
+    let cached = if caller_matches {
+        TRASH_HASH_CACHE.lock().unwrap().get(&key).cloned()
     } else {
-        (path.to_path_buf(), current_secs, current_ns, current.len())
+        None
     };
-    if let Some(sha) = TRASH_HASH_CACHE.lock().unwrap().get(&key).cloned() {
+    if let Some(sha) = cached {
         return Some(sha);
     }
     let sha = hash_file(path).ok()?;
