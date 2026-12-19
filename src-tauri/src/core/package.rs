@@ -1378,7 +1378,7 @@ pub fn verify_package(zip_path: &Path) -> VerifyReport {
 
 /// Verification over an already open archive, so a caller that
 /// extracts afterwards reads the same bytes it checked.
-fn verify_archive(mut archive: &mut zip::ZipArchive<std::fs::File>) -> VerifyReport {
+fn verify_archive(archive: &mut zip::ZipArchive<std::fs::File>) -> VerifyReport {
     let (names, member_sizes) = match checked_member_names(archive) {
         Ok(v) => v,
         Err(p) => {
