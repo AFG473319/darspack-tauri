@@ -732,6 +732,31 @@ mod tests {
         (format!("http://127.0.0.1:{port}/hook"), handle)
     }
 
+    /// Loopback responder answering 503 to each expected request,
+    /// so a failed post fails quickly instead of waiting out a
+    /// connect timeout.
+    fn spawn_unavailable_server(expected: usize) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..expected {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        let _ = stream.flush();
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://127.0.0.1:{port}/hook"), handle)
+    }
+
     fn closed_port_url() -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1059,11 +1084,12 @@ mod tests {
             serde_json::to_string_pretty(&entries).unwrap(),
         )
         .unwrap();
+        let (url, server) = spawn_unavailable_server(MAX_PENDING_ENTRIES);
         let result = runtime()
             .block_on(submit_feedback(
                 &lib,
                 &sample_payload("تازه"),
-                Some(closed_port_url()),
+                Some(url),
                 None,
             ))
             .unwrap();
@@ -1072,6 +1098,7 @@ mod tests {
         assert_eq!(kept.len(), MAX_PENDING_ENTRIES);
         assert_eq!(kept.last().unwrap()["payload"]["message"], "تازه");
         assert_ne!(kept[0]["payload"]["message"], "قدیمی 0");
+        server.join().unwrap();
         let _ = std::fs::remove_dir_all(&base);
     }
 }
