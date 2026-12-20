@@ -83,7 +83,7 @@ library checks; the desktop app creates the catalog on first run:
 {
   "ok": true,
   "server": "darspack-mcp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "protocol_versions": ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"],
   "launch_mode": "binary",
   "command": "C:\\...\\DarsPack Tauri\\darspack-mcp.exe --library C:\\...\\DarsPackTauriLibrary",
