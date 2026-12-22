@@ -847,8 +847,13 @@ pub fn start(shared: &LanShared, root: PathBuf, auto_stop: bool) -> Result<LanIn
     g.stop = Some(stop.clone());
     g.streams = Some(streams.clone());
     let inner = shared.inner.clone();
+    let info = info_locked(&mut g);
+    // The thread is spawned with the shared state released: a spawn
+    // failure must not leave the state mutex poisoned for the rest
+    // of the process, and the loop takes the lock itself.
+    drop(g);
     std::thread::spawn(move || serve_loop(listener, inner, stop, generation, streams));
-    Ok(info_locked(&mut g))
+    Ok(info)
 }
 
 pub fn stop(shared: &LanShared) -> LanInfo {

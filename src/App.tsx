@@ -932,6 +932,13 @@ export default function App() {
           return;
         case 'refresh':
           e.preventDefault();
+          // A reload while an import or another mutating operation runs
+          // would race it: the operation's own refresh is the one that
+          // reports its outcome.
+          if (operationBusyRef.current) {
+            pushToast(t.busyNotice, 'error');
+            return;
+          }
           void boot();
           return;
         case 'search':
