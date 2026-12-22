@@ -914,9 +914,9 @@ impl Library {
         // unknown value is still refused.
         let kind_override: Option<&'static str> = match meta.kind.as_deref() {
             None => None,
-            Some(text) => Some(
-                db::resolve_kind(text).ok_or_else(|| "نوع فایل معتبر نیست".to_string())?,
-            ),
+            Some(text) => {
+                Some(db::resolve_kind(text).ok_or_else(|| "نوع فایل معتبر نیست".to_string())?)
+            }
         };
 
         // One IMMEDIATE transaction spans the read of the row's
