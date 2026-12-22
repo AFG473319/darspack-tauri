@@ -908,8 +908,16 @@ impl Library {
         {
             return Err("برچسب‌ها بیش از حد طولانی یا زیاد هستند".to_string());
         }
-        let kind = db::resolve_kind(meta.kind.as_deref().unwrap_or(""))
-            .ok_or_else(|| "نوع فایل معتبر نیست".to_string())?;
+        // No kind in the edit means «leave the stored kind alone»: a
+        // bulk edit sends only the fields it was asked to change, and
+        // a file may legitimately have no kind. An explicit empty or
+        // unknown value is still refused.
+        let kind_override: Option<&'static str> = match meta.kind.as_deref() {
+            None => None,
+            Some(text) => Some(
+                db::resolve_kind(text).ok_or_else(|| "نوع فایل معتبر نیست".to_string())?,
+            ),
+        };
 
         // One IMMEDIATE transaction spans the read of the row's
         // name and every write below, so no other connection's
@@ -917,13 +925,14 @@ impl Library {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(err_text)?;
-        let original_name: String = tx
+        let (original_name, current_kind): (String, Option<String>) = tx
             .query_row(
-                "SELECT original_name FROM files WHERE id = ?1",
+                "SELECT original_name, kind FROM files WHERE id = ?1",
                 params![meta.file_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(|_| "فایل پیدا نشد".to_string())?;
+        let kind = kind_override.map(str::to_string).or(current_kind);
 
         let trimmed_subject = meta.subject_name.trim();
         let subject_id: Option<i64> = if trimmed_subject.is_empty() {
@@ -5376,6 +5385,43 @@ mod tests {
         m.subject_name = String::new();
         let updated = lib.update_meta(&mut conn, &m).unwrap();
         assert_eq!(updated.subject_name, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_meta_without_kind_keeps_the_stored_kind() {
+        let dir = std::env::temp_dir().join(format!("darspack-metakind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = Library::new(dir.clone());
+        let mut conn = lib.connect().unwrap();
+        lib.seed_sample(&mut conn).unwrap();
+        let target = lib.list_files(&conn).unwrap().remove(0);
+        let original_kind = target.kind.clone();
+        assert!(original_kind.is_some());
+
+        let edit = |file_id: i64| UpdateMeta {
+            file_id,
+            subject_name: "ریاضی".to_string(),
+            chapter: Some(1),
+            lesson: Some(2),
+            kind: None,
+            school_year: Some("1405-1406".to_string()),
+            note: "یادداشت".to_string(),
+            tags: vec!["مهم".to_string()],
+        };
+
+        // An edit that does not mention the kind keeps the stored one.
+        let updated = lib.update_meta(&mut conn, &edit(target.id)).unwrap();
+        assert_eq!(updated.kind, original_kind);
+
+        // A row without a kind stays without one.
+        conn.execute(
+            "UPDATE files SET kind = NULL WHERE id = ?1",
+            rusqlite::params![target.id],
+        )
+        .unwrap();
+        let updated = lib.update_meta(&mut conn, &edit(target.id)).unwrap();
+        assert_eq!(updated.kind, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

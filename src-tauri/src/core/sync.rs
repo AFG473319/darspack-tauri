@@ -560,7 +560,11 @@ pub fn apply_meta_fill_blanks_if_live(
     }
 
     if changed_rows > 0 {
-        db::log(&tx, "sync_meta", &format!("{}…", &sha[..sha.len().min(12)])).map_err(err_text)?;
+        // Char-bounded, not byte-bounded: a catalog copied around by
+        // hand can carry any text in a hash column, and slicing at a
+        // fixed byte offset could split a multi-byte character.
+        let short: String = sha.chars().take(12).collect();
+        db::log(&tx, "sync_meta", &format!("{short}…")).map_err(err_text)?;
     }
     // Hold the gate permit across the commit itself: when the
     // carrying session is gone, the transaction rolls back as it
