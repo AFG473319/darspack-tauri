@@ -2439,10 +2439,9 @@ fn duplicate_message(name: &str, existing: &str) -> String {
     format!("«{name}» تکرارِ «{existing}» است")
 }
 
-/// Bounds for one sync metadata record, generous for real records
-/// and small enough that no field can grow without limit: subject
-/// 120 characters, school year 32, note 5000, at most 64 tags of
-/// 100 characters each, chapter/lesson inside 1..=40 when present.
+/// Bounds for one sync metadata record, mirroring the Python sync
+/// contract: subject 120 characters, school year 64, note 2000, at
+/// most 50 tags of 64 characters each, chapter/lesson inside 1..=999.
 fn sync_meta_fields_bounded(meta: &SyncMeta) -> bool {
     let within = |value: &Option<String>, max: usize| {
         value
@@ -2450,15 +2449,15 @@ fn sync_meta_fields_bounded(meta: &SyncMeta) -> bool {
             .map(|s| s.chars().count() <= max)
             .unwrap_or(true)
     };
-    let number_ok = |value: Option<i64>| value.map(|n| (1..=40).contains(&n)).unwrap_or(true);
+    let number_ok = |value: Option<i64>| value.map(|n| (1..=999).contains(&n)).unwrap_or(true);
     within(&meta.subject, 120)
-        && within(&meta.school_year, 32)
-        && within(&meta.note, 5000)
+        && within(&meta.school_year, 64)
+        && within(&meta.note, 2000)
         && within(&meta.kind, 120)
         && number_ok(meta.chapter)
         && number_ok(meta.lesson)
-        && meta.tags.len() <= 64
-        && meta.tags.iter().all(|t| t.chars().count() <= 100)
+        && meta.tags.len() <= 50
+        && meta.tags.iter().all(|t| t.chars().count() <= 64)
 }
 
 fn handle_browser_upload(
@@ -2488,7 +2487,7 @@ fn handle_browser_upload(
         },
         None => None,
     };
-    let lesson_hint = int_param(params, "lesson").filter(|n| (1..=40).contains(n));
+    let lesson_hint = int_param(params, "lesson").filter(|n| (1..=999).contains(n));
     let subject_hint =
         param(params, "subject").filter(|s| !s.is_empty() && s.chars().count() <= 120);
 
