@@ -13,7 +13,10 @@ use std::path::Path;
 /// Keep in lockstep with the CHECK constraint on `files.kind`.
 pub const ALLOWED_KINDS: [&str; 5] = ["جزوه", "نمونه\u{200C}سوال", "کاربرگ", "تکلیف", "سایر"];
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
+
+/// Activity log rows kept; the oldest are trimmed past this bound.
+pub const MAX_ACTIVITY_LOG_ROWS: i64 = 10_000;
 
 /// Map user/import kind text to a canonical kind, or None.
 /// Accepts Arabic letters / space vs ZWNJ («نمونه سوال» → «نمونه‌سوال»)
@@ -63,6 +66,8 @@ CREATE TABLE IF NOT EXISTS files (
 );
 CREATE INDEX IF NOT EXISTS idx_files_sha       ON files(sha256);
 CREATE INDEX IF NOT EXISTS idx_files_name_norm ON files(name_norm);
+CREATE INDEX IF NOT EXISTS idx_files_subject   ON files(subject_id);
+CREATE INDEX IF NOT EXISTS idx_files_available ON files(available);
 CREATE TABLE IF NOT EXISTS tags (
   id         INTEGER PRIMARY KEY,
   name       TEXT NOT NULL,
@@ -79,6 +84,7 @@ CREATE TABLE IF NOT EXISTS activity_log (
   action TEXT NOT NULL,                      -- import / export / verify / share …
   detail TEXT DEFAULT ''
 );
+CREATE INDEX IF NOT EXISTS idx_log_ts ON activity_log(ts);
 CREATE TABLE IF NOT EXISTS hint_rules (
   token      TEXT PRIMARY KEY,
   subject_id INTEGER REFERENCES subjects(id),
@@ -271,7 +277,7 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, rusq
 /// Bring an existing catalog up to SCHEMA_VERSION, one ordered step at a
 /// time, each in its own transaction. Steps are column-guarded so they
 /// are safe on both fresh installs and old catalogs.
-fn migrate(conn: &mut Connection) -> Result<(), String> {
+pub(crate) fn migrate(conn: &mut Connection) -> Result<(), String> {
     let version = check_schema_version(conn)?;
     if version >= SCHEMA_VERSION {
         return Ok(());
@@ -291,10 +297,42 @@ fn migrate(conn: &mut Connection) -> Result<(), String> {
             )
             .map_err(|e| e.to_string())?;
         }
+        if target == 3 {
+            tx.execute(
+                "CREATE INDEX IF NOT EXISTS idx_files_subject ON files(subject_id)",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "CREATE INDEX IF NOT EXISTS idx_files_available ON files(available)",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "CREATE INDEX IF NOT EXISTS idx_log_ts ON activity_log(ts)",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+            trim_activity_log(&tx).map_err(|e| e.to_string())?;
+        }
         tx.execute_batch(&format!("PRAGMA user_version = {target}"))
             .map_err(|e| e.to_string())?;
         log(&tx, "migrate", &format!("schema v{target}")).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Drop the oldest activity rows beyond MAX_ACTIVITY_LOG_ROWS.
+fn trim_activity_log(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM activity_log", [], |r| r.get(0))?;
+    let excess = count - MAX_ACTIVITY_LOG_ROWS;
+    if excess > 0 {
+        conn.execute(
+            "DELETE FROM activity_log WHERE id IN \
+             (SELECT id FROM activity_log ORDER BY id LIMIT ?1)",
+            params![excess],
+        )?;
     }
     Ok(())
 }
@@ -306,7 +344,7 @@ pub fn log(conn: &Connection, action: &str, detail: &str) -> Result<(), rusqlite
         "INSERT INTO activity_log(ts, action, detail) VALUES (?1, ?2, ?3)",
         params![now, action, detail],
     )?;
-    Ok(())
+    trim_activity_log(conn)
 }
 
 /// Return the id of the subjects/teachers/tags row `name`, creating it if
@@ -524,26 +562,67 @@ mod tests {
         assert_eq!(user_version(&conn), 0);
 
         init_schema(&mut conn).unwrap();
-        assert_eq!(user_version(&conn), 2);
+        assert_eq!(user_version(&conn), SCHEMA_VERSION);
         assert!(has_column(&conn, "files", "lesson").unwrap());
         let votes: i64 = conn
             .query_row("SELECT COUNT(*) FROM hint_votes", [], |r| r.get(0))
             .unwrap();
         assert_eq!(votes, 1);
+        for index in ["idx_files_subject", "idx_files_available", "idx_log_ts"] {
+            let found: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    params![index],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, 1, "migration creates {index}");
+        }
+        let migrations: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM activity_log WHERE action = 'migrate'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(migrations, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn log_trims_oldest_rows_to_the_bounded_size() {
+        let (_path, conn) = temp_db("logtrim");
+        conn.execute(
+            "INSERT INTO activity_log(ts, action, detail) \
+             WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < ?1) \
+             SELECT '2026-01-01T00:00:00', 'fill', '' FROM seq",
+            params![MAX_ACTIVITY_LOG_ROWS + 5],
+        )
+        .unwrap();
+        log(&conn, "after", "").unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM activity_log", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, MAX_ACTIVITY_LOG_ROWS);
+        let first: String = conn
+            .query_row("SELECT action FROM activity_log ORDER BY id LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_ne!(first, "fill", "oldest rows were trimmed");
     }
 
     #[test]
     fn newer_schema_version_is_refused_with_clear_message() {
         let (path, mut conn) = temp_db("newerversion");
         init_schema(&mut conn).unwrap();
-        conn.execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION + 97))
+        let newer = SCHEMA_VERSION + 97;
+        conn.execute_batch(&format!("PRAGMA user_version = {newer};"))
             .unwrap();
+        let expected = newer.to_string();
         let err = check_schema_version(&conn).unwrap_err();
-        assert!(err.contains("99"), "message names the found version: {err}");
+        assert!(err.contains(&expected), "message names the found version: {err}");
         let err = init_schema(&mut conn).unwrap_err();
-        assert!(err.contains("99"), "message names the found version: {err}");
+        assert!(err.contains(&expected), "message names the found version: {err}");
         let err = connect(&path).unwrap_err();
-        assert!(err.contains("99"), "message names the found version: {err}");
+        assert!(err.contains(&expected), "message names the found version: {err}");
     }
 
     #[test]
