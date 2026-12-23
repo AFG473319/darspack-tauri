@@ -30,6 +30,13 @@ describe('normalize / matchKey', () => {
     expect(matchKey(`ک${TATWEEL}تاب`)).toBe('کتاب');
   });
 
+  it('drops control and bidi marks from match keys', () => {
+    const RLO = String.fromCodePoint(0x202e);
+    const LRM = String.fromCodePoint(0x200e);
+    expect(matchKey(`ریاضی${RLO}${LRM}`)).toBe('ریاضی');
+    expect(matchKey(`a\u0000b`)).toBe('ab');
+  });
+
   it('collapses whitespace and case-folds in matchKey only', () => {
     expect(matchKey('  Hello   WORLD  ')).toBe('hello world');
     expect(normalize('  Hello   WORLD  ')).toBe('Hello WORLD');

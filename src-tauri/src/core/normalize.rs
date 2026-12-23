@@ -28,6 +28,9 @@ pub fn normalize(text: &str) -> String {
             0x200C => out.push(' '),                 // ZWNJ → space (matching only)
             0x0640 | 0x0670 => {}                    // tatweel, superscript alef: drop
             0x064B..=0x065F => {}                    // diacritics: drop
+            0x0000..=0x0008 | 0x000E..=0x001F | 0x007F..=0x009F => {} // controls: drop
+            0x061C | 0x200E | 0x200F | 0xFEFF => {}  // directional marks, BOM: drop
+            0x202A..=0x202F | 0x2066..=0x2069 => {} // bidi controls: drop
             0x06F0..=0x06F9 => out.push(char::from_digit(cp - 0x06F0, 10).unwrap()),
             0x0660..=0x0669 => out.push(char::from_digit(cp - 0x0660, 10).unwrap()),
             _ => out.push(ch),
@@ -86,6 +89,13 @@ mod tests {
         assert_eq!(match_key("ر\u{0650}یاضی"), "ریاضی");
         // ک + tatweel (U+0640) + تاب
         assert_eq!(match_key("ک\u{0640}تاب"), "کتاب");
+    }
+
+    #[test]
+    fn control_and_bidi_marks_are_dropped() {
+        assert_eq!(match_key("ریاضی\u{202E}\u{200E}"), "ریاضی");
+        assert_eq!(match_key("a\0b"), "ab");
+        assert_eq!(match_key("a\u{200B}b"), "a\u{200B}b");
     }
 
     #[test]

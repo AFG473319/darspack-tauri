@@ -85,6 +85,18 @@ export function normalize(text: string | null | undefined): string {
     else if (isDiacritic(cp)) {
       // dropped
     } else if (
+      (cp >= 0x0000 && cp <= 0x0008) ||
+      (cp >= 0x000e && cp <= 0x001f) ||
+      (cp >= 0x007f && cp <= 0x009f) ||
+      cp === 0x061c ||
+      cp === 0x200e ||
+      cp === 0x200f ||
+      cp === 0xfeff ||
+      (cp >= 0x202a && cp <= 0x202f) ||
+      (cp >= 0x2066 && cp <= 0x2069)
+    ) {
+      // Control and bidi marks never belong in a match key.
+    } else if (
       cp >= CP.EXT_ARABIC_INDIC_MIN &&
       cp <= CP.EXT_ARABIC_INDIC_MIN + 9
     ) {
