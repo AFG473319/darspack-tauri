@@ -119,12 +119,19 @@ pub fn known_actions() -> HashMap<&'static str, &'static str> {
         ("mcp_classify", "دسته‌بندی توسط عامل"),
         ("mcp_export", "خروجی بسته"),
         ("mcp_backup", "پشتیبان"),
+        ("delete", "انتقال به زباله"),
         ("delete_to_trash", "انتقال به زباله"),
+        ("restore", "بازیابی از زباله"),
         ("restore_from_trash", "بازیابی از زباله"),
+        ("delete_trash", "حذف دائمی"),
         ("purge_trash", "حذف دائمی"),
+        ("empty_trash", "تخلیه‌ی زباله"),
+        ("heal", "بازیابی فایل گم‌شده"),
+        ("sweep", "پاک‌سازی فایل‌های بی‌مرجع"),
         ("sync_meta", "همگام‌سازی فراداده"),
         ("seed_sample", "کتابخانه‌ی نمونه"),
         ("migrate", "بهروزرسانی پایگاه داده"),
+        ("sweep_skip", "تاخیر در پاکسازی"),
     ]
     .into_iter()
     .collect()

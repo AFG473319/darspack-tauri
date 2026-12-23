@@ -1606,17 +1606,7 @@ impl McpServer {
             }));
         }
         if let Some(skipped) = report.skipped.first() {
-            let existing_id: Option<i64> = {
-                let conn = self.conn()?;
-                conn.query_row(
-                    "SELECT id FROM files WHERE original_name = ?1 ORDER BY id LIMIT 1",
-                    params![skipped.duplicate_of],
-                    |r| r.get(0),
-                )
-                .optional()
-                .ok()
-                .flatten()
-            };
+            let existing_id = skipped.existing_id;
             return Ok(json!({
                 "status": "duplicate",
                 "message": format!("«{display}» تکرارِ «{}» است", skipped.duplicate_of),
@@ -1687,11 +1677,10 @@ impl McpServer {
                 .unwrap_or_else(|| format!("File with id {fid} not found"));
             return Ok(err_obj(&message));
         }
-        let trash_name = lib
-            .list_trash()
-            .iter()
-            .find(|e| e.original_name == original_name && e.stored_name == stored_name)
-            .map(|e| e.trash_name.clone())
+        let trash_name = outcome
+            .trash_names
+            .first()
+            .cloned()
             .unwrap_or(stored_name);
         Ok(json!({
             "status": "success",
@@ -1862,25 +1851,7 @@ impl McpServer {
                 .map(|f| f.message.clone())
                 .unwrap_or_else(|| format!("Trash file not found: {trash_name}")));
         }
-        let file_id: Option<i64> = {
-            let conn = self.conn()?;
-            let by_stored = if entry.stored_name.is_empty() {
-                None
-            } else {
-                lookup_id_by_stored_name(conn, &entry.stored_name, true)?
-            };
-            match by_stored {
-                Some(id) => Some(id),
-                None => conn
-                    .query_row(
-                        "SELECT id FROM files WHERE original_name = ?1 ORDER BY id DESC LIMIT 1",
-                        params![original_name],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| e.to_string())?,
-            }
-        };
+        let file_id = outcome.restored_ids.first().copied();
         Ok(json!({
             "status": "success",
             "message": format!("File {original_name} restored to catalog"),
