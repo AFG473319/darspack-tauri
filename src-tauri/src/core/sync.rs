@@ -41,15 +41,18 @@ fn err_text(e: impl std::fmt::Display) -> String {
     format!("خطا در همگام‌سازی: {e}")
 }
 
-/// Bounds for one incoming metadata record, generous for real
-/// records: subject 120 characters, school year 32, note 5000,
-/// at most 64 tags of 100 characters each. Chapter and lesson are
-/// bounded to 1..=40 by `clean_chapter_lesson`.
+/// Bounds for one incoming metadata record, matching the Python sync
+/// contract: subject 120 characters, school year 64, note 2000,
+/// at most 50 tags of 64 characters each. Chapter and lesson are
+/// bounded to 1..=999 by `clean_chapter_lesson`.
 const MAX_SYNC_SUBJECT_CHARS: usize = 120;
-const MAX_SYNC_YEAR_CHARS: usize = 32;
-const MAX_SYNC_NOTE_CHARS: usize = 5000;
-const MAX_SYNC_TAGS: usize = 64;
-const MAX_SYNC_TAG_CHARS: usize = 100;
+const MAX_SYNC_YEAR_CHARS: usize = 64;
+const MAX_SYNC_NOTE_CHARS: usize = 2000;
+const MAX_SYNC_TAGS: usize = 50;
+const MAX_SYNC_TAG_CHARS: usize = 64;
+const MAX_SYNC_CHAPTER_OR_LESSON: i64 = 999;
+/// Cap on distinct hashes in the simple catalog manifest.
+const MAX_MANIFEST_ENTRIES: usize = 10_000;
 
 /// True when `path` itself is a symbolic link. Manifest building
 /// never follows one for a stored or trashed file.
@@ -69,27 +72,63 @@ fn mtime_key(metadata: &std::fs::Metadata) -> (u64, u32) {
 }
 
 /// `{sha256: {name, size}}` — the simple catalog manifest (browser API).
+/// Duplicate hashes collapse deterministically (an available row wins,
+/// then the lowest id), and distinct hashes are capped in SQL before
+/// any row is materialised; when the cap bites, two additive keys
+/// (`truncated`, `total_files`) carry the truth (Python `web/sync.py`).
 pub fn catalog_manifest(conn: &Connection) -> Result<serde_json::Value, String> {
+    let total: i64 = conn
+        .query_row("SELECT COUNT(DISTINCT sha256) FROM files", [], |r| r.get(0))
+        .map_err(err_text)?;
     let mut stmt = conn
         .prepare(
-            "SELECT sha256, original_name, size_bytes FROM files \
-             GROUP BY sha256",
+            "SELECT sha256, original_name, size_bytes, available, id FROM files \
+             WHERE sha256 IN (SELECT sha256 FROM files \
+                              GROUP BY sha256 ORDER BY sha256 LIMIT ?1) \
+             ORDER BY sha256, id",
         )
         .map_err(err_text)?;
     let rows = stmt
-        .query_map([], |r| {
+        .query_map([MAX_MANIFEST_ENTRIES as i64], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
             ))
         })
         .map_err(err_text)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(err_text)?;
-    let mut map = serde_json::Map::new();
-    for (sha, name, size) in rows {
-        map.insert(sha, serde_json::json!({ "name": name, "size": size }));
+    let mut map: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+    for (sha, name, size, available, _id) in rows {
+        let is_available = available != 0;
+        let replace = match map.get(&sha) {
+            None => true,
+            Some(existing) => {
+                is_available && !existing["_available"].as_bool().unwrap_or(false)
+            }
+        };
+        if replace {
+            map.insert(
+                sha,
+                serde_json::json!({
+                    "name": name,
+                    "size": size,
+                    "_available": is_available,
+                }),
+            );
+        }
+    }
+    for value in map.values_mut() {
+        if let Some(obj) = value.as_object_mut() {
+            obj.remove("_available");
+        }
+    }
+    if total > MAX_MANIFEST_ENTRIES as i64 {
+        map.insert("truncated".to_string(), serde_json::json!(true));
+        map.insert("total_files".to_string(), serde_json::json!(total));
     }
     Ok(serde_json::Value::Object(map))
 }
@@ -284,7 +323,7 @@ const FIELD_ORDER: [&str; 7] = [
 ];
 
 fn clean_chapter_lesson(value: Option<i64>) -> Option<i64> {
-    value.filter(|n| (1..=40).contains(n))
+    value.filter(|n| (1..=MAX_SYNC_CHAPTER_OR_LESSON).contains(n))
 }
 
 /// A trimmed incoming string feature, kept only when it fits its
@@ -317,11 +356,11 @@ fn clean_tags(tags: &[String]) -> Vec<String> {
     out
 }
 
-/// A stored chapter/lesson counts as set only inside 1..=40;
+/// A stored chapter/lesson counts as set only inside 1..=999;
 /// anything else (unset, or a legacy out-of-range value) is blank
 /// for fill purposes.
 fn valid_chapter_lesson(value: Option<i64>) -> Option<i64> {
-    value.filter(|n| (1..=40).contains(n))
+    value.filter(|n| (1..=MAX_SYNC_CHAPTER_OR_LESSON).contains(n))
 }
 
 fn stored_text_is_blank(value: &Option<String>) -> bool {
@@ -671,6 +710,46 @@ mod tests {
             )
             .unwrap();
         assert_eq!(subject, "مطالعات اجتماعی");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn catalog_manifest_prefers_available_row_and_sync_accepts_chapter_999() {
+        let (base, _lib, mut conn) = setup("manifestrep");
+        let (sha, id): (String, i64) = conn
+            .query_row(
+                "SELECT sha256, id FROM files ORDER BY id LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        conn.execute(
+            "UPDATE files SET available = 0, chapter = NULL, lesson = NULL, \
+             original_name = 'missing.txt' WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO files(id, stored_name, original_name, name_norm, size_bytes, sha256, \
+             imported_at, available) VALUES (?1, '999999.txt', 'available.txt', \
+             'available.txt', 1, ?2, '2026-01-01T00:00:00', 1)",
+            params![999_999, sha],
+        )
+        .unwrap();
+        let basic = catalog_manifest(&conn).unwrap();
+        assert_eq!(basic[&sha]["name"], "available.txt");
+        assert!(basic.get("truncated").is_none());
+
+        // A chapter/lesson of 999 is valid in the Python sync contract.
+        let meta = SyncMeta {
+            chapter: Some(999),
+            lesson: Some(999),
+            ..Default::default()
+        };
+        let (_rows, applied, conflicts) = apply_meta_fill_blanks(&mut conn, &sha, &meta).unwrap();
+        assert!(applied.contains(&"chapter".to_string()));
+        assert!(applied.contains(&"lesson".to_string()));
+        assert!(conflicts.is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 
