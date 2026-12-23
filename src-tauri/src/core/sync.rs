@@ -880,13 +880,13 @@ mod tests {
         conn.execute("UPDATE files SET note = '   ' WHERE id = ?1", params![id])
             .unwrap();
 
-        let mut tags: Vec<String> = (0..70).map(|i| format!("tag{i}")).collect();
-        tags.push("x".repeat(101));
+        let mut tags: Vec<String> = (0..55).map(|i| format!("tag{i}")).collect();
+        tags.push("x".repeat(65));
         let meta = SyncMeta {
             subject: Some("x".repeat(121)),
-            school_year: Some("y".repeat(33)),
-            note: Some("n".repeat(6000)),
-            chapter: Some(99),
+            school_year: Some("y".repeat(65)),
+            note: Some("n".repeat(2100)),
+            chapter: Some(1000),
             tags,
             ..Default::default()
         };

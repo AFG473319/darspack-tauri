@@ -162,14 +162,16 @@ const MAX_ORIGINAL_NAME_CHARS: usize = 500;
 const MAX_STORED_NAME_CHARS: usize = 255;
 const MAX_IMPORTED_AT_CHARS: usize = 64;
 
-type RepairTarget = (
-    i64,
-    String,
-    Option<String>,
-    Option<i64>,
-    Option<i64>,
-    Option<String>,
-);
+struct RepairTarget {
+    id: i64,
+    stored_name: String,
+    original_name: String,
+    subject: Option<String>,
+    chapter: Option<i64>,
+    lesson: Option<i64>,
+    kind: Option<String>,
+    size_bytes: i64,
+}
 
 /// Age past which an interrupted attempt's leftovers (a
 /// placeholder row, an unreferenced stored file, a temp file)
@@ -2165,10 +2167,12 @@ impl Library {
                 Repair {
                     id: i64,
                     stored_name: String,
+                    original_name: String,
                     subject: Option<String>,
                     chapter: Option<i64>,
                     lesson: Option<i64>,
                     kind: Option<String>,
+                    size_bytes: i64,
                 },
                 Inserted(i64),
             }
@@ -2221,19 +2225,21 @@ impl Library {
                     if !is_plain_stored_name(rstored) {
                         continue;
                     }
-                    if stored_file_available(&files_dir, rstored, *rsize) {
+                    if stored_bytes_match(&files_dir, rstored, *rsize, &sha) {
                         duplicate = Some((*rid, rorig.clone()));
                         break;
                     }
                     if repair_target.is_none() {
-                        repair_target = Some((
-                            *rid,
-                            rstored.clone(),
-                            rsubject.clone(),
-                            *rchapter,
-                            *rlesson,
-                            rkind.clone(),
-                        ));
+                        repair_target = Some(RepairTarget {
+                            id: *rid,
+                            stored_name: rstored.clone(),
+                            original_name: rorig.clone(),
+                            subject: rsubject.clone(),
+                            chapter: *rchapter,
+                            lesson: *rlesson,
+                            kind: rkind.clone(),
+                            size_bytes: *rsize,
+                        });
                     }
                 }
                 if let Some((existing_id, duplicate_of)) = duplicate {
@@ -2250,17 +2256,17 @@ impl Library {
                             duplicate_of,
                         });
                     }
-                } else if let Some((rid, rstored, rsubject, rchapter, rlesson, rkind)) =
-                    repair_target
-                {
+                } else if let Some(target) = repair_target {
                     tx.commit().map_err(err_text)?;
                     return Ok(ImportDecision::Repair {
-                        id: rid,
-                        stored_name: rstored,
-                        subject: rsubject,
-                        chapter: rchapter,
-                        lesson: rlesson,
-                        kind: rkind,
+                        id: target.id,
+                        stored_name: target.stored_name,
+                        original_name: target.original_name,
+                        subject: target.subject,
+                        chapter: target.chapter,
+                        lesson: target.lesson,
+                        kind: target.kind,
+                        size_bytes: target.size_bytes,
                     });
                 }
                 // Explicit id above both the catalog maximum and
@@ -2322,10 +2328,12 @@ impl Library {
                 ImportDecision::Repair {
                     id,
                     stored_name,
+                    original_name: repair_original_name,
                     subject,
                     chapter,
                     lesson,
                     kind,
+                    size_bytes,
                 } => {
                     let dest = files_dir.join(&stored_name);
                     // Hold a fresh permit across the claim rename.
@@ -2341,14 +2349,25 @@ impl Library {
                             }
                         },
                     };
-                    // The repair move claims its destination
-                    // without overwriting: anything that appeared
-                    // at the stored path after the decision fails
-                    // this file and stays untouched.
-                    if claim_move_no_overwrite(&tmp_path, &dest).is_err() {
-                        let _ = std::fs::remove_file(&tmp_path);
-                        report.failed.push(original_name);
-                        continue;
+                    // Replace only corrupt bytes at the stored path;
+                    // if another writer already healed it to the
+                    // catalogued bytes, this file is a duplicate.
+                    match heal_corrupt_stored(&tmp_path, &dest, size_bytes, &sha) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            let _ = std::fs::remove_file(&tmp_path);
+                            report.skipped.push(SkippedDuplicate {
+                                name: original_name,
+                                duplicate_of: repair_original_name,
+                                existing_id: Some(id),
+                            });
+                            continue;
+                        }
+                        Err(_) => {
+                            let _ = std::fs::remove_file(&tmp_path);
+                            report.failed.push(original_name);
+                            continue;
+                        }
                     }
                     if sync_file_and_parent(&dest).is_err() {
                         let _ = std::fs::remove_file(&dest);
@@ -2810,6 +2829,12 @@ impl Library {
             });
         }
 
+        // Preflight failures from phase 1 (a missing row, an unsafe
+        // stored name, a symlink in place of a stored file) must be
+        // reported alongside phase-2 failures, never swallowed.
+        let mut all_failed = failed;
+        all_failed.extend(outcome.failed);
+        outcome.failed = all_failed;
         for name in &deleted_names {
             let _ = db::log(conn, "delete", name);
         }
@@ -3697,6 +3722,35 @@ pub(crate) fn stored_bytes_match(
 ) -> bool {
     stored_file_available(files_dir, stored_name, size_bytes)
         && hash_file(&files_dir.join(stored_name)).ok().as_deref() == Some(sha256)
+}
+
+/// Restore a corrupt stored file by replacing it with `tmp_path`.
+/// Intact catalogued bytes are never overwritten: if `dest` already
+/// matches `size_bytes`/`sha256`, returns `Ok(false)` so the caller
+/// treats the file as a duplicate. Only a missing or corrupt regular
+/// file is replaced; symlinks and directories are refused.
+pub(crate) fn heal_corrupt_stored(
+    tmp_path: &Path,
+    dest: &Path,
+    size_bytes: i64,
+    sha256: &str,
+) -> Result<bool, String> {
+    let file_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let parent = dest.parent().unwrap_or(dest);
+    if stored_bytes_match(parent, file_name, size_bytes, sha256) {
+        return Ok(false);
+    }
+    match std::fs::symlink_metadata(dest) {
+        Ok(md) if md.is_file() && !md.file_type().is_symlink() => {
+            std::fs::remove_file(dest).map_err(err_text)?;
+        }
+        Ok(_) => return Err("مسیر ذخیره‌شده فایل معمولی نیست".to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(err_text(e)),
+    }
+    claim_move_no_overwrite(tmp_path, dest)
+        .map(|()| true)
+        .map_err(err_text)
 }
 
 /// Refuse a folder path whose final component is a symbolic
@@ -5073,9 +5127,9 @@ mod tests {
         );
         drop(conn);
 
-        // A file that comes back is picked up by listing too,
-        // not by reopening.
-        std::fs::write(&stored_path, "back again\n").unwrap();
+        // A file that comes back (at its catalogued size) is picked
+        // up by listing too, not by reopening.
+        std::fs::write(&stored_path, vec![b'x'; victim.size_bytes as usize]).unwrap();
         let conn = lib.connect_existing().unwrap();
         let flag: i64 = conn
             .query_row(
@@ -5199,7 +5253,7 @@ mod tests {
         // is refused as a per-item failure while the first item
         // still completes.
         let outside = dir.join("outside-target.txt");
-        std::fs::write(&outside, "outside content\n").unwrap();
+        std::fs::write(&outside, vec![b'x'; bad.size_bytes as usize]).unwrap();
         let bad_path = dir.join("files").join(&bad.stored_name);
         std::fs::remove_file(&bad_path).unwrap();
         std::os::unix::fs::symlink(&outside, &bad_path).unwrap();
