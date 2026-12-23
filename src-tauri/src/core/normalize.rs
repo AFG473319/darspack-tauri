@@ -44,6 +44,26 @@ pub fn match_key(text: &str) -> String {
     normalize(text).to_lowercase()
 }
 
+/// Drop C0/C1 controls and bidi controls from stored display text.
+/// Tabs and newlines are kept only when `allow_newline` is set (notes).
+pub fn strip_controls(text: &str, allow_newline: bool) -> String {
+    text.chars()
+        .filter(|ch| {
+            let cp = *ch as u32;
+            if matches!(cp, 0x061C | 0x200E | 0x200F | 0xFEFF)
+                || (0x202A..=0x202F).contains(&cp)
+                || (0x2066..=0x2069).contains(&cp)
+            {
+                return false;
+            }
+            if cp < 0x20 {
+                return allow_newline && matches!(cp, 0x09 | 0x0A | 0x0D);
+            }
+            !(0x7F..=0x9F).contains(&cp)
+        })
+        .collect()
+}
+
 /// Convert Persian/Arabic digits to Latin digits (display stays untouched).
 pub fn latin_digits(text: &str) -> String {
     let mut out = String::with_capacity(text.len());

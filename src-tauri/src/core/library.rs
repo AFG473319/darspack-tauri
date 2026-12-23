@@ -1718,17 +1718,68 @@ pub(crate) fn next_free_file_id(conn: &Connection, files_dir: &Path) -> Result<i
         .ok_or_else(|| "شناسه‌ی فایل بعدی در دسترس نیست".to_string())
 }
 
+/// True when `child` is `parent` or sits below it, component-wise
+/// on lexical absolute paths (case-insensitive on Windows).
+fn path_within_or_equal(child: &Path, parent: &Path) -> bool {
+    let child = absolute_lexical(child);
+    let parent = absolute_lexical(parent);
+    if cfg!(windows) {
+        let c: Vec<String> = child
+            .components()
+            .map(|p| p.as_os_str().to_string_lossy().to_lowercase())
+            .collect();
+        let p: Vec<String> = parent
+            .components()
+            .map(|p| p.as_os_str().to_string_lossy().to_lowercase())
+            .collect();
+        c.len() >= p.len() && c[..p.len()] == p[..]
+    } else {
+        child.starts_with(parent)
+    }
+}
+
+/// True when `path` resolves inside the library's own `files/` store
+/// or is one of the catalog/config files at its root. Picking the
+/// library folder (or its parent) must never ingest the catalog or
+/// the library's own stored files as import material.
+fn is_library_internal(root: &Path, path: &Path) -> bool {
+    const ROOT_INTERNALS: &[&str] = &[
+        "catalog.db",
+        "catalog.db-wal",
+        "catalog.db-shm",
+        "catalog.db-journal",
+        "settings.json",
+        "feedback.jsonl",
+        "feedback_pending.json",
+        "feedback_draft.json",
+        "error.log",
+    ];
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| absolute_lexical(p));
+    let files_dir = canonical(&root.join("files"));
+    let path = canonical(path);
+    if path_within_or_equal(&path, &files_dir) {
+        return true;
+    }
+    let root = canonical(root);
+    path.parent() == Some(root.as_path())
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| ROOT_INTERNALS.contains(&name))
+}
+
 /// Expand picker paths (files and/or folders) into a flat file
 /// list plus the paths that produced nothing. Folders walk
 /// recursively, sorted by name, within depth and count bounds;
 /// dotfiles and dot-directories found while walking are skipped
 /// by design and reported. A dotfile picked directly at the top
 /// level imports like any other picked file. Symlinked folders
-/// are never followed
-/// (a link cycle must not loop); a symlink to a file imports
-/// as its content. Skipped paths are reported, never dropped
+/// are never followed (a link cycle must not loop); a symlink to a
+/// file imports as its content. The library's own `files/` store
+/// and root catalog files are pruned from folder walks and refused
+/// as picked files. Skipped paths are reported, never dropped
 /// silently.
-fn collect_import_files(paths: &[String]) -> (Vec<PathBuf>, Vec<String>) {
+fn collect_import_files(paths: &[String], root: &Path) -> (Vec<PathBuf>, Vec<String>) {
     // Bounds for one picker expansion: a folder picked by mistake
     // must not walk without limit. Overflow past either bound is
     // reported in the skipped list, never dropped silently.
@@ -1736,11 +1787,15 @@ fn collect_import_files(paths: &[String]) -> (Vec<PathBuf>, Vec<String>) {
     const MAX_COLLECTED_FILES: usize = 10_000;
     fn walk(
         dir: &Path,
+        root: &Path,
         out: &mut Vec<PathBuf>,
         skipped: &mut Vec<String>,
         depth: usize,
         overflow_reported: &mut bool,
     ) {
+        if is_library_internal(root, dir) {
+            return;
+        }
         let Ok(read) = std::fs::read_dir(dir) else {
             skipped.push(dir.to_string_lossy().into_owned());
             return;
@@ -1751,6 +1806,9 @@ fn collect_import_files(paths: &[String]) -> (Vec<PathBuf>, Vec<String>) {
         for entry in &entries {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
+            if is_library_internal(root, &path) {
+                continue;
+            }
             if name.starts_with('.') {
                 // Dotfiles and dot-directories found while walking
                 // are skipped by design and reported, each one.
@@ -1792,7 +1850,7 @@ fn collect_import_files(paths: &[String]) -> (Vec<PathBuf>, Vec<String>) {
             if depth + 1 > MAX_WALK_DEPTH {
                 skipped.push(path.to_string_lossy().into_owned());
             } else {
-                walk(path, out, skipped, depth + 1, overflow_reported);
+                walk(path, root, out, skipped, depth + 1, overflow_reported);
             }
         }
     }
@@ -1802,6 +1860,10 @@ fn collect_import_files(paths: &[String]) -> (Vec<PathBuf>, Vec<String>) {
     let mut overflow_reported = false;
     for p in paths {
         let path = PathBuf::from(p);
+        if is_library_internal(root, &path) {
+            skipped.push(p.clone());
+            continue;
+        }
         match std::fs::symlink_metadata(&path) {
             Ok(md) if md.file_type().is_symlink() => {
                 if path.is_dir() || !path.is_file() {
@@ -1810,7 +1872,14 @@ fn collect_import_files(paths: &[String]) -> (Vec<PathBuf>, Vec<String>) {
                     out.push(path);
                 }
             }
-            Ok(md) if md.is_dir() => walk(&path, &mut out, &mut skipped, 0, &mut overflow_reported),
+            Ok(md) if md.is_dir() => walk(
+                &path,
+                root,
+                &mut out,
+                &mut skipped,
+                0,
+                &mut overflow_reported,
+            ),
             Ok(md) if md.is_file() => out.push(path),
             _ => skipped.push(p.clone()),
         }
@@ -1863,9 +1932,10 @@ impl Library {
     ///
     /// The subject is NEVER stored here (classification-first): rows land
     /// with `subject_id = NULL` and the filename suggestion travels back
-    /// in the report as pre-fill for the review dialog. Chapter/lesson/
-    /// kind hints from the filename ARE stored, exactly like the Python
-    /// importer's filename heuristic. One bad file never stops the batch.
+    /// in the report as pre-fill for the review dialog. Filename
+    /// chapter/lesson/kind hints stay suggestions too — only explicit
+    /// metadata and content-confident fields are stored. One bad file
+    /// never stops the batch.
     pub fn import_paths(
         &self,
         conn: &mut Connection,
@@ -1894,7 +1964,7 @@ impl Library {
         keep_duplicate: bool,
         gate: Option<&dyn CommitGate>,
     ) -> Result<ImportReport, String> {
-        let (sources, skipped_paths) = collect_import_files(paths);
+        let (sources, skipped_paths) = collect_import_files(paths, &self.root);
 
         let mut stmt = conn
             .prepare("SELECT name FROM subjects ORDER BY name")
@@ -1907,9 +1977,14 @@ impl Library {
         drop(stmt);
         let active = super::suggest::active_subjects(&subject_names);
         let learned = super::suggest::load_learned_hints(conn).map_err(err_text)?;
-        // Stamp the school year like the Python importer (caller may
-        // override; LAN uploads pass None and get today's label here).
-        let stamp_year = school_year.unwrap_or_else(super::schoolyear::current_school_year);
+        // Only an explicitly supplied school year is stamped:
+        // desktop import passes the frontend's Jalali label, while
+        // LAN uploads and tool imports leave it blank.
+        let stamp_year = school_year
+            .as_deref()
+            .map(|s| super::normalize::strip_controls(s, false))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.chars().count() <= MAX_SCHOOL_YEAR_CHARS);
 
         let files_dir = self.root.join("files");
         let mut report = ImportReport {
@@ -1939,6 +2014,12 @@ impl Library {
                 continue;
             };
             let original_name = file_name_os.to_string_lossy().into_owned();
+            if is_library_internal(&self.root, src) {
+                report
+                    .skipped_paths
+                    .push(src.to_string_lossy().into_owned());
+                continue;
+            }
             if gate_dead {
                 report.failed.push(original_name);
                 continue;
@@ -1999,50 +2080,57 @@ impl Library {
                 continue;
             }
 
-            // Filename hints and (opt-in) content hints, computed
-            // before the short transaction so no lock is held
-            // across a sample-text read.
+            // Filename hints are suggestions for the review dialog
+            // only. Only content-confident detections are stored at
+            // import (classification-first, like the Python importer).
             let stem = super::suggest::stem_of(&original_name);
             let base_suggestion = super::suggest::suggest_from_filename(stem, &active, &learned);
-            let mut stored_chapter = base_suggestion.chapter;
-            let mut stored_lesson = base_suggestion.lesson;
-            let mut stored_kind = base_suggestion.kind.clone();
+            let mut stored_chapter = None;
+            let mut stored_lesson = None;
+            let mut stored_kind = None;
+            let mut suggestion_chapter = base_suggestion.chapter;
+            let mut suggestion_lesson = base_suggestion.lesson;
+            let mut suggestion_kind = base_suggestion.kind.clone();
             let mut suggestion_subject = base_suggestion.subject.clone();
             let mut suggestion_confidence: Option<String> = None;
             let mut suggestion_source: Option<String> = None;
             if detect_from_content {
                 // Content evidence (opt-in): confident text chapter/
-                // lesson/kind are stored over the filename hints; the
-                // subject only ever travels as a review suggestion.
-                // Sample the hashed temp copy, not the live
-                // source: the hints must describe the content
-                // that was actually copied and hashed.
+                // lesson/kind are stored; lower-confidence values
+                // still travel as review pre-fill. The subject only
+                // ever travels as a review suggestion. Sample the
+                // hashed temp copy, not the live source.
                 let sample = super::detect::sample_text_named(&tmp_path, &original_name);
                 let det = super::detect::detect(&sample, stem, &active);
                 if let Some(dc) = det.chapter {
+                    suggestion_chapter = Some(dc);
                     if det.field_confidence.get("chapter").copied().unwrap_or(0.0) >= 0.75 {
                         stored_chapter = Some(dc);
                     }
                 }
                 if let Some(dl) = det.lesson {
+                    suggestion_lesson = Some(dl);
                     if det.field_confidence.get("lesson").copied().unwrap_or(0.0) >= 0.75 {
                         stored_lesson = Some(dl);
                     }
                 }
                 if let Some(dk) = &det.kind {
+                    suggestion_kind = Some(dk.clone());
                     if det.field_confidence.get("kind").copied().unwrap_or(0.0) >= 0.65 {
                         stored_kind = Some(dk.clone());
                     }
                 }
                 if let Some(ds) = &det.subject {
                     suggestion_subject = Some(ds.clone());
-                    if det.source == "content" || det.source == "filename" {
-                        suggestion_source = Some(det.source.clone());
-                        let band = super::detect::confidence_band(
+                }
+                if det.source != "none" {
+                    suggestion_source = Some(det.source.clone());
+                    suggestion_confidence = Some(
+                        super::detect::confidence_band(
                             det.field_confidence.get("subject").copied().unwrap_or(0.0),
-                        );
-                        suggestion_confidence = Some(band.to_string());
-                    }
+                        )
+                        .to_string(),
+                    );
                 }
             }
 
@@ -2070,7 +2158,10 @@ impl Library {
             // on disk, the first plainly-named one is a repair
             // target instead of a skip.
             enum ImportDecision {
-                Skip(String),
+                Skip {
+                    duplicate_of: String,
+                    existing_id: i64,
+                },
                 Repair {
                     id: i64,
                     stored_name: String,
@@ -2088,7 +2179,7 @@ impl Library {
                 let mut stmt = tx
                     .prepare(
                         "SELECT f.id, f.stored_name, f.original_name, s.name, f.chapter, \
-                         f.lesson, f.kind FROM files f \
+                         f.lesson, f.kind, f.size_bytes FROM files f \
                          LEFT JOIN subjects s ON s.id = f.subject_id \
                          WHERE f.sha256 = ?1 ORDER BY f.id",
                     )
@@ -2103,15 +2194,18 @@ impl Library {
                             r.get::<_, Option<i64>>(4)?,
                             r.get::<_, Option<i64>>(5)?,
                             r.get::<_, Option<String>>(6)?,
+                            r.get::<_, i64>(7)?,
                         ))
                     })
                     .map_err(err_text)?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(err_text)?;
                 drop(stmt);
-                let mut duplicate_of: Option<String> = None;
+                let mut duplicate: Option<(i64, String)> = None;
                 let mut repair_target: Option<RepairTarget> = None;
-                for (rid, rstored, rorig, rsubject, rchapter, rlesson, rkind) in &existing_rows {
+                for (rid, rstored, rorig, rsubject, rchapter, rlesson, rkind, rsize) in
+                    &existing_rows
+                {
                     if rstored.is_empty() {
                         // A placeholder row with this hash is a
                         // claim another attempt is still placing:
@@ -2119,7 +2213,7 @@ impl Library {
                         // no second copy is inserted beside it
                         // unless duplicates were asked for.
                         if !keep_duplicate {
-                            duplicate_of = Some(rorig.clone());
+                            duplicate = Some((*rid, rorig.clone()));
                             break;
                         }
                         continue;
@@ -2127,8 +2221,8 @@ impl Library {
                     if !is_plain_stored_name(rstored) {
                         continue;
                     }
-                    if stored_file_present(&files_dir, rstored) {
-                        duplicate_of = Some(rorig.clone());
+                    if stored_file_available(&files_dir, rstored, *rsize) {
+                        duplicate = Some((*rid, rorig.clone()));
                         break;
                     }
                     if repair_target.is_none() {
@@ -2142,7 +2236,7 @@ impl Library {
                         ));
                     }
                 }
-                if let Some(duplicate_of) = duplicate_of {
+                if let Some((existing_id, duplicate_of)) = duplicate {
                     if !keep_duplicate {
                         tx.execute(
                             "INSERT INTO import_skips(ts, sha256, size_bytes, original_name) \
@@ -2151,7 +2245,10 @@ impl Library {
                         )
                         .map_err(err_text)?;
                         tx.commit().map_err(err_text)?;
-                        return Ok(ImportDecision::Skip(duplicate_of));
+                        return Ok(ImportDecision::Skip {
+                            existing_id,
+                            duplicate_of,
+                        });
                     }
                 } else if let Some((rid, rstored, rsubject, rchapter, rlesson, rkind)) =
                     repair_target
@@ -2211,11 +2308,15 @@ impl Library {
                 }
             };
             match decision {
-                ImportDecision::Skip(duplicate_of) => {
+                ImportDecision::Skip {
+                    duplicate_of,
+                    existing_id,
+                } => {
                     let _ = std::fs::remove_file(&tmp_path);
                     report.skipped.push(SkippedDuplicate {
                         name: original_name,
                         duplicate_of,
+                        existing_id: Some(existing_id),
                     });
                 }
                 ImportDecision::Repair {
@@ -2344,9 +2445,9 @@ impl Library {
                     report.imported.push(ImportSuggestion {
                         file_id: id,
                         subject: suggestion_subject,
-                        chapter: stored_chapter,
-                        lesson: stored_lesson,
-                        kind: stored_kind,
+                        chapter: suggestion_chapter,
+                        lesson: suggestion_lesson,
+                        kind: suggestion_kind,
                         tags: Vec::new(),
                         subject_confidence: suggestion_confidence,
                         source: suggestion_source,
@@ -3661,15 +3762,36 @@ fn dir_is_plain(path: &Path) -> bool {
 /// like `../x` must never be able to steer a file operation
 /// outside its folder. Shared with sibling modules in the crate.
 pub(crate) fn is_plain_stored_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains('\0')
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains(':')
-        && name.trim_end_matches(['.', ' ']) == name
-        && Path::new(name).components().count() == 1
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.trim_end_matches(['.', ' ']) != name
+        || Path::new(name).components().count() != 1
+    {
+        return false;
+    }
+    if name.chars().any(|c| {
+        let cp = c as u32;
+        cp < 0x20
+            || (0x7F..=0x9F).contains(&cp)
+            || matches!(
+                c,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            )
+    }) {
+        return false;
+    }
+    // Windows device names are reserved even with an extension
+    // (CON.txt, NUL.pdf, …); never resolve a stored name to a device.
+    let stem = name.split('.').next().unwrap_or(name);
+    !matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5"
+            | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5"
+            | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
 }
 
 /// Copy every regular file below `src_dir` into `dest_dir`,
@@ -4554,10 +4676,19 @@ mod tests {
             .iter()
             .find(|f| f.original_name.contains("ریاضی"))
             .unwrap();
-        assert_eq!(math.chapter, Some(2));
-        assert_eq!(math.kind.as_deref(), Some("جزوه"));
+        // Filename hints are review suggestions, never stored.
+        assert_eq!(math.chapter, None);
+        assert_eq!(math.kind, None);
         assert_eq!(math.school_year.as_deref(), Some("1405-1406"));
         assert!(base.join("library/files").join(&math.stored_name).is_file());
+
+        let math_suggestion = report
+            .imported
+            .iter()
+            .find(|s| s.file_id == math.id)
+            .unwrap();
+        assert_eq!(math_suggestion.chapter, Some(2));
+        assert_eq!(math_suggestion.kind.as_deref(), Some("جزوه"));
 
         let science = report
             .imported
@@ -4602,7 +4733,7 @@ mod tests {
         assert_eq!(sug.chapter, Some(3));
 
         // Stored: chapter from content, subject still NULL (review-only),
-        // and the school year stamped by the Rust Jalali conversion.
+        // and no school year stamped when the caller did not supply one.
         let (chapter, subject_id, school_year): (Option<i64>, Option<i64>, Option<String>) = conn
             .query_row(
                 "SELECT chapter, subject_id, school_year FROM files WHERE id = ?1",
@@ -4612,10 +4743,7 @@ mod tests {
             .unwrap();
         assert_eq!(chapter, Some(3));
         assert_eq!(subject_id, None);
-        assert_eq!(
-            school_year.as_deref(),
-            Some(crate::core::schoolyear::current_school_year().as_str())
-        );
+        assert_eq!(school_year, None);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -4870,6 +4998,12 @@ mod tests {
         assert!(!is_plain_stored_name("name."));
         assert!(!is_plain_stored_name("name "));
         assert!(!is_plain_stored_name("a\0b.txt"));
+        assert!(!is_plain_stored_name("a\u{001b}b.txt"));
+        assert!(!is_plain_stored_name("a\u{007f}b.txt"));
+        assert!(!is_plain_stored_name("CON.txt"));
+        assert!(!is_plain_stored_name("nul.pdf"));
+        assert!(!is_plain_stored_name("a*b.txt"));
+        assert!(!is_plain_stored_name("a?b.txt"));
     }
 
     #[test]
@@ -6691,6 +6825,105 @@ mod tests {
     }
 
     #[test]
+    fn import_refuses_library_internal_paths() {
+        let base =
+            std::env::temp_dir().join(format!("darspack-internalimport-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib_root = base.join("library");
+        let lib = Library::new(lib_root.clone());
+        let mut conn = lib.connect().unwrap();
+        let external = base.join("notes.txt");
+        std::fs::write(&external, "note text\n").unwrap();
+        let report = lib
+            .import_paths(
+                &mut conn,
+                &[external.to_string_lossy().into_owned()],
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(report.imported.len(), 1);
+
+        // Picking the library folder (or its catalog / stored file)
+        // must never ingest its own metadata or stored bytes.
+        let stored = lib.list_files(&conn).unwrap()[0].stored_name.clone();
+        let report = lib
+            .import_paths(
+                &mut conn,
+                &[
+                    lib_root.to_string_lossy().into_owned(),
+                    lib_root.join("catalog.db").to_string_lossy().into_owned(),
+                    lib_root.join("files").join(&stored).to_string_lossy().into_owned(),
+                ],
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        assert!(report.imported.is_empty(), "{report:?}");
+        assert!(report.failed.is_empty());
+        assert_eq!(lib.summary(&conn).unwrap().total, 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_reports_exact_duplicate_id_and_heals_truncated_bytes() {
+        let base = std::env::temp_dir().join(format!("darspack-dupid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let file = src.join("a.txt");
+        std::fs::write(&file, "hello world\n").unwrap();
+        let lib = Library::new(base.join("library"));
+        let mut conn = lib.connect().unwrap();
+
+        let first = lib
+            .import_paths(
+                &mut conn,
+                &[file.to_string_lossy().into_owned()],
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        let first_id = first.imported[0].file_id;
+        let stored_name = lib.list_files(&conn).unwrap()[0].stored_name.clone();
+
+        // Exact duplicate reports the id of the row it matched.
+        let second = lib
+            .import_paths(
+                &mut conn,
+                &[file.to_string_lossy().into_owned()],
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(second.skipped.len(), 1);
+        assert_eq!(second.skipped[0].existing_id, Some(first_id));
+        assert_eq!(lib.summary(&conn).unwrap().total, 1);
+
+        // A truncated stored file is not a healthy twin: the same
+        // bytes heal that row instead of being skipped as a duplicate.
+        std::fs::write(base.join("library/files").join(&stored_name), "hel").unwrap();
+        let third = lib
+            .import_paths(
+                &mut conn,
+                &[file.to_string_lossy().into_owned()],
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(third.imported.len(), 1);
+        assert_eq!(third.imported[0].file_id, first_id);
+        assert!(third.skipped.is_empty());
+        assert_eq!(lib.summary(&conn).unwrap().total, 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn collect_import_files_bounds_walk_depth() {
         let base = std::env::temp_dir().join(format!("darspack-deepimport-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -6704,7 +6937,8 @@ mod tests {
         std::fs::write(deepdir.join("deep.txt"), "deep\n").unwrap();
         std::fs::write(top.join("top.txt"), "top\n").unwrap();
 
-        let (files, skipped) = collect_import_files(&[top.to_string_lossy().into_owned()]);
+        let (files, skipped) =
+            collect_import_files(&[top.to_string_lossy().into_owned()], &base.join("library"));
         // The shallow file is collected; the file below the depth
         // bound is not, and the cut-off folders are reported.
         assert!(

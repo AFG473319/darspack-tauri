@@ -1863,12 +1863,15 @@ pub fn import_package(
             .kind
             .clone()
             .filter(|_| det.field_confidence.get("kind").copied().unwrap_or(0.0) >= 0.65);
-        let final_chapter = entry.chapter.or(det_chapter).or(base.chapter);
-        let final_lesson = entry.lesson.or(det_lesson).or(base.lesson);
-        let final_kind = entry_kind
-            .clone()
-            .or(det_kind)
-            .or_else(|| base.kind.clone());
+        // Only explicit manifest metadata and confident content
+        // detection are stored; filename hints stay pre-fill
+        // suggestions for the review dialog (classification-first).
+        let final_chapter = entry.chapter.or(det_chapter);
+        let final_lesson = entry.lesson.or(det_lesson);
+        let final_kind = entry_kind.clone().or(det_kind);
+        let suggestion_chapter = final_chapter.or(base.chapter);
+        let suggestion_lesson = final_lesson.or(base.lesson);
+        let suggestion_kind = final_kind.clone().or_else(|| base.kind.clone());
         let (suggestion_subject, suggestion_confidence, suggestion_source) =
             if entry.subject.is_some() {
                 (entry.subject.clone(), None, None)
@@ -2156,9 +2159,9 @@ pub fn import_package(
                 report.imported.push(ImportSuggestion {
                     file_id: id,
                     subject: suggestion_subject,
-                    chapter: final_chapter,
-                    lesson: final_lesson,
-                    kind: final_kind,
+                    chapter: suggestion_chapter,
+                    lesson: suggestion_lesson,
+                    kind: suggestion_kind,
                     tags: entry.tags.clone(),
                     subject_confidence: suggestion_confidence,
                     source: suggestion_source,
@@ -2169,6 +2172,7 @@ pub fn import_package(
                 report.skipped.push(SkippedDuplicate {
                     name: original_name,
                     duplicate_of,
+                    existing_id: None,
                 });
             }
             ClaimOutcome::Repair {

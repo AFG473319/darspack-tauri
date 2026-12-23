@@ -159,8 +159,9 @@ CI installers for Windows + Linux.
 ### Import and trash
 
 Native file/folder pickers, copy-in + SHA-256 + duplicate skip at
-import, filename suggestions (`core/suggest.rs`, learned
-token→subject votes recorded on confirmed edits), and a classification
+import (the library's own `files/` store and root catalog files are
+excluded as import material), filename suggestions (`core/suggest.rs`,
+learned token→subject votes recorded on confirmed edits), and a classification
 review dialog — the subject is only ever applied from that review,
 never at import. Trash: delete-to-trash with metadata sidecars,
 restore, empty. Delete, restore, purge, and empty return a
