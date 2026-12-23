@@ -94,7 +94,10 @@ Honest list, updated whenever a real flaw is found.
   the missing-folder error is specific to opening.
 - **Export and backup destinations inside the library are refused**,
   as is a restore destination inside the current library folder.
-  Feedback drafts are capped at 1 MiB of serialized JSON.
+  An existing file at the chosen destination is never overwritten, so
+  even after the native save dialog confirms replacement the export
+  reports an error and leaves the file untouched; pick a new name to
+  export again. Feedback drafts are capped at 1 MiB of serialized JSON.
 - **Jalali date display** in the UI uses the webview's built-in
   `Intl` Persian calendar. The Rust core's school-year helper uses the
   arithmetic 33-year leap cycle (exact for the current era; anchors
