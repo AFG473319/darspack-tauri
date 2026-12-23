@@ -5281,8 +5281,8 @@ mod tests {
         assert_eq!(still_there, 1);
         assert!(std::fs::symlink_metadata(&bad_path).is_ok());
         assert_eq!(
-            std::fs::read_to_string(&outside).unwrap(),
-            "outside content\n"
+            std::fs::read(&outside).unwrap(),
+            vec![b'x'; bad.size_bytes as usize]
         );
         assert!(!dir.join("files/.trash").join(&bad.stored_name).exists());
         let _ = std::fs::remove_dir_all(&dir);
