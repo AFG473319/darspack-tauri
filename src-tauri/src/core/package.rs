@@ -51,10 +51,11 @@ const FREE_SPACE_MARGIN_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_ENTRY_NAME_CHARS: usize = 512;
 const MAX_ENTRY_PATH_CHARS: usize = 1024;
 const MAX_SUBJECT_CHARS: usize = 120;
-const MAX_SCHOOL_YEAR_CHARS: usize = 32;
+const MAX_SCHOOL_YEAR_CHARS: usize = 64;
 const MAX_KIND_CHARS: usize = 64;
-const MAX_TAGS_PER_ENTRY: usize = 64;
-const MAX_TAG_CHARS: usize = 100;
+const MAX_TAGS_PER_ENTRY: usize = 50;
+const MAX_TAG_CHARS: usize = 64;
+const MAX_CHAPTER_OR_LESSON: i64 = 999;
 /// Bounded retries when claiming a stored destination name.
 const MAX_CLAIM_ATTEMPTS: usize = 8;
 /// Ids per lookup query, well under the bound-parameter limit.
@@ -449,11 +450,11 @@ fn catalog_member_problems(
                 "SELECT COUNT(*) FROM files WHERE length(stored_name) > 255 \
                  OR length(original_name) > 500 OR length(name_norm) > 1000 \
                  OR length(sha256) > 128 OR length(imported_at) > 64 \
-                 OR (school_year IS NOT NULL AND length(school_year) > 32) \
-                 OR length(COALESCE(note, '')) > 5000 \
+                 OR (school_year IS NOT NULL AND length(school_year) > 64) \
+                 OR length(COALESCE(note, '')) > 2000 \
                  OR (kind IS NOT NULL AND length(kind) > 64) \
-                 OR (chapter IS NOT NULL AND (chapter < 1 OR chapter > 40)) \
-                 OR (lesson IS NOT NULL AND (lesson < 1 OR lesson > 40))",
+                 OR (chapter IS NOT NULL AND (chapter < 1 OR chapter > 999)) \
+                 OR (lesson IS NOT NULL AND (lesson < 1 OR lesson > 999))",
                 [],
                 |r| r.get(0),
             )
@@ -922,7 +923,7 @@ fn make_index_html(manifest: &Manifest) -> String {
     let mut rows = String::new();
     for e in &manifest.files {
         let chapter = match e.chapter {
-            Some(c) if (1..=40).contains(&c) => format!("فصل {c}"),
+            Some(c) if (1..=MAX_CHAPTER_OR_LESSON).contains(&c) => format!("فصل {c}"),
             _ => "—".to_string(),
         };
         rows.push_str(&format!(
@@ -1655,75 +1656,85 @@ fn read_manifest_entries_from_archive(
         return Err("فهرست فایل‌ها در manifest.json بیش از حد مجاز است".to_string());
     }
 
-    let clean_number = |v: Option<&serde_json::Value>| -> Option<i64> {
-        let v = v?;
-        let n = v.as_i64().or_else(|| {
-            v.as_f64().and_then(|f| {
-                if f.fract() == 0.0 && (1.0..=40.0).contains(&f) {
-                    Some(f as i64)
-                } else {
-                    None
-                }
-            })
-        })?;
-        if (1..=40).contains(&n) {
-            Some(n)
-        } else {
-            None
-        }
-    };
-
     let mut out = Vec::new();
     for item in files {
         let Some(obj) = item.as_object() else {
             continue;
         };
-        let Some(name) = obj.get("name").and_then(|n| n.as_str()) else {
-            continue;
-        };
-        let tags = obj
-            .get("tags")
-            .and_then(|t| t.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .map(|t| {
-                        t.as_str()
-                            .map(str::to_string)
-                            .unwrap_or_else(|| t.to_string())
-                    })
-                    .collect::<Vec<_>>()
-            })
+        let path = clean_manifest_text(obj.get("path"), MAX_ENTRY_PATH_CHARS, false)
             .unwrap_or_default();
+        let name = clean_manifest_text(obj.get("name"), MAX_ENTRY_NAME_CHARS, false)
+            .or_else(|| path.rsplit('/').next().map(str::to_string))
+            .unwrap_or_else(|| "file".to_string());
+        let mut tags = Vec::new();
+        if let Some(arr) = obj.get("tags").and_then(|t| t.as_array()) {
+            for v in arr {
+                if let Some(tag) = clean_manifest_text(Some(v), MAX_TAG_CHARS, false) {
+                    if !tags.contains(&tag) {
+                        tags.push(tag);
+                    }
+                }
+                if tags.len() >= MAX_TAGS_PER_ENTRY {
+                    break;
+                }
+            }
+        }
         out.push(ManifestEntry {
-            name: name.to_string(),
+            name,
             sha256: obj
                 .get("sha256")
                 .and_then(|s| s.as_str())
                 .unwrap_or("")
                 .to_string(),
             size: obj.get("size").and_then(|s| s.as_i64()).unwrap_or(0),
-            subject: obj
-                .get("subject")
-                .and_then(|s| s.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-            chapter: clean_number(obj.get("chapter")),
-            lesson: clean_number(obj.get("lesson")),
-            school_year: obj
-                .get("school_year")
-                .and_then(|s| s.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-            kind: obj.get("kind").and_then(|k| k.as_str()).map(str::to_string),
+            subject: clean_manifest_text(obj.get("subject"), MAX_SUBJECT_CHARS, false),
+            chapter: clean_manifest_number(obj.get("chapter")),
+            lesson: clean_manifest_number(obj.get("lesson")),
+            school_year: clean_manifest_text(obj.get("school_year"), MAX_SCHOOL_YEAR_CHARS, false),
+            kind: clean_manifest_text(obj.get("kind"), MAX_KIND_CHARS, false),
             tags,
-            path: obj
-                .get("path")
-                .and_then(|p| p.as_str())
-                .unwrap_or("")
-                .to_string(),
+            path,
         });
     }
     Ok(out)
+}
+
+/// A manifest text field: real strings and numbers become trimmed,
+/// control-free text within the cap; booleans, null and containers
+/// are dropped so a crafted manifest never hands the UI a value it
+/// cannot render.
+fn clean_manifest_text(
+    v: Option<&serde_json::Value>,
+    cap: usize,
+    allow_newline: bool,
+) -> Option<String> {
+    let raw = match v? {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    let text = super::normalize::strip_controls(&raw, allow_newline);
+    let text = text.trim().to_string();
+    (!text.is_empty() && text.chars().count() <= cap).then_some(text)
+}
+
+/// A manifest chapter/lesson number: integers and digit strings
+/// within 1..=999 (matching the Python manifest reader); floats and
+/// booleans are refused.
+fn clean_manifest_number(v: Option<&serde_json::Value>) -> Option<i64> {
+    let v = v?;
+    let n = match v {
+        serde_json::Value::Number(_) => v.as_i64()?,
+        serde_json::Value::String(s) => {
+            let s = s.trim();
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+                return None;
+            }
+            s.parse::<i64>().ok()?
+        }
+        _ => return None,
+    };
+    (1..=MAX_CHAPTER_OR_LESSON).contains(&n).then_some(n)
 }
 
 /// Import a درس‌پک package: members are extracted, hashed and
@@ -1742,6 +1753,16 @@ pub fn import_package(
     let entries = read_manifest_entries(zip_path)?;
     let file = std::fs::File::open(zip_path).map_err(err_text)?;
     let mut archive = zip::ZipArchive::new(file).map_err(err_text)?;
+    // Verify every member against the manifest before extracting
+    // anything, so a tampered or corrupt package never lands partly
+    // in the library (same verify-first contract as the Python app).
+    let verification = verify_archive(&mut archive);
+    if !verification.ok {
+        return Err(format!(
+            "بسته معتبر نیست و وارد نشد: {}",
+            verification.problems.join("؛ ")
+        ));
+    }
     // Whole-archive ceilings from the declared sizes, checked
     // before anything is extracted or stored.
     let (_member_names, member_sizes) = checked_member_names(&mut archive).map_err(err_text)?;
@@ -3010,6 +3031,73 @@ mod tests {
             )
             .unwrap();
         assert_eq!(stored_chapter, None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_accepts_python_compatible_metadata_and_verifies_first() {
+        let (base, _lib, _conn) = setup("pkgcompat");
+        let lib2 = Library::new(base.join("library2"));
+        let mut conn2 = lib2.connect().unwrap();
+        let data = b"chapter-999-note".to_vec();
+        let zip_path = base.join("compat.zip");
+        write_package_zip(
+            &zip_path,
+            &[("files/001 - note.txt".to_string(), data.clone())],
+            serde_json::json!([{
+                "name": "note.txt",
+                "path": "files/001 - note.txt",
+                "sha256": sha256_hex(&data),
+                "size": data.len(),
+                "chapter": "999",
+                "lesson": 999,
+                "school_year": "1405-1406",
+                "tags": ["مفید", {"bad": 1}, true, "مفید"],
+            }]),
+        );
+        let report =
+            import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false).unwrap();
+        assert_eq!(report.imported.len(), 1);
+        assert_eq!(report.imported[0].chapter, Some(999));
+        assert_eq!(report.imported[0].lesson, Some(999));
+        assert_eq!(report.imported[0].tags, vec!["مفید".to_string()]);
+        let (chapter, year): (Option<i64>, Option<String>) = conn2
+            .query_row(
+                "SELECT chapter, school_year FROM files WHERE id = ?1",
+                params![report.imported[0].file_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(chapter, Some(999));
+        assert_eq!(year.as_deref(), Some("1405-1406"));
+
+        // Tampering with the member bytes must refuse the whole
+        // package before anything is extracted or stored.
+        let tampered = base.join("tampered.zip");
+        {
+            let src = std::fs::File::open(&zip_path).unwrap();
+            let mut archive = zip::ZipArchive::new(src).unwrap();
+            let out = std::fs::File::create(&tampered).unwrap();
+            let mut writer = zip::ZipWriter::new(out);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i).unwrap();
+                let name = entry.name().to_string();
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).unwrap();
+                if name.starts_with("files/") {
+                    bytes[0] ^= 0xFF;
+                }
+                writer.start_file(&name, options).unwrap();
+                writer.write_all(&bytes).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let lib3 = Library::new(base.join("library3"));
+        let mut conn3 = lib3.connect().unwrap();
+        assert!(import_package(&mut conn3, &lib3.root().join("files"), &tampered, false).is_err());
+        assert_eq!(lib3.summary(&conn3).unwrap().total, 0);
         let _ = std::fs::remove_dir_all(&base);
     }
 
