@@ -590,7 +590,9 @@ mod tests {
 
     #[test]
     fn log_trims_oldest_rows_to_the_bounded_size() {
-        let (_path, conn) = temp_db("logtrim");
+        let (_path, mut conn) = temp_db("logtrim");
+        init_schema(&mut conn).unwrap();
+        conn.execute_batch("DELETE FROM activity_log").unwrap();
         conn.execute(
             "INSERT INTO activity_log(ts, action, detail) \
              WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < ?1) \
@@ -603,10 +605,22 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM activity_log", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, MAX_ACTIVITY_LOG_ROWS);
-        let first: String = conn
-            .query_row("SELECT action FROM activity_log ORDER BY id LIMIT 1", [], |r| r.get(0))
+        let last: String = conn
+            .query_row(
+                "SELECT action FROM activity_log ORDER BY id DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert_ne!(first, "fill", "oldest rows were trimmed");
+        assert_eq!(last, "after");
+        let fill: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM activity_log WHERE action = 'fill'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fill, MAX_ACTIVITY_LOG_ROWS - 1, "oldest rows were trimmed");
     }
 
     #[test]

@@ -3340,12 +3340,12 @@ mod tests {
             lib.seed_sample(&mut conn).unwrap();
         }
         let root = lib.root().to_path_buf();
-        let (victim_id, stored_name): (i64, String) = {
+        let (victim_id, stored_name, size_bytes): (i64, String, i64) = {
             let conn = lib.connect().unwrap();
             conn.query_row(
-                "SELECT id, stored_name FROM files ORDER BY id LIMIT 1",
+                "SELECT id, stored_name, size_bytes FROM files ORDER BY id LIMIT 1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap()
         };
@@ -3359,7 +3359,7 @@ mod tests {
             let rows = lib.list_files(&conn).unwrap();
             assert!(!rows.iter().find(|f| f.id == victim_id).unwrap().available);
         }
-        std::fs::write(&stored_path, "back again\n").unwrap();
+        std::fs::write(&stored_path, vec![b'x'; size_bytes as usize]).unwrap();
 
         let shared = LanShared::default();
         let info = start(&shared, root.clone(), true).unwrap();

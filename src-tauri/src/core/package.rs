@@ -19,8 +19,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::db;
 use super::library::{
-    claim_move_no_overwrite, is_plain_stored_name, next_free_file_id, stored_file_present,
-    sync_file_and_parent, ImportReport, ImportSuggestion, Library, SkippedDuplicate,
+    claim_move_no_overwrite, heal_corrupt_stored, is_plain_stored_name, next_free_file_id,
+    stored_bytes_match, sync_file_and_parent, ImportReport, ImportSuggestion,
+    Library, SkippedDuplicate,
 };
 use super::normalize::match_key;
 
@@ -1064,14 +1065,16 @@ fn fetch_entries(conn: &Connection, file_ids: &[i64]) -> Result<Vec<FetchRow>, S
     Ok(out)
 }
 
-type RepairTarget = (
-    i64,
-    String,
-    Option<String>,
-    Option<i64>,
-    Option<i64>,
-    Option<String>,
-);
+struct RepairTarget {
+    id: i64,
+    stored_name: String,
+    original_name: String,
+    subject: Option<String>,
+    chapter: Option<i64>,
+    lesson: Option<i64>,
+    kind: Option<String>,
+    size_bytes: i64,
+}
 
 struct ExportOptions {
     stored_names: bool,
@@ -1274,8 +1277,12 @@ fn export_with_extras(
                 .collect();
             entry.size = i64::try_from(written).unwrap_or(i64::MAX);
             if sync_catalog_hashes {
+                // The bytes are present and now match the snapshot's
+                // catalog row, so the availability flag agrees with
+                // the exported manifest.
                 conn.execute(
-                    "UPDATE files SET sha256 = ?1, size_bytes = ?2 WHERE id = ?3",
+                    "UPDATE files SET sha256 = ?1, size_bytes = ?2, available = 1 \
+                     WHERE id = ?3",
                     params![entry.sha256, entry.size, row_id],
                 )
                 .map_err(err_text)?;
@@ -1925,10 +1932,12 @@ pub fn import_package(
             Repair {
                 id: i64,
                 stored_name: String,
+                original_name: String,
                 subject: Option<String>,
                 chapter: Option<i64>,
                 lesson: Option<i64>,
                 kind: Option<String>,
+                size_bytes: i64,
             },
             Failed,
         }
@@ -1938,10 +1947,12 @@ pub fn import_package(
             Repair {
                 id: i64,
                 stored_name: String,
+                original_name: String,
                 subject: Option<String>,
                 chapter: Option<i64>,
                 lesson: Option<i64>,
                 kind: Option<String>,
+                size_bytes: i64,
             },
         }
         enum InsertDecision {
@@ -1960,7 +1971,7 @@ pub fn import_package(
                 let mut stmt = tx
                     .prepare(
                         "SELECT f.id, f.stored_name, f.original_name, s.name, f.chapter, \
-                         f.lesson, f.kind FROM files f \
+                         f.lesson, f.kind, f.size_bytes FROM files f \
                          LEFT JOIN subjects s ON s.id = f.subject_id \
                          WHERE f.sha256 = ?1 ORDER BY f.id",
                     )
@@ -1975,6 +1986,7 @@ pub fn import_package(
                             r.get::<_, Option<i64>>(4)?,
                             r.get::<_, Option<i64>>(5)?,
                             r.get::<_, Option<String>>(6)?,
+                            r.get::<_, i64>(7)?,
                         ))
                     })
                     .map_err(err_text)?
@@ -1983,7 +1995,7 @@ pub fn import_package(
                 drop(stmt);
                 let mut duplicate_of: Option<String> = None;
                 let mut repair_target: Option<RepairTarget> = None;
-                for (rid, rstored, rorig, rsubject, rchapter, rlesson, rkind) in &rows {
+                for (rid, rstored, rorig, rsubject, rchapter, rlesson, rkind, rsize) in &rows {
                     if rstored.is_empty() {
                         // A same-hash placeholder is an import still
                         // in flight; package import never duplicates.
@@ -1993,19 +2005,21 @@ pub fn import_package(
                     if !is_plain_stored_name(rstored) {
                         continue;
                     }
-                    if stored_file_present(files_dir, rstored) {
+                    if stored_bytes_match(files_dir, rstored, *rsize, &sha) {
                         duplicate_of = Some(rorig.clone());
                         break;
                     }
                     if repair_target.is_none() {
-                        repair_target = Some((
-                            *rid,
-                            rstored.clone(),
-                            rsubject.clone(),
-                            *rchapter,
-                            *rlesson,
-                            rkind.clone(),
-                        ));
+                        repair_target = Some(RepairTarget {
+                            id: *rid,
+                            stored_name: rstored.clone(),
+                            original_name: rorig.clone(),
+                            subject: rsubject.clone(),
+                            chapter: *rchapter,
+                            lesson: *rlesson,
+                            kind: rkind.clone(),
+                            size_bytes: *rsize,
+                        });
                     }
                 }
                 if let Some(duplicate_of) = duplicate_of {
@@ -2018,15 +2032,17 @@ pub fn import_package(
                     tx.commit().map_err(err_text)?;
                     return Ok(AllocDecision::Duplicate(duplicate_of));
                 }
-                if let Some((id, stored_name, subject, chapter, lesson, kind)) = repair_target {
+                if let Some(target) = repair_target {
                     tx.commit().map_err(err_text)?;
                     return Ok(AllocDecision::Repair {
-                        id,
-                        stored_name,
-                        subject,
-                        chapter,
-                        lesson,
-                        kind,
+                        id: target.id,
+                        stored_name: target.stored_name,
+                        original_name: target.original_name,
+                        subject: target.subject,
+                        chapter: target.chapter,
+                        lesson: target.lesson,
+                        kind: target.kind,
+                        size_bytes: target.size_bytes,
                     });
                 }
                 let id = next_free_file_id(&tx, files_dir)?;
@@ -2042,18 +2058,22 @@ pub fn import_package(
                 Ok(AllocDecision::Repair {
                     id,
                     stored_name,
+                    original_name,
                     subject,
                     chapter,
                     lesson,
                     kind,
+                    size_bytes,
                 }) => {
                     outcome = ClaimOutcome::Repair {
                         id,
                         stored_name,
+                        original_name,
                         subject,
                         chapter,
                         lesson,
                         kind,
+                        size_bytes,
                     };
                     break;
                 }
@@ -2092,13 +2112,17 @@ pub fn import_package(
                     .map_err(err_text)?;
                 let mut stmt = tx
                     .prepare(
-                        "SELECT stored_name, original_name FROM files \
+                        "SELECT stored_name, original_name, size_bytes FROM files \
                          WHERE sha256 = ?1 ORDER BY id",
                     )
                     .map_err(err_text)?;
                 let rows = stmt
                     .query_map(params![sha], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
                     })
                     .map_err(err_text)?
                     .collect::<Result<Vec<_>, _>>()
@@ -2106,7 +2130,7 @@ pub fn import_package(
                 drop(stmt);
                 let mut duplicate_of: Option<String> = None;
                 let mut missing_row = false;
-                for (rstored, rorig) in &rows {
+                for (rstored, rorig, rsize) in &rows {
                     if rstored.is_empty() {
                         duplicate_of = Some(rorig.clone());
                         break;
@@ -2114,7 +2138,7 @@ pub fn import_package(
                     if !is_plain_stored_name(rstored) {
                         continue;
                     }
-                    if stored_file_present(files_dir, rstored) {
+                    if stored_bytes_match(files_dir, rstored, *rsize, &sha) {
                         duplicate_of = Some(rorig.clone());
                         break;
                     }
@@ -2199,16 +2223,32 @@ pub fn import_package(
             ClaimOutcome::Repair {
                 id,
                 stored_name,
+                original_name: repair_original_name,
                 subject,
                 chapter,
                 lesson,
                 kind,
+                size_bytes,
             } => {
                 let dest = files_dir.join(&stored_name);
-                if claim_move_package(&source_path, &dest).is_err() {
-                    let _ = std::fs::remove_file(&source_path);
-                    report.failed.push(original_name);
-                } else if sync_file_and_parent(&dest).is_err() {
+                match heal_corrupt_stored(&source_path, &dest, size_bytes, &sha) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = std::fs::remove_file(&source_path);
+                        report.skipped.push(SkippedDuplicate {
+                            name: original_name,
+                            duplicate_of: repair_original_name,
+                            existing_id: Some(id),
+                        });
+                        continue;
+                    }
+                    Err(_) => {
+                        let _ = std::fs::remove_file(&source_path);
+                        report.failed.push(original_name);
+                        continue;
+                    }
+                }
+                if sync_file_and_parent(&dest).is_err() {
                     let _ = std::fs::remove_file(&dest);
                     report.failed.push(original_name);
                 } else {
@@ -2970,10 +3010,9 @@ mod tests {
                 Some(4)
             )]),
         );
-        let report2 =
-            import_package(&mut conn2, &lib2.root().join("files"), &big_zip, false).unwrap();
-        assert_eq!(report2.failed, vec!["big.txt".to_string()]);
-        assert!(report2.imported.is_empty());
+        // A size mismatch is a verification failure: verify-first
+        // refuses the whole package before extracting anything.
+        assert!(import_package(&mut conn2, &lib2.root().join("files"), &big_zip, false).is_err());
 
         let exe_data = b"fake-program".to_vec();
         let exe_zip = base.join("exe.zip");
@@ -3418,7 +3457,8 @@ mod tests {
         assert!(import_package(&mut conn2, &lib2.root().join("files"), &big_zip, false).is_err());
         assert_eq!(lib2.summary(&conn2).unwrap().total, 0);
 
-        // Duplicate manifest path: first imports, second fails.
+        // Duplicate manifest path: verify-first refuses the package
+        // before any member is extracted.
         let dup_zip = base.join("dup.zip");
         write_package_zip(
             &dup_zip,
@@ -3428,10 +3468,8 @@ mod tests {
                 package_entry("b.txt", "files/001 - a.txt", &data, None, None),
             ]),
         );
-        let report =
-            import_package(&mut conn2, &lib2.root().join("files"), &dup_zip, false).unwrap();
-        assert_eq!(report.imported.len(), 1);
-        assert_eq!(report.failed, vec!["b.txt".to_string()]);
+        assert!(import_package(&mut conn2, &lib2.root().join("files"), &dup_zip, false).is_err());
+        assert_eq!(lib2.summary(&conn2).unwrap().total, 0);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -3478,10 +3516,7 @@ mod tests {
                 None
             )]),
         );
-        let report =
-            import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false).unwrap();
-        assert_eq!(report.failed, vec!["evil.txt".to_string()]);
-        assert!(report.imported.is_empty());
+        assert!(import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false).is_err());
         assert!(!lib2.root().join("files").join("sub").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -3501,10 +3536,7 @@ mod tests {
             &[("files/001 - note.txt".to_string(), data.clone())],
             serde_json::json!([entry]),
         );
-        let report =
-            import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false).unwrap();
-        assert_eq!(report.failed, vec!["note.txt".to_string()]);
-        assert!(report.imported.is_empty());
+        assert!(import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false).is_err());
         assert!(!verify_package(&zip_path).ok);
 
         let long_name = format!("{}.txt", "a".repeat(MAX_ENTRY_NAME_CHARS));
@@ -3520,10 +3552,7 @@ mod tests {
                 None
             )]),
         );
-        let report2 =
-            import_package(&mut conn2, &lib2.root().join("files"), &zip_path2, false).unwrap();
-        assert_eq!(report2.failed, vec![long_name]);
-        assert!(report2.imported.is_empty());
+        assert!(import_package(&mut conn2, &lib2.root().join("files"), &zip_path2, false).is_err());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -4332,10 +4361,8 @@ mod tests {
                 Some(MAX_RESTORED_MEMBER_BYTES as i64 + 1)
             )]),
         );
-        let report =
-            import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false).unwrap();
-        assert_eq!(report.failed, vec!["note.txt".to_string()]);
-        assert!(report.imported.is_empty());
+        assert!(import_package(&mut conn2, &lib2.root().join("files"), &zip_path, false).is_err());
+        assert_eq!(lib2.summary(&conn2).unwrap().total, 0);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
