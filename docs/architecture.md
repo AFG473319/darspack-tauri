@@ -73,7 +73,7 @@ tests (Rust)          inline #[cfg(test)] modules, mirroring Python test names
 - **Commands are stateless per call.** Each command opens the catalog at
   the configured library path (the settings override, or the default
   folder when none is set), ensures the schema (create-if-missing +
-  ordered migrations via `PRAGMA user_version`, currently v2), checks
+  ordered migrations via `PRAGMA user_version`, currently v3), checks
   the expected columns are present, runs its query, and closes.
   Commands that touch SQLite or disk run on a blocking task off the UI
   thread; the LAN status commands touch only in-memory state and stay
@@ -90,8 +90,9 @@ tests (Rust)          inline #[cfg(test)] modules, mirroring Python test names
   The OS default viewer receives that copy, so an editor saving in
   place cannot change the library file behind the catalog's hash and
   size. Confirmation runs on the stored and original names before any
-  copy is made: blocked extensions outright, active-content
-  extensions (HTML family, SVG, XML, SWF) as a confirm-required set.
+  copy is made: blocked extensions first, then active-content
+  extensions (HTML family, SVG, XML, SWF), both requiring explicit
+  confirmation before opening.
 - **The catalog is the same SQLite database.** Same tables
   (`subjects`, `teachers`, `files`, `tags`, `file_tags`, `activity_log`,
   `hint_rules`, `hint_votes`, `import_skips`), same `files/000NNN.<ext>`
@@ -211,11 +212,11 @@ under the sender's filename and imported rows keep that exact name
 FlateDecode via `flate2`) and `core/detect.rs` (Python-scored
 subject/chapter/lesson/kind evidence from a bounded text sample: PDF
 title+streams, Office XML parts, plain text). Opt-in via settings;
-confident text values are stored like filename hints, the detected
-subject only ever reaches the review dialog as a
-confidence-labelled suggestion. Desktop and package imports only,
-like the Python app. School-year stamping uses the Rust Jalali
-conversion in `core/schoolyear.rs`.
+confident text values are stored, while filename hints and the detected
+subject only ever reach the review dialog as pre-fill suggestions. Desktop
+and package imports only, like the Python app. Desktop import stamps the
+school year computed by the frontend; network and tool imports leave it
+blank. `core/schoolyear.rs` provides the Rust Jalali helper.
 
 ### MCP server
 

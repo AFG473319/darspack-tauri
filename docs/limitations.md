@@ -71,15 +71,6 @@ Honest list, updated whenever a real flaw is found.
   in the browser preview it can only report an import attempt.
 - **Frontend preferences** (theme family/mode, language, font size) live
   in webview `localStorage`, not in the catalog's `settings.json` yet.
-- **No lockfiles committed.** The workflows already install in frozen
-  form when the lockfiles are present (`npm ci`, `cargo --locked` for
-  the direct cargo steps); while `package-lock.json` and `Cargo.lock`
-  are absent they fall back to resolving from the recorded version
-  ranges, and the Tauri bundler steps resolve Cargo dependencies
-  themselves either way.
-- **`cargo fmt` is reported but not yet a gate** (non-blocking step in
-  the check jobs), and `clippy` runs without `-D warnings`. Neither
-  fails a build yet.
 - **Stored relative library paths resolve against the config folder.**
   A relative `libraryPath` value in `settings.json` is read relative
   to the folder holding `settings.json` (and stored back in that

@@ -217,16 +217,15 @@ impl Library {
     }
 
     /// Open an existing library folder read-write without
-    /// creating or migrating anything and without sweeping
-    /// placeholder rows: the catalog file must already exist as
-    /// a regular file (a symbolic link at the catalog path is
-    /// refused), and the expected columns and schema version
-    /// are validated exactly as on the other open paths. This
-    /// is the open to use when merely serving a library another
-    /// process may be working in, where neither schema work nor
-    /// placeholder cleanup belongs. The returned handle's
-    /// `connect_existing_no_sweep` opens connections the same
-    /// way.
+    /// creating tables, sweeping placeholder rows, or quarantining
+    /// orphans: the catalog file must already exist as a regular file
+    /// (a symbolic link at the catalog path is refused), expected
+    /// columns are validated, and ordered schema migrations run so a
+    /// catalog written by an older version opens here too. This is the
+    /// open to use when merely serving a library another process may be
+    /// working in, where placeholder cleanup and orphan quarantine do
+    /// not belong. The returned handle's `connect_existing_no_sweep`
+    /// opens connections the same way.
     pub fn open_existing_readwrite_at(root: &Path) -> Result<Library, String> {
         let lib = Library::new(root.to_path_buf());
         let conn = lib.open_existing_catalog(false, true)?;
@@ -234,18 +233,20 @@ impl Library {
         Ok(lib)
     }
 
-    /// Open the existing catalog read-write with no creation, no
-    /// schema work, and no placeholder sweep. The catalog path
-    /// must be a regular file, not a symbolic link.
+    /// Open the existing catalog read-write with no creation and no
+    /// placeholder sweep. The catalog path must be a regular file,
+    /// not a symbolic link; expected columns are validated and ordered
+    /// migrations run.
     pub fn connect_existing_no_sweep(&self) -> Result<Connection, String> {
         self.open_existing_catalog(false, true)
     }
 
     /// Shared no-create open: refuse a missing catalog, open it
-    /// read-write without creating the file, then validate the
-    /// expected columns. `sweep` keeps the desktop open's
-    /// placeholder cleanup; `refuse_symlink` additionally
-    /// refuses a catalog reached through a symbolic link.
+    /// read-write without creating the file, validate the expected
+    /// columns, and run ordered migrations to the current schema.
+    /// `sweep` keeps the desktop open's placeholder cleanup;
+    /// `refuse_symlink` additionally refuses a catalog reached through
+    /// a symbolic link.
     fn open_existing_catalog(
         &self,
         sweep: bool,
@@ -263,7 +264,9 @@ impl Library {
         if !catalog.is_file() {
             return Err(missing());
         }
-        let conn = db::open_existing_readwrite(&catalog).map_err(err_text)?;
+        let mut conn = db::open_existing_readwrite(&catalog).map_err(err_text)?;
+        db::validate_expected_columns(&conn).map_err(err_text)?;
+        db::migrate(&mut conn).map_err(err_text)?;
         db::validate_expected_columns(&conn).map_err(err_text)?;
         if sweep {
             let _ = self.sweep_stale_placeholders(&conn);
@@ -296,8 +299,12 @@ impl Library {
             // after the check still refuses in the no-create open,
             // and a catalog missing expected columns refuses in the
             // validation instead of being silently rebuilt. The
-            // desktop open keeps its placeholder sweep.
-            self.open_existing_catalog(true, false)
+            // desktop open keeps its placeholder sweep and orphan
+            // quarantine, so crashes leave no stray numbered files
+            // or temp copies behind.
+            let conn = self.open_existing_catalog(true, false)?;
+            let _ = self.quarantine_orphans_and_reap_temps(&conn, SystemTime::now());
+            Ok(conn)
         }
     }
 
@@ -5994,6 +6001,59 @@ mod tests {
             )
             .unwrap();
         assert_eq!(placeholders, 0, "the desktop open sweeps as before");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_v2_catalog_migrates_to_v3_on_open() {
+        let dir =
+            std::env::temp_dir().join(format!("darspack-v2migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = Library::new(dir.clone());
+        let conn = lib.connect().unwrap();
+        drop(conn);
+
+        let rewind = |conn: &Connection| {
+            conn.execute_batch(
+                "DROP INDEX idx_files_subject; \
+                 DROP INDEX idx_files_available; \
+                 DROP INDEX idx_log_ts; \
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        };
+        let assert_v3 = |conn: &Connection| {
+            let version: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(version, db::SCHEMA_VERSION);
+            for index in ["idx_files_subject", "idx_files_available", "idx_log_ts"] {
+                let found: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master \
+                         WHERE type = 'index' AND name = ?1",
+                        params![index],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(found, 1, "{index} restored by migration");
+            }
+        };
+
+        let conn = lib.connect_existing().unwrap();
+        rewind(&conn);
+        drop(conn);
+        let opened = Library::open_existing_readwrite_at(&dir).unwrap();
+        let conn = opened.connect_existing_no_sweep().unwrap();
+        assert_v3(&conn);
+        drop(conn);
+
+        let conn = lib.connect_existing().unwrap();
+        rewind(&conn);
+        drop(conn);
+        let conn = lib.connect_existing().unwrap();
+        assert_v3(&conn);
+        drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
