@@ -20,8 +20,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::db;
 use super::library::{
     claim_move_no_overwrite, heal_corrupt_stored, is_plain_stored_name, next_free_file_id,
-    stored_bytes_match, sync_file_and_parent, ImportReport, ImportSuggestion,
-    Library, SkippedDuplicate,
+    stored_bytes_match, sync_file_and_parent, ImportReport, ImportSuggestion, Library,
+    SkippedDuplicate,
 };
 use super::normalize::match_key;
 
@@ -1668,8 +1668,8 @@ fn read_manifest_entries_from_archive(
         let Some(obj) = item.as_object() else {
             continue;
         };
-        let path = clean_manifest_text(obj.get("path"), MAX_ENTRY_PATH_CHARS, false)
-            .unwrap_or_default();
+        let path =
+            clean_manifest_text(obj.get("path"), MAX_ENTRY_PATH_CHARS, false).unwrap_or_default();
         let name = clean_manifest_text(obj.get("name"), MAX_ENTRY_NAME_CHARS, false)
             .or_else(|| path.rsplit('/').next().map(str::to_string))
             .unwrap_or_else(|| "file".to_string());

@@ -106,9 +106,7 @@ pub fn catalog_manifest(conn: &Connection) -> Result<serde_json::Value, String> 
         let is_available = available != 0;
         let replace = match map.get(&sha) {
             None => true,
-            Some(existing) => {
-                is_available && !existing["_available"].as_bool().unwrap_or(false)
-            }
+            Some(existing) => is_available && !existing["_available"].as_bool().unwrap_or(false),
         };
         if replace {
             map.insert(

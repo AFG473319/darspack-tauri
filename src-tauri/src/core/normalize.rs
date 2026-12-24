@@ -22,14 +22,14 @@ pub fn normalize(text: &str) -> String {
     for ch in text.chars() {
         let cp = ch as u32;
         match cp {
-            0x064A => out.push('\u{06CC}'),          // ي → ی
-            0x0643 => out.push('\u{06A9}'),          // ك → ک
-            0x0629 | 0x06C0 => out.push('\u{0647}'), // ة / ۀ → ه
-            0x200C => out.push(' '),                 // ZWNJ → space (matching only)
-            0x0640 | 0x0670 => {}                    // tatweel, superscript alef: drop
-            0x064B..=0x065F => {}                    // diacritics: drop
+            0x064A => out.push('\u{06CC}'),                           // ي → ی
+            0x0643 => out.push('\u{06A9}'),                           // ك → ک
+            0x0629 | 0x06C0 => out.push('\u{0647}'),                  // ة / ۀ → ه
+            0x200C => out.push(' '), // ZWNJ → space (matching only)
+            0x0640 | 0x0670 => {}    // tatweel, superscript alef: drop
+            0x064B..=0x065F => {}    // diacritics: drop
             0x0000..=0x0008 | 0x000E..=0x001F | 0x007F..=0x009F => {} // controls: drop
-            0x061C | 0x200E | 0x200F | 0xFEFF => {}  // directional marks, BOM: drop
+            0x061C | 0x200E | 0x200F | 0xFEFF => {} // directional marks, BOM: drop
             0x202A..=0x202F | 0x2066..=0x2069 => {} // bidi controls: drop
             0x06F0..=0x06F9 => out.push(char::from_digit(cp - 0x06F0, 10).unwrap()),
             0x0660..=0x0669 => out.push(char::from_digit(cp - 0x0660, 10).unwrap()),
