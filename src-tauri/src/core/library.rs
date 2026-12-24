@@ -6450,6 +6450,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn stored_file_present_rejects_symlinks_and_broken_links() {
         let dir =
