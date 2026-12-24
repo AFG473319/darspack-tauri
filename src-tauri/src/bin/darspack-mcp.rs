@@ -1677,11 +1677,7 @@ impl McpServer {
                 .unwrap_or_else(|| format!("File with id {fid} not found"));
             return Ok(err_obj(&message));
         }
-        let trash_name = outcome
-            .trash_names
-            .first()
-            .cloned()
-            .unwrap_or(stored_name);
+        let trash_name = outcome.trash_names.first().cloned().unwrap_or(stored_name);
         Ok(json!({
             "status": "success",
             "message": format!("File {original_name} moved to trash"),

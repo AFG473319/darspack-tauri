@@ -3007,7 +3007,11 @@ impl Library {
                     .map_err(err_text)?;
                 let twins = stmt
                     .query_map(params![item.sha], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
                     })
                     .map_err(err_text)?
                     .collect::<Result<Vec<_>, _>>()
@@ -3027,7 +3031,9 @@ impl Library {
                 if let Some(rid) = healthy_id {
                     outcome.failed.push(BatchFailure {
                         name: item.trash_name.clone(),
-                        message: format!("این فایل از قبل در کتابخانه است (محتوای یکسان با فایل {rid})"),
+                        message: format!(
+                            "این فایل از قبل در کتابخانه است (محتوای یکسان با فایل {rid})"
+                        ),
                     });
                     continue;
                 }
@@ -3063,7 +3069,9 @@ impl Library {
                     };
                     let dest = files_dir.join(&stored_name);
                     let mut placement_error = sync_file_and_parent(&dest).err();
-                    if placement_error.is_none() && hash_file(&dest).ok().as_deref() != Some(item.sha.as_str()) {
+                    if placement_error.is_none()
+                        && hash_file(&dest).ok().as_deref() != Some(item.sha.as_str())
+                    {
                         placement_error =
                             Some("محتوای فایل هنگام بازیابی تغییر کرده است".to_string());
                     }
@@ -3072,9 +3080,7 @@ impl Library {
                         outcome.failed.push(BatchFailure {
                             name: item.trash_name.clone(),
                             message: match back {
-                                Some(m) => format!(
-                                    "{e}: بازگردانی فایل به زباله ممکن نشد: {m}"
-                                ),
+                                Some(m) => format!("{e}: بازگردانی فایل به زباله ممکن نشد: {m}"),
                                 None => e,
                             },
                         });
@@ -3179,7 +3185,8 @@ impl Library {
                             // Nothing to move back; the row can go.
                         } else {
                             if expected.is_empty() {
-                                let actual_sha = hash_file(&dest).unwrap_or_else(|_| item.sha.clone());
+                                let actual_sha =
+                                    hash_file(&dest).unwrap_or_else(|_| item.sha.clone());
                                 let actual_size = std::fs::symlink_metadata(&dest)
                                     .map(|md| md.len() as i64)
                                     .unwrap_or(item.size_bytes);
@@ -3698,11 +3705,7 @@ pub(crate) fn stored_file_present(files_dir: &Path, stored_name: &str) -> bool {
 /// matches the catalogued byte count. A truncated or overwritten
 /// file of the wrong size is not available, even though its name
 /// still exists on disk.
-pub(crate) fn stored_file_available(
-    files_dir: &Path,
-    stored_name: &str,
-    size_bytes: i64,
-) -> bool {
+pub(crate) fn stored_file_available(files_dir: &Path, stored_name: &str, size_bytes: i64) -> bool {
     if !is_plain_stored_name(stored_name) || size_bytes < 0 {
         return false;
     }
@@ -3828,10 +3831,7 @@ pub(crate) fn is_plain_stored_name(name: &str) -> bool {
         let cp = c as u32;
         cp < 0x20
             || (0x7F..=0x9F).contains(&cp)
-            || matches!(
-                c,
-                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
-            )
+            || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
     }) {
         return false;
     }
@@ -3840,11 +3840,28 @@ pub(crate) fn is_plain_stored_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name);
     !matches!(
         stem.to_ascii_uppercase().as_str(),
-        "CON" | "PRN" | "AUX" | "NUL"
-            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5"
-            | "COM6" | "COM7" | "COM8" | "COM9"
-            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5"
-            | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
     )
 }
 
@@ -6247,8 +6264,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn delete_sidecar_carries_python_compatible_fields() {
-        let dir =
-            std::env::temp_dir().join(format!("darspack-trashfields-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("darspack-trashfields-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let src = dir.join("incoming");
         std::fs::create_dir_all(&src).unwrap();
@@ -6299,8 +6315,7 @@ mod tests {
 
     #[test]
     fn restore_refuses_healthy_duplicate_and_heals_missing_row() {
-        let dir =
-            std::env::temp_dir().join(format!("darspack-restoreheal-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("darspack-restoreheal-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let src = dir.join("incoming");
         std::fs::create_dir_all(&src).unwrap();
@@ -6478,7 +6493,9 @@ mod tests {
             .update_meta(&mut conn, &draft(Some(1000), None))
             .unwrap_err();
         assert!(err.contains("۹۹۹"), "message names the bound: {err}");
-        assert!(lib.update_meta(&mut conn, &draft(None, Some(1000))).is_err());
+        assert!(lib
+            .update_meta(&mut conn, &draft(None, Some(1000)))
+            .is_err());
         let ok = lib
             .update_meta(&mut conn, &draft(Some(999), Some(999)))
             .unwrap();
@@ -6593,8 +6610,7 @@ mod tests {
 
     #[test]
     fn existing_v2_catalog_migrates_to_v3_on_open() {
-        let dir =
-            std::env::temp_dir().join(format!("darspack-v2migrate-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("darspack-v2migrate-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = Library::new(dir.clone());
         let conn = lib.connect().unwrap();
@@ -6908,7 +6924,11 @@ mod tests {
                 &[
                     lib_root.to_string_lossy().into_owned(),
                     lib_root.join("catalog.db").to_string_lossy().into_owned(),
-                    lib_root.join("files").join(&stored).to_string_lossy().into_owned(),
+                    lib_root
+                        .join("files")
+                        .join(&stored)
+                        .to_string_lossy()
+                        .into_owned(),
                 ],
                 None,
                 false,

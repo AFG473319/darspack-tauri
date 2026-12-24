@@ -632,11 +632,20 @@ mod tests {
             .unwrap();
         let expected = newer.to_string();
         let err = check_schema_version(&conn).unwrap_err();
-        assert!(err.contains(&expected), "message names the found version: {err}");
+        assert!(
+            err.contains(&expected),
+            "message names the found version: {err}"
+        );
         let err = init_schema(&mut conn).unwrap_err();
-        assert!(err.contains(&expected), "message names the found version: {err}");
+        assert!(
+            err.contains(&expected),
+            "message names the found version: {err}"
+        );
         let err = connect(&path).unwrap_err();
-        assert!(err.contains(&expected), "message names the found version: {err}");
+        assert!(
+            err.contains(&expected),
+            "message names the found version: {err}"
+        );
     }
 
     #[test]
