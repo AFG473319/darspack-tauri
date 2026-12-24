@@ -247,18 +247,6 @@ fn lookup_id_by_original_name(
         .map_err(|e| e.to_string())
 }
 
-fn lookup_id_by_stored_name(
-    conn: &Connection,
-    stored_name: &str,
-    newest_first: bool,
-) -> Result<Option<i64>, String> {
-    let order = if newest_first { "DESC" } else { "ASC" };
-    let sql = format!("SELECT id FROM files WHERE stored_name = ?1 ORDER BY id {order} LIMIT 1");
-    conn.query_row(&sql, params![stored_name], |r| r.get(0))
-        .optional()
-        .map_err(|e| e.to_string())
-}
-
 fn resolve_file_id(conn: &Connection, reference: &FileRef) -> Result<Option<i64>, String> {
     match reference {
         FileRef::Id(id) => Ok(Some(*id)),
