@@ -31,7 +31,7 @@ installed in CI.
 | Package | Why | Licence | Size |
 |---|---|---|---|
 | `react`, `react-dom` | The frontend UI | MIT | measured in CI |
-| `motion` (Motion for React) | Component/page transitions: sliding active markers, dialog, drawer and dock entrances, suggestion panel | MIT | measured in CI |
+| `motion` (Motion for React) | Entrances and exits for dialogs, the detail pane, the selection dock and toasts | MIT | measured in CI |
 | `@tauri-apps/api` | Frontend ↔ Rust command bridge | MIT / Apache-2.0 | measured in CI |
 | `@tauri-apps/plugin-dialog` | Native open-file/open-folder pickers for import | MIT / Apache-2.0 | measured in CI |
 | `@tauri-apps/cli` (dev) | `tauri build` / `tauri dev` in CI | MIT / Apache-2.0 | measured in CI |

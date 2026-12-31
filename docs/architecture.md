@@ -247,18 +247,20 @@ verification before switching the configured path).
 
 ### Visual design
 
-The shell reads as a notebook rather than a dashboard — a bookmark
-spine for navigation, a ruled file page, ink kind-stamps, a ledger
-strip for statistics, paper sheets for dialogs, and a single
-Vazirmatn type scale. Motion only answers actions; the four colour
+The shell reads as a notebook rather than a dashboard — a flat
+navigation column with an accent bar on the active stop, a warm paper
+content field, a ruled file list, a ledger strip for statistics, and a
+single Vazirmatn type scale. State is shown directly: selected
+controls use a solid fill or border, indicators are static, and there
+are no sliding highlights. Motion only answers actions; the four colour
 families remain.
 
 ### Rounded shell and themed title bar
 
-One soft radius language (pill buttons/chips, boxed inputs, generously
-rounded sheets and cards) replaces the sharp corners; the window runs
-frameless with a custom title bar drawn from the active theme tokens
-(drag region plus minimize/maximize/close, permission-scoped in
+One soft radius scale (6, 8, 10, 14 and 18 px, with full round kept for
+dots and circles) is used for controls, sheets and cards; the window
+runs frameless with a custom title bar drawn from the active theme
+tokens (drag region plus minimize/maximize/close, permission-scoped in
 `capabilities/default.json`; the webview additionally runs under a
 restrictive Content Security Policy — self-only scripts and styles,
 inline style attributes only, no objects or framing — so page
@@ -269,6 +271,7 @@ fed by `LanInfo.expiresAt` when armed; the share dialog lays PIN,
 addresses and QR side by side so it fits without scrolling. The MCP
 sidecar is smoke-tested over real stdio in the CI check and build
 jobs (`scripts/mcp_smoke.py`).
+
 ### Paper-and-ink pass
 
 One coherent system replaces the layered notebook and rounded passes. A
@@ -287,3 +290,13 @@ springs and hover scaling are gone; motion is limited to 120–180 ms
 ease-out state transitions. Dialogs drop the tinted header band, the
 trash restore action is labelled, and the detail pane clears the top bar
 and the LAN banner.
+
+Dialogs also carry a corner close button (with a localised label), and
+the first-run empty state is text-led: a short heading, one sentence on
+what happens to the files, the add-files action first and the sample
+files action second, with no illustration. The theme picker shows three
+plain swatches per family instead of a miniature mockup, settings and
+statistics headings are plain text, and the LAN banner uses a static
+status dot and a flat loading skeleton instead of pulsing or shimmering
+loops. Interface copy is written in plain second person; keyboard
+shortcut names are translated rather than hardcoded.
