@@ -112,7 +112,8 @@ export default function Sidebar({
           type="button"
           className="mode-toggle"
           onClick={onToggleMode}
-          aria-label="light/dark"
+          aria-label={t.toggleTheme}
+          title={t.toggleTheme}
         >
           <span className="mode-toggle-icon">
             <Icon name={modeIsDark ? 'sun' : 'moon'} size={17} />

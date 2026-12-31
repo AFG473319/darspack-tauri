@@ -103,7 +103,7 @@ export default function StatsScreen({
       <div className="stats-grid">
         <section className="settings-card">
           <h2 className="settings-heading">{t.perSubject}</h2>
-          {stats.perSubject.length === 0 ? <p className="modal-sub">{t.historyEmpty}</p> : (
+          {stats.perSubject.length === 0 ? <p className="modal-sub">{t.noStatsYet}</p> : (
             <div className="stat-list">
               {stats.perSubject.map(([name, count]) => (
                 <div key={name} className="stat-list-row">
@@ -118,7 +118,7 @@ export default function StatsScreen({
 
         <section className="settings-card">
           <h2 className="settings-heading">{t.perKind}</h2>
-          {stats.perKind.length === 0 ? <p className="modal-sub">{t.historyEmpty}</p> : (
+          {stats.perKind.length === 0 ? <p className="modal-sub">{t.noStatsYet}</p> : (
             <div className="stat-list">
               {stats.perKind.map(([kind, count]) => (
                 <div key={kind} className="stat-list-row">

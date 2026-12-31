@@ -7,19 +7,19 @@ import { getMcpSetupInfo } from '../lib/api';
 import type { McpSetupInfo } from '../lib/types';
 import type { Strings } from '../i18n';
 
-const SHORTCUTS: [string, string][] = [
-  ['Ctrl+F', 'جستجو'],
-  ['Ctrl+O', 'افزودن فایل'],
-  ['Ctrl+E', 'ویرایش جزئیات'],
-  ['F5', 'تازه کردن'],
-  ['F1', 'راهنما'],
-  ['Esc', 'بستن پنل'],
-];
-
 export default function HelpModal({ t, onClose }: { t: Strings; onClose: () => void }) {
   const [setup, setSetup] = useState<McpSetupInfo | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const shortcuts: [string, string][] = [
+    ['Ctrl+F', t.shortcutSearch],
+    ['Ctrl+O', t.shortcutAddFiles],
+    ['Ctrl+E', t.shortcutEditDetails],
+    ['F5', t.shortcutRefresh],
+    ['F1', t.shortcutHelp],
+    ['Esc', t.shortcutClose],
+  ];
 
   // Copy-confirmation timers are tracked per key so they can be
   // cancelled on unmount and replaced when the same key is copied again.
@@ -138,7 +138,7 @@ export default function HelpModal({ t, onClose }: { t: Strings; onClose: () => v
           <section className="help-section">
             <h3>{t.helpShortcuts}</h3>
             <div className="shortcut-grid">
-              {SHORTCUTS.map(([key, label]) => (
+              {shortcuts.map(([key, label]) => (
                 <div key={key} className="shortcut-row">
                   <kbd>{key}</kbd>
                   <span>{label}</span>

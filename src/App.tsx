@@ -1112,8 +1112,8 @@ export default function App() {
                 type="button"
                 className="icon-btn"
                 onClick={() => void boot()}
-                aria-label="reload"
-                title={t.retry}
+                aria-label={t.reload}
+                title={t.reload}
               >
                 <span className={loading ? 'spin' : ''} style={{ display: 'inline-flex' }}>
                   <Icon name="refresh-cw" size={17} />
