@@ -1,8 +1,8 @@
 // First-run state shown when the library has no files yet.
 //
-// One text-led panel marked by the bookmark accent, with the action
-// that matters first: adding files. The sample library stays as a
-// secondary way in, with a line saying what it does.
+// One text-led panel, with the action that matters first: adding files.
+// The sample library stays as a secondary way in, with a line saying
+// what it does.
 import Icon from './Icon';
 import type { Strings } from '../i18n';
 

@@ -1,4 +1,4 @@
-// Help center (راهنما) — the in-app setup prompt for AI agents, plus
+// Help center (راهنما) — the in-app setup prompt for AI assistants, plus
 // the keyboard shortcuts, in the user's own words.
 import { useEffect, useRef, useState } from 'react';
 import Icon from './Icon';
