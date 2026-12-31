@@ -459,9 +459,9 @@ export default function DetailPane({
           </div>
           <div>
             <dt>{t.importedAt}</dt>
-            <dd>
-              {formatDateJalali(file.importedAt, fa)}
-              {file.schoolYear ? ` · ${formatSchoolYear(file.schoolYear, fa)}` : ''}
+            <dd className="fact-inline">
+              <span>{formatDateJalali(file.importedAt, fa)}</span>
+              {file.schoolYear && <span>{formatSchoolYear(file.schoolYear, fa)}</span>}
             </dd>
           </div>
           <div>

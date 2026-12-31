@@ -6,7 +6,7 @@
 // enough to scan. Names and sizes are wrapped in <bdi> / dir="ltr" so
 // mixed Persian–Latin text keeps the row's alignment and reads in the
 // right order.
-import { Fragment, memo, useEffect, useRef, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
+import { memo, useEffect, useRef, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import Icon from './Icon';
 import { KindTile, FlagBadges, MissingBadge } from './ui';
 import { persianDigits } from '../lib/normalize';
@@ -117,10 +117,9 @@ function FileRow({
           <span className="row-meta">
             <span className="sr-only">{file.kind}</span>
             {meta.map((part, i) => (
-              <Fragment key={i}>
-                {i > 0 ? ' · ' : ''}
+              <span className="meta-item" key={i}>
                 {part}
-              </Fragment>
+              </span>
             ))}
           </span>
         </span>

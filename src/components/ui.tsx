@@ -32,14 +32,7 @@ export function StatCard({
 }) {
   const body = (
     <span className="stat-main">
-      <span className="stat-value">
-        {children}
-        {onClick && (
-          <span className="stat-go" aria-hidden="true">
-            <Icon name="chevron-down" size={14} />
-          </span>
-        )}
-      </span>
+      <span className="stat-value">{children}</span>
       <span className="stat-label" title={label}>
         {label}
       </span>
@@ -53,21 +46,13 @@ export function StatCard({
   );
 }
 
-/** Tinted glyph tile with the kind's icon (list rows, dialog headers). */
+/** Kind glyph in the kind's colour (list rows, dialog headers). */
 export function KindTile({ kind, size = 34 }: { kind: FileKind; size?: number }) {
   const { kindColors } = useTheme();
   const color = kindColors[kind] ?? kindColors['سایر'];
   return (
-    <span
-      className="kind-tile"
-      style={{
-        width: size,
-        height: size,
-        color,
-        backgroundColor: `color-mix(in srgb, ${color} 14%, transparent)`,
-      }}
-    >
-      <Icon name={KIND_ICONS[kind]} size={size * 0.5} />
+    <span className="kind-tile" style={{ color }}>
+      <Icon name={KIND_ICONS[kind]} size={Math.round(size * 0.56)} />
     </span>
   );
 }
@@ -219,10 +204,7 @@ export function KindBadge({ kind }: { kind: FileKind }) {
   const { kindColors } = useTheme();
   const color = kindColors[kind] ?? kindColors['سایر'];
   return (
-    <span
-      className="kind-badge"
-      style={{ color, backgroundColor: `color-mix(in srgb, ${color} 14%, transparent)` }}
-    >
+    <span className="kind-badge" style={{ color }}>
       {kind}
     </span>
   );

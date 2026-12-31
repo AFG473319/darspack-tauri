@@ -323,7 +323,7 @@ export default function LibraryScreen({
   const unclassifiedTotal = files.filter((f) => f.subjectId == null).length;
   const narrowed = filtered.length !== (view === 'unclassified' ? unclassifiedTotal : files.length);
   const scopeTotal = view === 'unclassified' ? unclassifiedTotal : files.length;
-  let subtitle = t.tagline;
+  let subtitle = '';
   if (view === 'unclassified') {
     subtitle = narrowed
       ? `${formatCount(filtered.length, fa)} ${t.of} ${formatCount(scopeTotal, fa)} ${t.totalFiles}`
@@ -360,7 +360,7 @@ export default function LibraryScreen({
       <div className="library-head">
         <div>
           <h1 className="screen-title">{title}</h1>
-          <p className="screen-sub">{subtitle}</p>
+          {subtitle && <p className="screen-sub">{subtitle}</p>}
         </div>
       </div>
 
@@ -447,19 +447,15 @@ export default function LibraryScreen({
 
           <div className="package-actions" aria-busy={busy || undefined}>
             <button type="button" className="btn btn-ghost btn-sm" onClick={onOpenPackageModal} disabled={busy}>
-              <Icon name="package" size={15} />
               {t.makePackage}
             </button>
             <button type="button" className="btn btn-ghost btn-sm" onClick={onVerifyPackage} disabled={busy}>
-              <Icon name="circle-check" size={15} />
               {t.verifyPackage}
             </button>
             <button type="button" className="btn btn-ghost btn-sm" onClick={onImportPackage} disabled={busy}>
-              <Icon name="download" size={15} />
               {t.importPackage}
             </button>
             <button type="button" className="btn btn-ghost btn-sm" onClick={onExportBackup} disabled={busy}>
-              <Icon name="archive" size={15} />
               {t.backupLibrary}
             </button>
           </div>
