@@ -211,13 +211,12 @@ export default function ShareModal({
           {!info ? (
             <p className="modal-sub">{t.loading}</p>
           ) : !running ? (
-            <div style={{ textAlign: 'center', paddingBlock: '1rem' }}>
+            <div className="share-start">
               {autoStopControl}
               <button
                 type="button"
                 className="btn btn-primary btn-hero"
                 disabled={busy}
-                style={{ marginTop: '1rem' }}
                 onClick={() => void run(() => api.lanStart(autoStopPref))}
               >
                 <Icon name="share-2" size={19} />
@@ -227,9 +226,7 @@ export default function ShareModal({
           ) : (
             <div className="share-grid">
               <div className="share-side">
-                <div className="setting-label" style={{ textAlign: 'center' }}>
-                  {t.sharePin}
-                </div>
+                <div className="setting-label">{t.sharePin}</div>
                 <div className="share-pin mono" dir="ltr">
                   {info.pin}
                 </div>
@@ -277,11 +274,7 @@ export default function ShareModal({
               )}
             </div>
           )}
-          {error && (
-            <p className="modal-sub" style={{ color: 'var(--danger)' }}>
-              {error}
-            </p>
-          )}
+          {error && <p className="form-error">{error}</p>}
         </div>
 
         <div className="modal-foot">

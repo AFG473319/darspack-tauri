@@ -124,10 +124,7 @@ export default function SettingsScreen({
       <h1 className="screen-title">{t.settingsTitle}</h1>
 
       <section className="settings-card">
-        <h2 className="settings-heading">
-          <Icon name="sparkles" size={17} />
-          {t.appearance}
-        </h2>
+        <h2 className="settings-heading">{t.appearance}</h2>
 
         <div className="setting-block">
           <div className="setting-label">{t.themeFamily}</div>
@@ -143,30 +140,18 @@ export default function SettingsScreen({
                   onClick={() => setFamily(id)}
                   aria-pressed={active}
                 >
-                  <span
-                    className="family-preview"
-                    style={{ backgroundColor: fam.dark.bg, borderColor: fam.dark.border }}
-                  >
+                  <span className="family-preview" aria-hidden="true">
                     <span
-                      className="family-preview-bar"
-                      style={{ backgroundColor: fam.dark.surface }}
-                    >
-                      <span
-                        className="family-preview-dot"
-                        style={{ backgroundColor: fam.swatch }}
-                      />
-                      <span
-                        className="family-preview-line"
-                        style={{ backgroundColor: fam.dark.muted }}
-                      />
-                    </span>
+                      className="family-swatch"
+                      style={{ backgroundColor: fam.dark.bg }}
+                    />
                     <span
-                      className="family-preview-row"
+                      className="family-swatch"
                       style={{ backgroundColor: fam.dark.surface2 }}
                     />
                     <span
-                      className="family-preview-row short"
-                      style={{ backgroundColor: fam.dark.surface2 }}
+                      className="family-swatch"
+                      style={{ backgroundColor: fam.swatch }}
                     />
                   </span>
                   <span className="family-name">
@@ -237,17 +222,10 @@ export default function SettingsScreen({
           />
         </div>
 
-        <p className="settings-note">
-          <Icon name="info" size={15} />
-          {t.motionNote}
-        </p>
       </section>
 
       <section className="settings-card">
-        <h2 className="settings-heading">
-          <Icon name="bookmark" size={17} />
-          {t.about}
-        </h2>
+        <h2 className="settings-heading">{t.about}</h2>
         <dl className="about-list">
           <div>
             <dt>{t.appName}</dt>

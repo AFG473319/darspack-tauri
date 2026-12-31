@@ -23,15 +23,8 @@ export default function VerifyModal({
 
         <div className="modal-body">
           {report.ok ? (
-            <div
-              className="flag-box"
-              style={{
-                marginTop: 0,
-                background: 'var(--success-soft)',
-                borderColor: 'var(--success)',
-              }}
-            >
-              <div className="flag-box-title" style={{ color: 'var(--success)' }}>
+            <div className="flag-box flag-box-ok" style={{ marginTop: 0 }}>
+              <div className="flag-box-title">
                 <Icon name="circle-check" size={16} />
                 {t.verifyOk}
               </div>

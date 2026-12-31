@@ -92,7 +92,7 @@ export default function HelpModal({ t, onClose }: { t: Strings; onClose: () => v
         </div>
         <div className="modal-body">
           <section className="help-section">
-            <h3><Icon name="sparkles" size={16} />{t.helpAgent}</h3>
+            <h3>{t.helpAgent}</h3>
             <p>{t.helpAgentBody}</p>
             {loadFailed ? (
               <p className="help-mcp-note">{t.helpMcpError}</p>
@@ -136,7 +136,7 @@ export default function HelpModal({ t, onClose }: { t: Strings; onClose: () => v
             )}
           </section>
           <section className="help-section">
-            <h3><Icon name="list" size={16} />{t.helpShortcuts}</h3>
+            <h3>{t.helpShortcuts}</h3>
             <div className="shortcut-grid">
               {SHORTCUTS.map(([key, label]) => (
                 <div key={key} className="shortcut-row">

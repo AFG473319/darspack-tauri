@@ -250,7 +250,7 @@ export default function BulkEditModal({
                 onChange={(e) => setYear(latinDigits(e.target.value))}
                 placeholder="1405-1406"
                 dir="ltr"
-                style={{ textAlign: 'left', width: '100%' }}
+                className="bulk-input-ltr"
               />
             </div>
 
@@ -269,7 +269,7 @@ export default function BulkEditModal({
                 disabled={!useTags}
                 onChange={(e) => setTagsText(e.target.value)}
                 placeholder={t.tagPlaceholder}
-                style={{ width: '100%' }}
+                className="bulk-input"
               />
             </div>
           </div>
