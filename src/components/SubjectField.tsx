@@ -7,7 +7,6 @@
 // an overlay), so scroll containers can never clip it: it pushes the
 // fields below it down inside the same scroll area.
 import { useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
 import Icon from './Icon';
 import { useKeyLayer } from '../lib/key-layers';
 import { matchKey } from '../lib/normalize';
@@ -119,48 +118,42 @@ export default function SubjectField({
           placeholder={placeholder}
           autoComplete="off"
         />
-        <AnimatePresence>
-          {show && (
-            <motion.div
-              className="suggest-panel"
-              role="listbox"
-              id={listboxId}
-              aria-labelledby={labelId}
-              initial={{ opacity: 0, y: -6 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -4 }}
-              transition={{ duration: 0.15, ease: 'easeOut' }}
-            >
-              {suggestions.map((s, index) => {
-                const exact = matchKey(s) === queryKey && queryKey !== '';
-                return (
-                  <button
-                    key={s}
-                    id={optionId(index)}
-                    type="button"
-                    role="option"
-                    tabIndex={-1}
-                    aria-selected={index === activeIndex}
-                    className={`suggest-item ${exact ? 'exact' : ''} ${
-                      index === activeIndex ? 'active' : ''
-                    }`}
-                    onMouseDown={(e) => e.preventDefault()}
-                    onMouseEnter={() => setActive(index)}
-                    onClick={() => pick(s)}
-                  >
-                    <span className="suggest-icon" aria-hidden="true">
-                      <Icon name="book-open" size={13} />
-                    </span>
-                    <span className="suggest-name">{s}</span>
-                    <span className="suggest-check" aria-hidden="true">
-                      <Icon name="check" size={14} />
-                    </span>
-                  </button>
-                );
-              })}
-            </motion.div>
-          )}
-        </AnimatePresence>
+        {show && (
+          <div
+            className="suggest-panel"
+            role="listbox"
+            id={listboxId}
+            aria-labelledby={labelId}
+          >
+            {suggestions.map((s, index) => {
+              const exact = matchKey(s) === queryKey && queryKey !== '';
+              return (
+                <button
+                  key={s}
+                  id={optionId(index)}
+                  type="button"
+                  role="option"
+                  tabIndex={-1}
+                  aria-selected={index === activeIndex}
+                  className={`suggest-item ${exact ? 'exact' : ''} ${
+                    index === activeIndex ? 'active' : ''
+                  }`}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onMouseEnter={() => setActive(index)}
+                  onClick={() => pick(s)}
+                >
+                  <span className="suggest-icon" aria-hidden="true">
+                    <Icon name="book-open" size={13} />
+                  </span>
+                  <span className="suggest-name">{s}</span>
+                  <span className="suggest-check" aria-hidden="true">
+                    <Icon name="check" size={14} />
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );

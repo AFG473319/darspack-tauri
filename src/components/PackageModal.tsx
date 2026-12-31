@@ -2,7 +2,6 @@
 // revision pack (بسته‌ی شب امتحان) filtered by subject and kind with a
 // per-file checklist. The save dialog opens after confirming here.
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { motion } from 'motion/react';
 import Icon from './Icon';
 import { KindTile, Modal } from './ui';
 import SubjectSelect from './SubjectSelect';
@@ -135,6 +134,7 @@ export default function PackageModal({
   return (
     <Modal
       label={t.makePackage}
+      closeLabel={t.close}
       onClose={onClose}
       saving={saving}
       dirty={dirty}
@@ -158,13 +158,6 @@ export default function PackageModal({
               className={`segmented-item ${mode === 'all' ? 'on' : ''}`}
               onClick={() => setMode('all')}
             >
-              {mode === 'all' && (
-                <motion.span
-                  layoutId="pkg-mode-pill"
-                  className="segmented-pill"
-                  transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
-                />
-              )}
               <span className="segmented-label">{t.allFiles}</span>
             </button>
             <button
@@ -174,13 +167,6 @@ export default function PackageModal({
               className={`segmented-item ${mode === 'exam' ? 'on' : ''}`}
               onClick={() => setMode('exam')}
             >
-              {mode === 'exam' && (
-                <motion.span
-                  layoutId="pkg-mode-pill"
-                  className="segmented-pill"
-                  transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
-                />
-              )}
               <span className="segmented-label">{t.examPack}</span>
             </button>
           </div>
@@ -261,7 +247,7 @@ export default function PackageModal({
           <button type="button" className="btn btn-ghost" onClick={requestClose} disabled={saving}>
             {t.later}
           </button>
-          <motion.button
+          <button
             type="button"
             className="btn btn-primary"
             onClick={() => void handleExport()}
@@ -269,7 +255,7 @@ export default function PackageModal({
           >
             <Icon name="package" size={16} />
             {saving ? t.saving : t.makePackage}
-          </motion.button>
+          </button>
         </div>
     </Modal>
   );

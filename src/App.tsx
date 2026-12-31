@@ -1142,15 +1142,7 @@ export default function App() {
             )}
 
             <main className="content">
-              <AnimatePresence mode="wait" initial={false}>
-                <motion.div
-                  key={view}
-                  className="screen-anim"
-                  initial={{ opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  exit={{ opacity: 0 }}
-                  transition={{ duration: 0.16, ease: 'easeOut' }}
-                >
+              <div key={view} className="screen-anim">
                   {loadBlock === 'error' ? (
                     <div className="screen-pad">
                       <div className="error-card">
@@ -1300,8 +1292,7 @@ export default function App() {
                       onSearchFocused={() => setFocusSearchRequest(false)}
                     />
                   )}
-                </motion.div>
-              </AnimatePresence>
+              </div>
             </main>
           </div>
           </div>

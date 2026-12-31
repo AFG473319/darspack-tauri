@@ -5,7 +5,6 @@
 // container width, for use as a form field.
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { motion } from 'motion/react';
 import Icon from './Icon';
 import { useKeyLayer } from '../lib/key-layers';
 import { optionLabelForValue } from '../lib/dropdown';
@@ -136,13 +135,9 @@ export default function SubjectSelect({
           {prefix && <span className="dropdown-prefix">{prefix}</span>}
           <span className="dropdown-value">{optionLabelForValue(options, value)}</span>
         </span>
-        <motion.span
-          animate={{ rotate: open ? 180 : 0 }}
-          transition={{ duration: 0.15, ease: 'easeOut' }}
-          style={{ display: 'inline-flex' }}
-        >
+        <span className={`dropdown-chevron${open ? ' open' : ''}`}>
           <Icon name="chevron-down" size={15} />
-        </motion.span>
+        </span>
       </button>
 
       {open && (
@@ -151,15 +146,12 @@ export default function SubjectSelect({
       {open &&
         popStyle &&
         createPortal(
-          <motion.ul
+          <ul
             ref={popRef}
             role="listbox"
             aria-label={ariaLabel}
             className="dropdown-pop"
             style={popStyle}
-            initial={{ opacity: 0, y: -4 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.12, ease: 'easeOut' }}
           >
             {options.map((opt) => (
               <li key={opt.value}>
@@ -182,7 +174,7 @@ export default function SubjectSelect({
                 </button>
               </li>
             ))}
-          </motion.ul>,
+          </ul>,
           document.body,
         )}
     </div>

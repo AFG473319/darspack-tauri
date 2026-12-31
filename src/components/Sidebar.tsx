@@ -2,9 +2,9 @@
 //
 // Six stops in two groups: the library stops first, then the
 // housekeeping ones separated by a hairline. The active stop carries a
-// sliding soft fill (layoutId); counts are quiet badges, except the
-// unclassified count, which is the one number that asks for action.
-import { motion } from 'motion/react';
+// quiet surface and a bookmark-coloured edge mark; counts are quiet
+// badges, except the unclassified count, which is the one number that
+// asks for action.
 import Icon from './Icon';
 import { persianDigits } from '../lib/normalize';
 import type { Strings } from '../i18n';
@@ -74,13 +74,6 @@ export default function Sidebar({
               onClick={() => onNavigate(item.id)}
               aria-current={active ? 'page' : undefined}
             >
-              {active && (
-                <motion.span
-                  layoutId="nav-active-pill"
-                  className="nav-pill"
-                  transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
-                />
-              )}
               <span className="nav-item-icon">
                 <Icon name={item.icon} size={18} />
               </span>

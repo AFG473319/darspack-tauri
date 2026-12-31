@@ -559,19 +559,21 @@ fieldset {
   color: var(--text);
 }
 .nav-item.active {
+  background: color-mix(in srgb, var(--surface2) 75%, transparent);
   color: var(--text);
   font-weight: 600;
 }
-.nav-item.active:hover {
-  background: transparent;
-}
-/* Sliding soft fill behind the active stop. */
-.nav-pill {
+.nav-item.active::before {
+  content: '';
   position: absolute;
-  inset: 0;
-  border-radius: var(--r-sm);
-  background: var(--accent-soft);
-  z-index: 0;
+  inset-block: 0.4rem;
+  inset-inline-start: 0;
+  width: 3px;
+  border-radius: 1px;
+  background: var(--accent);
+}
+.nav-item.active:hover {
+  background: color-mix(in srgb, var(--surface2) 75%, transparent);
 }
 /* A hairline separates the library stops from the housekeeping ones. */
 .nav-item:nth-child(5) {
@@ -843,6 +845,13 @@ input[type='range']::-webkit-slider-thumb {
 .dropdown-btn .icon {
   color: var(--faint);
 }
+.dropdown-chevron {
+  display: inline-flex;
+  transition: transform 0.12s ease;
+}
+.dropdown-chevron.open {
+  transform: rotate(180deg);
+}
 .dropdown-label {
   display: inline-flex;
   align-items: baseline;
@@ -934,15 +943,9 @@ input[type='range']::-webkit-slider-thumb {
   color: var(--text);
 }
 .segmented-item.on {
+  background: var(--surface2);
   color: var(--text);
   font-weight: 600;
-}
-.segmented-pill {
-  position: absolute;
-  inset: 0;
-  border-radius: 0.45rem;
-  background: var(--surface);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
 }
 .segmented-label {
   position: relative;
@@ -2306,6 +2309,14 @@ input[type='range']::-webkit-slider-thumb {
   border-radius: var(--r-xl);
   box-shadow: var(--shadow-float);
   overflow: hidden;
+}
+.modal-close {
+  position: absolute;
+  top: 0.65rem;
+  inset-inline-end: 0.65rem;
+  z-index: 2;
+  width: 1.9rem;
+  height: 1.9rem;
 }
 .modal-head {
   flex: none;

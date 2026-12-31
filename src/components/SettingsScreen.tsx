@@ -1,11 +1,9 @@
 // Settings: appearance families, light/dark, font size, language, about.
 //
-// Family cards show a live mini-preview painted with that family's own
-// tokens; the selected ring slides between cards (layoutId). Everything
-// here writes straight to App state (persisted in localStorage) — the UI
-// repaints instantly, which is half the delight of the screen.
+// Family cards show a small palette strip painted with that family's
+// own tokens. Everything here writes straight to App state (persisted
+// in localStorage) — the UI repaints instantly.
 import { useState } from 'react';
-import { motion } from 'motion/react';
 import Icon from './Icon';
 import { FAMILIES, FAMILY_ORDER } from '../theme';
 import type { FamilyId } from '../theme';
@@ -16,14 +14,12 @@ function Segmented<T extends string>({
   options,
   value,
   onChange,
-  layoutId,
   ariaLabel,
   disabled = false,
 }: {
   options: { value: T; label: string }[];
   value: T;
   onChange: (v: T) => void;
-  layoutId: string;
   ariaLabel: string;
   disabled?: boolean;
 }) {
@@ -41,13 +37,6 @@ function Segmented<T extends string>({
             disabled={disabled}
             onClick={() => onChange(opt.value)}
           >
-            {active && (
-              <motion.span
-                layoutId={layoutId}
-                className="segmented-pill"
-                transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
-              />
-            )}
             <span className="segmented-label">{opt.label}</span>
           </button>
         );
@@ -154,13 +143,6 @@ export default function SettingsScreen({
                   onClick={() => setFamily(id)}
                   aria-pressed={active}
                 >
-                  {active && (
-                    <motion.span
-                      layoutId="family-ring"
-                      className="family-ring"
-                      transition={{ duration: 0.18, ease: [0.2, 0, 0, 1] }}
-                    />
-                  )}
                   <span
                     className="family-preview"
                     style={{ backgroundColor: fam.dark.bg, borderColor: fam.dark.border }}
@@ -199,7 +181,6 @@ export default function SettingsScreen({
         <div className="setting-block">
           <div className="setting-label">{t.themeMode}</div>
           <Segmented<ModeSetting>
-            layoutId="mode-pill"
             ariaLabel={t.themeMode}
             value={mode}
             onChange={setMode}
@@ -232,7 +213,6 @@ export default function SettingsScreen({
         <div className="setting-block">
           <div className="setting-label">{t.language}</div>
           <Segmented<Lang>
-            layoutId="lang-pill"
             ariaLabel={t.language}
             value={lang}
             onChange={setLang}
@@ -246,7 +226,6 @@ export default function SettingsScreen({
         <div className="setting-block">
           <div className="setting-label">{t.detectFromContent}</div>
           <Segmented
-            layoutId="detect-pill"
             ariaLabel={t.detectFromContent}
             value={detect ? 'on' : 'off'}
             disabled={controlsDisabled}

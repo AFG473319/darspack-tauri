@@ -16,7 +16,7 @@ export default function VerifyModal({
   onClose: () => void;
 }) {
   return (
-    <Modal label={t.verifyPackage} onClose={onClose} style={{ width: 'min(30rem, 94vw)' }}>
+    <Modal label={t.verifyPackage} closeLabel={t.close} onClose={onClose} style={{ width: 'min(30rem, 94vw)' }}>
         <div className="modal-head">
           <h2 className="modal-title">{t.verifyPackage}</h2>
         </div>

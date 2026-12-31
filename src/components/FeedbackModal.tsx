@@ -2,7 +2,6 @@
 // The draft auto-saves to disk; submitting saves locally first, then
 // posts if an endpoint is configured — a network failure loses nothing.
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { motion } from 'motion/react';
 import Icon from './Icon';
 import { Modal } from './ui';
 import SubjectSelect from './SubjectSelect';
@@ -192,6 +191,7 @@ export default function FeedbackModal({
   return (
     <Modal
       label={t.feedbackTitle}
+      closeLabel={t.close}
       onClose={closeModal}
       saving={saving}
       style={{ width: 'min(32rem, 94vw)' }}
@@ -215,7 +215,7 @@ export default function FeedbackModal({
               <span className="field-label">{t.feedbackRating}</span>
               <div className="rating-row">
                 {[1, 2, 3, 4, 5].map((n) => (
-                  <motion.button
+                  <button
                     key={n}
                     type="button"
                     className={`star-btn ${n <= rating ? 'on' : ''}`}
@@ -224,7 +224,7 @@ export default function FeedbackModal({
                     aria-pressed={rating === n}
                   >
                     <Icon name="star" size={24} />
-                  </motion.button>
+                  </button>
                 ))}
               </div>
             </div>
@@ -251,7 +251,7 @@ export default function FeedbackModal({
         </div>
         <div className="modal-foot">
           <button type="button" className="btn btn-ghost" onClick={closeModal} disabled={saving}>{t.later}</button>
-          <motion.button
+          <button
             type="button"
             className="btn btn-primary"
             disabled={saving || !message.trim()}
@@ -259,7 +259,7 @@ export default function FeedbackModal({
           >
             <Icon name="message-square" size={16} />
             {saving ? t.saving : t.feedbackSend}
-          </motion.button>
+          </button>
         </div>
     </Modal>
   );

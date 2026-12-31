@@ -1,5 +1,4 @@
 // Library statistics (آمار): the same numbers the MCP tool reports.
-import { motion } from 'motion/react';
 import Icon from './Icon';
 import { StatCard } from './ui';
 import { useTheme } from '../lib/theme-context';
@@ -10,12 +9,9 @@ import type { FileKind, LibraryStats } from '../lib/types';
 function Bar({ value, max, color }: { value: number; max: number; color: string }) {
   return (
     <span className="stat-bar">
-      <motion.span
+      <span
         className="stat-bar-fill"
-        style={{ backgroundColor: color }}
-        initial={{ width: 0 }}
-        animate={{ width: `${max ? (value / max) * 100 : 0}%` }}
-        transition={{ duration: 0.35, ease: 'easeOut' }}
+        style={{ backgroundColor: color, width: `${max ? (value / max) * 100 : 0}%` }}
       />
     </span>
   );

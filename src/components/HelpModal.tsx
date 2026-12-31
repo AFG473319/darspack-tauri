@@ -86,7 +86,7 @@ export default function HelpModal({ t, onClose }: { t: Strings; onClose: () => v
   );
 
   return (
-    <Modal label={t.helpTitle} onClose={onClose} style={{ width: 'min(44rem, 94vw)' }}>
+    <Modal label={t.helpTitle} closeLabel={t.close} onClose={onClose} style={{ width: 'min(44rem, 94vw)' }}>
         <div className="modal-head">
           <h2 className="modal-title">{t.helpTitle}</h2>
         </div>

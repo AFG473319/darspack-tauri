@@ -2,7 +2,6 @@
 // selected file at once. Only fields whose checkbox is on are applied;
 // everything else keeps each file's current value.
 import { useState } from 'react';
-import { motion } from 'motion/react';
 import Icon from './Icon';
 import { Modal } from './ui';
 import SubjectField from './SubjectField';
@@ -121,6 +120,7 @@ export default function BulkEditModal({
   return (
     <Modal
       label={t.bulkClassify}
+      closeLabel={t.close}
       onClose={onClose}
       saving={saving}
       dirty={dirty}
@@ -280,7 +280,7 @@ export default function BulkEditModal({
           <button type="button" className="btn btn-ghost" onClick={requestClose} disabled={saving}>
             {t.later}
           </button>
-          <motion.button
+          <button
             type="button"
             className="btn btn-primary"
             onClick={() => void handleApply()}
@@ -288,7 +288,7 @@ export default function BulkEditModal({
           >
             <Icon name="check" size={16} />
             {saving ? t.saving : t.applyToSelected}
-          </motion.button>
+          </button>
         </div>
     </Modal>
   );

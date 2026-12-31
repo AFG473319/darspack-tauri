@@ -2,7 +2,6 @@
 // server, show its PIN and addresses, and the QR code a phone scans
 // to open the library. The PIN is never inside the QR.
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { motion } from 'motion/react';
 import Icon from './Icon';
 import { Modal } from './ui';
 import * as api from '../lib/api';
@@ -198,6 +197,7 @@ export default function ShareModal({
   return (
     <Modal
       label={t.shareTitle}
+      closeLabel={t.close}
       onClose={onClose}
       saving={busy}
       style={{ width: 'min(34rem, 94vw)' }}
@@ -213,7 +213,7 @@ export default function ShareModal({
           ) : !running ? (
             <div style={{ textAlign: 'center', paddingBlock: '1rem' }}>
               {autoStopControl}
-              <motion.button
+              <button
                 type="button"
                 className="btn btn-primary btn-hero"
                 disabled={busy}
@@ -222,7 +222,7 @@ export default function ShareModal({
               >
                 <Icon name="share-2" size={19} />
                 {t.shareStart}
-              </motion.button>
+              </button>
             </div>
           ) : (
             <div className="share-grid">
@@ -282,7 +282,6 @@ export default function ShareModal({
               {error}
             </p>
           )}
-          {fa && <span className="sr-only">اشتراک‌گذاری</span>}
         </div>
 
         <div className="modal-foot">

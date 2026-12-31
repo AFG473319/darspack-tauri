@@ -6,7 +6,6 @@
 // unclassified (visible under «بدون درس») — by design, never silently
 // classified. Skipped duplicates and failed reads are reported here too.
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { motion } from 'motion/react';
 import Icon from './Icon';
 import { KindTile, Modal } from './ui';
 import SubjectField from './SubjectField';
@@ -218,6 +217,7 @@ export default function ImportReviewModal({
   return (
     <Modal
       label={t.importReviewTitle}
+      closeLabel={t.close}
       onClose={onClose}
       saving={saving}
       dirty={dirty}
@@ -313,13 +313,7 @@ export default function ImportReviewModal({
                     ? t.confMedium
                     : t.confLow;
               return (
-                <motion.div
-                  key={file.id}
-                  className="review-row"
-                  initial={{ opacity: 0, y: 8 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ duration: 0.18, ease: 'easeOut' }}
-                >
+                <div key={file.id} className="review-row">
                   <div className="review-row-head">
                     <KindTile kind={file.kind ?? 'سایر'} size={36} />
                     <span className="review-row-name" title={file.originalName}>
@@ -375,7 +369,7 @@ export default function ImportReviewModal({
                       </button>
                     ))}
                   </div>
-                </motion.div>
+                </div>
               );
             })}
           </div>
@@ -407,14 +401,14 @@ export default function ImportReviewModal({
               <button type="button" className="btn btn-ghost" onClick={requestClose} disabled={saving}>
                 {t.later}
               </button>
-              <motion.button
+              <button
                 type="button"
                 className="btn btn-primary"
                 onClick={() => void handleSaveAll()}
                 disabled={saving}
               >
                 {saving ? t.saving : t.saveAll}
-              </motion.button>
+              </button>
             </>
           )}
         </div>
