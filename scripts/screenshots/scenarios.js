@@ -203,7 +203,7 @@ export const SCENARIOS = [
     { id: 'share-unlimited', title: 'Sharing with the automatic turn-off switched off', scene: 'lan-unlimited', steps: [{ click: topbarIcon(0) }], expect: ['.share-pin', '.share-auto-stop'] },
     { id: 'share-unlimited-choice', title: 'Sharing about to start with the automatic turn-off switched off', scene: 'lan-ready', steps: [{ click: topbarIcon(0) }, { click: '.share-auto-stop' }], expect: ['.share-body .btn-hero'] },
     { id: 'share-address-copied', title: 'A sharing address copied', scene: 'lan-on', steps: [{ click: topbarIcon(0) }, { click: '.share-url-row .icon-btn' }], expect: ['.share-url-row'] },
-    { id: 'share-refused', title: 'Sharing that could not be switched on', scene: 'flaky', steps: [{ click: topbarIcon(0) }, { click: '.share-body .btn-hero' }], expect: ['.share-body p.modal-sub'] },
+    { id: 'share-refused', title: 'Sharing that could not be switched on', scene: 'flaky', steps: [{ click: topbarIcon(0) }, { click: '.share-body .btn-hero' }], expect: ['.share-body .form-error'] },
     { id: 'share-stopped', title: 'Sharing switched off from its dialog', scene: 'lan-on', steps: [{ click: topbarIcon(0) }, { click: '.modal-foot .btn-danger' }], expect: ['.share-body .btn-hero'] },
   ]),
 

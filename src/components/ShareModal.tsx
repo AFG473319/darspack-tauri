@@ -274,7 +274,7 @@ export default function ShareModal({
               )}
             </div>
           )}
-          {error && <p className="form-error">{error}</p>}
+          {error && <p className="form-error" role="alert">{error}</p>}
         </div>
 
         <div className="modal-foot">
