@@ -54,7 +54,7 @@ export default function LanBanner({
 
   return (
     <div className="lan-banner" role="status">
-      <span className="lan-pulse" aria-hidden="true" />
+      <span className="lan-banner-dot" aria-hidden="true" />
       <span className="lan-banner-text">
         <strong>{t.lanOnBanner}</strong>
         {expiresAt != null ? (
