@@ -210,7 +210,7 @@ fn checked_member_names(
         if total > MAX_PACKAGE_TOTAL_BYTES {
             return Err("اندازه‌ی مجموع اعضای بسته بیش از حد مجاز است".to_string());
         }
-        let name = entry.name().to_string();
+        let name = entry.name().map_err(|e| e.to_string())?.into_owned();
         let size = entry.size();
         let compressed = entry.compressed_size();
         drop(entry);
@@ -2614,7 +2614,13 @@ pub fn restore_backup(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
                 return Err(err_text(e));
             }
         };
-        let name = entry.name().to_string();
+        let name = match entry.name() {
+            Ok(name) => name.into_owned(),
+            Err(e) => {
+                cleanup_tracked(&created);
+                return Err(err_text(e));
+            }
+        };
         if name.ends_with('/') {
             match name.as_str() {
                 "files/" | "files/.trash/" | "files/.trash_meta/" => continue,
@@ -2855,7 +2861,7 @@ mod tests {
                 .compression_method(zip::CompressionMethod::Stored);
             for i in 0..archive.len() {
                 let mut entry = archive.by_index(i).unwrap();
-                let name = entry.name().to_string();
+                let name = entry.name().unwrap().into_owned();
                 let mut data = Vec::new();
                 entry.read_to_end(&mut data).unwrap();
                 if name.starts_with("files/") && !data.is_empty() {
@@ -3122,7 +3128,7 @@ mod tests {
                 .compression_method(zip::CompressionMethod::Stored);
             for i in 0..archive.len() {
                 let mut entry = archive.by_index(i).unwrap();
-                let name = entry.name().to_string();
+                let name = entry.name().unwrap().into_owned();
                 let mut bytes = Vec::new();
                 entry.read_to_end(&mut bytes).unwrap();
                 if name.starts_with("files/") {
@@ -3975,7 +3981,7 @@ mod tests {
                 .compression_method(zip::CompressionMethod::Stored);
             for i in 0..archive.len() {
                 let mut entry = archive.by_index(i).unwrap();
-                let name = entry.name().to_string();
+                let name = entry.name().unwrap().into_owned();
                 let mut data = Vec::new();
                 entry.read_to_end(&mut data).unwrap();
                 if name.starts_with("files/.trash_meta/") {
