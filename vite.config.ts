@@ -22,7 +22,9 @@ export default defineConfig({
   build: {
     target:
       process.env.TAURI_ENV_PLATFORM === 'windows' ? 'chrome105' : 'safari13',
-    minify: !process.env.TAURI_ENV_DEBUG ? 'esbuild' : false,
+    // Vite 8 minifies with Oxc by default and no longer bundles
+    // esbuild; `true` keeps the default minifier for release builds.
+    minify: !process.env.TAURI_ENV_DEBUG,
     sourcemap: !!process.env.TAURI_ENV_DEBUG,
   },
 });
